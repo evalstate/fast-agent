@@ -7,7 +7,12 @@ import pytest
 from mcp_types import ServerCapabilities
 
 from fast_agent.context import Context
-from fast_agent.mcp.events_extension import EventHeaderMap, ListEventsResult, PollEventsResult
+from fast_agent.mcp.events_extension import (
+    EventHeaderMap,
+    ListEventsResult,
+    PollEventsRequestParams,
+    PollEventsResult,
+)
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
 
 
@@ -23,6 +28,7 @@ class _BaseAggregator(MCPAggregator):
 @pytest.mark.asyncio
 async def test_events_extension_routes_requests_to_the_named_server() -> None:
     calls: list[tuple[str, str, str, bool, bool, dict[str, Any]]] = []
+    polls: list[dict[str, Any]] = []
 
     class _FakeClient:
         async def list_events(
@@ -31,31 +37,11 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
             calls.append(("client", "list_events", "", True, True, {"cursor": cursor}))
             return ListEventsResult(events=[])
 
-        async def poll_events(
-            self,
-            name: str,
-            arguments: dict[str, Any] | None = None,
-            *,
-            cursor: str | None = None,
-            max_age_ms: int | None = None,
-            max_events: int | None = None,
-            header_map: EventHeaderMap,
+        async def send_event_poll(
+            self, params: PollEventsRequestParams, *, header_map: EventHeaderMap
         ) -> PollEventsResult:
-            calls.append(
-                (
-                    "client",
-                    "poll_events",
-                    name,
-                    True,
-                    False,
-                    {
-                        "arguments": arguments,
-                        "cursor": cursor,
-                        "max_age_ms": max_age_ms,
-                        "max_events": max_events,
-                    },
-                )
-            )
+            assert header_map == {}
+            polls.append(params.model_dump(by_alias=True, exclude_none=True))
             return PollEventsResult(cursor="c1")
 
     class _EventsAggregator(_BaseAggregator):
@@ -108,28 +94,17 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
         ("demo", "events/list", "", True, True, {}),
         ("client", "list_events", "", True, True, {"cursor": "page-2"}),
         ("demo", "events/poll", "job.status_changed", True, False, {}),
-        (
-            "client",
-            "poll_events",
-            "job.status_changed",
-            True,
-            False,
-            {"arguments": {}, "cursor": None, "max_age_ms": None, "max_events": None},
-        ),
         ("demo", "events/poll", "job.status_changed", True, False, {}),
-        (
-            "client",
-            "poll_events",
-            "job.status_changed",
-            True,
-            False,
-            {
-                "arguments": {"job_id": "job-1"},
-                "cursor": "c0",
-                "max_age_ms": 300_000,
-                "max_events": 50,
-            },
-        ),
+    ]
+    assert polls == [
+        {"name": "job.status_changed", "arguments": {}},
+        {
+            "name": "job.status_changed",
+            "arguments": {"job_id": "job-1"},
+            "cursor": "c0",
+            "maxAgeMs": 300_000,
+            "maxEvents": 50,
+        },
     ]
 
 
@@ -770,10 +745,9 @@ async def test_poll_events_uses_cached_capabilities_and_runs_non_interactively()
     observed_interactive_allowed: list[bool] = []
 
     class _FakeClient:
-        async def poll_events(
-            self, name: str, arguments: dict[str, Any], **_kwargs: Any
+        async def send_event_poll(
+            self, params: PollEventsRequestParams, *, header_map: EventHeaderMap
         ) -> PollEventsResult:
-            del name, arguments
             observed_interactive_allowed.append(is_interactive_oauth_allowed())
             return PollEventsResult(cursor="c1", next_poll_ms=5000)
 

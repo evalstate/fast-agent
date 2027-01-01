@@ -1880,6 +1880,10 @@ def test_opaque_overlay_validates_model_specific_query_flags() -> None:
 
     with pytest.raises(ModelConfigError, match="Instant mode is only supported"):
         ModelFactory.resolve_model_spec(f"{non_kimi.name}?instant=on")
+    with pytest.raises(
+        ModelConfigError, match="Multiple reasoning settings provided for 'renamed-kimi-opaque'"
+    ):
+        ModelFactory.resolve_model_spec(f"{renamed_kimi.name}?instant=on&reasoning=off")
 
 
 @pytest.mark.asyncio

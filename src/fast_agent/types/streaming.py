@@ -7,7 +7,6 @@ from fast_agent.utils.text import strip_casefold
 StreamingMode = Literal["markdown", "plain", "none"]
 
 STREAMING_MODES: tuple[StreamingMode, ...] = ("markdown", "plain", "none")
-STREAMING_MODE_HELP = "|".join(STREAMING_MODES)
 DEFAULT_STREAMING_MODE: StreamingMode = "markdown"
 
 

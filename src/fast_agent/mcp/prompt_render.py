@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 from mcp_types import BlobResourceContents, ContentBlock, TextResourceContents
 
-from fast_agent.mcp.helpers.content_helpers import (
+from fast_agent.mcp.helpers.content_blocks import (
     get_resource_uri,
     get_text,
     is_image_content,

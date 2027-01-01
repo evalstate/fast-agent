@@ -748,9 +748,6 @@ class AgentApp:
     def registered_agent_names(self) -> list[str]:
         return list(self._agents.keys())
 
-    def registered_agent_types(self) -> dict[str, AgentType]:
-        return {name: agent.agent_type for name, agent in self._agents.items()}
-
     def can_detach_agent_tools(self) -> bool:
         """Return True if agent tool detachment is available."""
         return self._detach_agent_tools_callback is not None

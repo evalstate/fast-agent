@@ -106,6 +106,7 @@ from fast_agent.mcp.definition_tags import (
 )
 from fast_agent.mcp.events_extension import (
     ListEventsResult,
+    PollEventsRequestParams,
     PollEventsResult,
     server_supports_mcp_events,
 )
@@ -4471,18 +4472,20 @@ class MCPAggregator(ContextDependent):
     ) -> PollEventsResult:
         """Poll one event subscription on one server via SEP-3415."""
         server_name = await self._require_events_server(server_name, interactive=False)
+        params = PollEventsRequestParams(
+            name=name,
+            arguments=arguments or {},
+            cursor=cursor,
+            max_age_ms=max_age_ms,
+            max_events=max_events,
+        )
         return await self.run_on_server(
             server_name,
-            lambda client: client.poll_events(
-                name,
-                arguments or {},
-                header_map=self.events.event_header_maps(server_name).get(name, {}),
-                cursor=cursor,
-                max_age_ms=max_age_ms,
-                max_events=max_events,
+            lambda client: client.send_event_poll(
+                params, header_map=self.events.event_header_maps(server_name).get(params.name, {})
             ),
             operation_type="events/poll",
-            operation_name=name,
+            operation_name=params.name,
             replay_safe=True,
             interactive=False,
         )

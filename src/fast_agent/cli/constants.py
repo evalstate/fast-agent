@@ -69,160 +69,144 @@ def normalize_convenience_flag_args(args: list[str], *, start_index: int = 0) ->
         index += option_value_step(args, index)
 
 
-def normalize_resume_flag_args(args: list[str], *, start_index: int = 0) -> None:
+def _normalize_optional_value_flag_args(
+    args: list[str],
+    option_names: frozenset[str],
+    sentinel: str,
+    *,
+    start_index: int = 0,
+) -> None:
     index = start_index
     while index < len(args):
         arg = args[index]
         if arg == "--":
             return
-        if arg == "--resume=":
-            args[index] = "--resume"
-            args.insert(index + 1, RESUME_LATEST_SENTINEL)
+        if arg.endswith("=") and arg[:-1] in option_names:
+            args[index] = arg[:-1]
+            args.insert(index + 1, sentinel)
             index += 2
             continue
-        if arg == "--resume":
+        if arg in option_names:
             next_arg = args[index + 1] if index + 1 < len(args) else None
             if next_arg is None or next_arg.startswith("-"):
-                args.insert(index + 1, RESUME_LATEST_SENTINEL)
+                args.insert(index + 1, sentinel)
             index += 2
             continue
         index += option_value_step(args, index)
+
+
+def normalize_resume_flag_args(args: list[str], *, start_index: int = 0) -> None:
+    _normalize_optional_value_flag_args(
+        args,
+        _RESUME_OPTIONAL_VALUE_OPTIONS,
+        RESUME_LATEST_SENTINEL,
+        start_index=start_index,
+    )
 
 
 def normalize_model_flag_args(args: list[str], *, start_index: int = 0) -> None:
-    index = start_index
-    while index < len(args):
-        arg = args[index]
-        if arg == "--":
-            return
-        if arg in ("--model=", "--models="):
-            args[index] = arg[:-1]
-            args.insert(index + 1, MODEL_PICKER_SENTINEL)
-            index += 2
-            continue
-        if arg in ("--model", "--models"):
-            next_arg = args[index + 1] if index + 1 < len(args) else None
-            if next_arg is None or next_arg.startswith("-"):
-                args.insert(index + 1, MODEL_PICKER_SENTINEL)
-            index += 2
-            continue
-        index += option_value_step(args, index)
+    _normalize_optional_value_flag_args(
+        args,
+        _MODEL_OPTIONAL_VALUE_OPTIONS,
+        MODEL_PICKER_SENTINEL,
+        start_index=start_index,
+    )
 
 
-# Options that should automatically route to the 'go' command
-GO_SPECIFIC_OPTIONS = {
-    "--npx",
-    "--uvx",
-    "--stdio",
-    "--pack",
-    "--card-pack",
-    "--pack-registry",
-    "--url",
-    "--mcp-protocol",
-    "--model",
-    "--local",
-    "--base-url",
-    "--model-url",
-    "--model-api",
-    "--model-auth",
-    "--model-api-key-env",
-    "--model-profile",
-    "--models",
-    "--agent",
-    "--agent-profile",
-    "--instruction",
-    "-i",
-    "--message",
-    "-m",
-    "--prompt-file",
-    "-p",
-    "--attach",
-    "-a",
-    "--json-schema",
-    "--schema-model",
-    "--structured-tool-policy",
-    "--results",
-    "--trajectory-output",
-    "--atif2-output",
-    "--atif2",
-    "--atif2-exclude-tool-errors",
-    "--trajectory-format",
-    "--servers",
-    "--auth",
-    "--environment",
-    "-E",
-    "--client-metadata-url",
-    "--name",
-    "--config-path",
-    "-c",
-    "--shell",
-    "--no-shell",
-    "-x",
-    "--subagents",
-    "--no-subagents",
-    "--subagent-model",
-    "--herdr",
-    "--no-herdr",
-    "--herdr-worker-parent",
-    "--image-gen",
-    "--no-image-gen",
-    "--image-gen-model",
-    "--ptc",
-    "--no-ptc",
-    "--ptc-all",
-    "--ptc-search",
-    "--skills",
-    "--skills-dir",
-    "--agent-cards",
-    "--card",
-    "--card-tool",
-    "--a2a",
-    "--a2a-transport",
-    "--a2a-oauth",
-    "--no-a2a-oauth",
-    "--home",
-    "--workspace",
-    "--no-home",
-    "--watch",
-    "--reload",
-    "--resume",
-    "--live",
-    "--live-mode",
-}
+_RESUME_OPTIONAL_VALUE_OPTIONS = frozenset({"--resume"})
+_MODEL_OPTIONAL_VALUE_OPTIONS = frozenset({"--model", "--models"})
 
-_OPTIONS_WITHOUT_VALUES = frozenset(
+# Go-specific options that trigger auto-routing to the 'go' command,
+# partitioned into disjoint groups by value arity so routing and
+# option-skipping rules cannot drift apart.
+_GO_FLAG_OPTIONS = frozenset(
     {
         "--local",
-        "--no-home",
-        "--isolated",
+        "--atif2-exclude-tool-errors",
         "--shell",
         "--no-shell",
+        "-x",
         "--subagents",
         "--no-subagents",
         "--herdr",
         "--no-herdr",
         "--image-gen",
         "--no-image-gen",
-        "--watch",
-        "--reload",
-        "--a2a-oauth",
-        "--no-a2a-oauth",
         "--ptc",
         "--no-ptc",
         "--ptc-all",
         "--ptc-search",
+        "--a2a-oauth",
+        "--no-a2a-oauth",
+        "--no-home",
+        "--watch",
+        "--reload",
         "--live",
-        "-x",
     }
 )
 
-LONG_OPTIONS_WITH_OPTIONAL_VALUES = frozenset(
+LONG_OPTIONS_WITH_OPTIONAL_VALUES = _RESUME_OPTIONAL_VALUE_OPTIONS | _MODEL_OPTIONAL_VALUE_OPTIONS
+
+_GO_VALUE_OPTIONS = frozenset(
     {
-        "--model",
-        "--models",
-        "--resume",
+        "--npx",
+        "--uvx",
+        "--stdio",
+        "--pack",
+        "--card-pack",
+        "--pack-registry",
+        "--url",
+        "--mcp-protocol",
+        "--base-url",
+        "--model-url",
+        "--model-api",
+        "--model-auth",
+        "--model-api-key-env",
+        "--model-profile",
+        "--agent",
+        "--agent-profile",
+        "--instruction",
+        "-i",
+        "--message",
+        "-m",
+        "--prompt-file",
+        "-p",
+        "--attach",
+        "-a",
+        "--json-schema",
+        "--schema-model",
+        "--structured-tool-policy",
+        "--results",
+        "--trajectory-output",
+        "--atif2-output",
+        "--atif2",
+        "--trajectory-format",
+        "--servers",
+        "--auth",
+        "--environment",
+        "-E",
+        "--client-metadata-url",
+        "--name",
+        "--config-path",
+        "-c",
+        "--subagent-model",
+        "--herdr-worker-parent",
+        "--image-gen-model",
+        "--skills",
+        "--skills-dir",
+        "--agent-cards",
+        "--card",
+        "--card-tool",
+        "--a2a",
+        "--a2a-transport",
+        "--home",
+        "--workspace",
+        "--live-mode",
     }
 )
+
+# Options that should automatically route to the 'go' command
+GO_SPECIFIC_OPTIONS = _GO_FLAG_OPTIONS | LONG_OPTIONS_WITH_OPTIONAL_VALUES | _GO_VALUE_OPTIONS
 
 _EXTRA_LONG_OPTIONS_WITH_VALUES = frozenset(
     {
@@ -239,29 +223,31 @@ _EXTRA_LONG_OPTIONS_WITH_VALUES = frozenset(
     }
 )
 
-LONG_OPTIONS_WITH_VALUES = frozenset(
-    {
-        option
-        for option in GO_SPECIFIC_OPTIONS
-        if option.startswith("--")
-        and option not in _OPTIONS_WITHOUT_VALUES
-        and option not in LONG_OPTIONS_WITH_OPTIONAL_VALUES
-    }
+_EXTRA_SHORT_OPTIONS_WITH_VALUES = frozenset({"-t", "-d", "-o"})
+_EXTRA_SHORT_OPTIONS_WITHOUT_VALUES = frozenset({"-q", "-v", "-f", "-y", "-s", "-h"})
+
+LONG_OPTIONS_WITH_VALUES = (
+    frozenset(option for option in _GO_VALUE_OPTIONS if option.startswith("--"))
     | _EXTRA_LONG_OPTIONS_WITH_VALUES
 )
 
-SHORT_OPTIONS_WITH_VALUES = frozenset(
-    {
+SHORT_OPTIONS_WITH_VALUES = (
+    frozenset(
         option
-        for option in GO_SPECIFIC_OPTIONS
-        if option.startswith("-")
-        and not option.startswith("--")
-        and option not in _OPTIONS_WITHOUT_VALUES
-    }
-    | {"-t", "-d", "-o"}
+        for option in _GO_VALUE_OPTIONS
+        if option.startswith("-") and not option.startswith("--")
+    )
+    | _EXTRA_SHORT_OPTIONS_WITH_VALUES
 )
 
-_SHORT_OPTIONS_WITHOUT_VALUES = frozenset({"-x", "-q", "-v", "-f", "-y", "-s", "-h"})
+_SHORT_OPTIONS_WITHOUT_VALUES = (
+    frozenset(
+        option
+        for option in _GO_FLAG_OPTIONS
+        if option.startswith("-") and not option.startswith("--")
+    )
+    | _EXTRA_SHORT_OPTIONS_WITHOUT_VALUES
+)
 
 # Known subcommands that should not trigger auto-routing
 KNOWN_SUBCOMMANDS = {

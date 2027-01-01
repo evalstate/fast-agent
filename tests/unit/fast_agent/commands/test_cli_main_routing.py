@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import sys
+from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
+import typer.main
+from typer.core import TyperOption
 from typer.testing import CliRunner
 
 from fast_agent.cli import __main__ as cli_main
+from fast_agent.cli import constants as cli_constants
 from fast_agent.cli.__main__ import _first_positional_argument
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.mark.parametrize(
@@ -283,3 +290,72 @@ def test_main_converts_keyboard_interrupt_to_clean_exit(monkeypatch: pytest.Monk
         cli_main.main()
 
     assert exc_info.value.code == 130
+
+
+@pytest.mark.parametrize("command", [[], ["go"]])
+@pytest.mark.parametrize(
+    ("flag_order", "expect_picker", "expect_resume"),
+    [
+        (["--atif2-exclude-tool-errors", "--model"], True, None),
+        (["--model", "--atif2-exclude-tool-errors"], True, None),
+        (["--atif2-exclude-tool-errors", "--resume"], False, cli_constants.RESUME_LATEST_SENTINEL),
+        (["--resume", "--atif2-exclude-tool-errors"], False, cli_constants.RESUME_LATEST_SENTINEL),
+    ],
+)
+def test_cli_main_preserves_bare_model_and_resume_with_atif2_flag_across_orders(
+    command: list[str],
+    flag_order: list[str],
+    expect_picker: bool,
+    expect_resume: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = Mock()
+    trace_path = tmp_path / "trace.atif.jsonl"
+    home_path = tmp_path / "home"
+    monkeypatch.setattr("fast_agent.cli.commands.go.run_request", run)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["fast-agent", *command, "--home", str(home_path), "--atif2", str(trace_path), *flag_order],
+    )
+
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main.main()
+
+    assert exit_info.value.code == 0
+    run.assert_called_once()
+    request = run.call_args.args[0]
+    assert request.atif2_output == trace_path.resolve()
+    assert request.atif2_exclude_tool_errors is True
+    assert request.force_model_picker is expect_picker
+    assert request.resume == expect_resume
+
+
+def test_cli_option_arity_matches_typer_commands() -> None:
+    from fast_agent.cli.commands.acp import app as acp_app
+    from fast_agent.cli.commands.go import app as go_app
+    from fast_agent.cli.commands.serve import app as serve_app
+
+    for label, typer_app in (
+        ("root", cli_main.app),
+        ("go", go_app),
+        ("serve", serve_app),
+        ("acp", acp_app),
+    ):
+        cmd = typer.main.get_command(typer_app)
+        for param in cmd.params:
+            if not isinstance(param, TyperOption):
+                continue
+            for opt in (*param.opts, *param.secondary_opts):
+                if param.is_flag:
+                    expected = (1, 1)
+                elif opt in cli_constants.LONG_OPTIONS_WITH_OPTIONAL_VALUES:
+                    expected = (2, 1)
+                else:
+                    expected = (2, 2)
+                actual = (
+                    cli_constants.option_value_step([opt, "value"], 0),
+                    cli_constants.option_value_step([opt, "--other"], 0),
+                )
+                assert actual == expected, f"{label} {opt!r} arity mismatch: {actual} != {expected}"

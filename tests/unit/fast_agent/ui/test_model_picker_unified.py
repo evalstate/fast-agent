@@ -331,3 +331,18 @@ def test_variant_survives_recent_deduplication_and_auth_refresh() -> None:
     controller.set_query("astra")
     result = controller.selected_result()
     assert result and result.resolved_model == ordinary
+
+
+def test_alias_with_suffix_and_explicit_query_merges_preset_defaults_and_keeps_raw_query() -> None:
+    controller = ModelPickerController(
+        _snapshot(_catalog_provider(Provider.HUGGINGFACE)),
+        recent_models=(
+            "kimi26:fireworks-ai?reasoning=off",
+            "kimi26?reasoning=off&temperature=0.70",
+        ),
+    )
+
+    assert [row.selected_value for row in controller.visible_rows() if row.is_recent] == [
+        "hf.moonshotai/Kimi-K2.6:fireworks-ai?temperature=1.0&top_p=0.95&reasoning=off",
+        "hf.moonshotai/Kimi-K2.6:deepinfra?top_p=0.95&reasoning=off&temperature=0.70",
+    ]

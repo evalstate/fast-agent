@@ -136,6 +136,18 @@ def test_recent_alias_options_are_preserved_and_never_echo_unknown_data() -> Non
     assert recent.access == "$ Metered · HF token"
     assert "arbitrary-secret" not in repr(catalogue)
 
+    suffixed_catalogue = load_model_mentions(
+        settings,
+        ["kimi26:deepinfra?reasoning=off"],
+    )
+    (suffixed_recent,) = (m for m in suffixed_catalogue if m.recent)
+    suffixed_parsed = ModelFactory.parse_model_spec(suffixed_recent.spec, presets={})
+    assert suffixed_recent.spec.startswith("hf.moonshotai/Kimi-K2.6:deepinfra?")
+    assert suffixed_parsed.reasoning_effort is not None
+    assert suffixed_parsed.reasoning_effort.value is False
+    assert suffixed_parsed.query_overrides.temperature == 1.0
+    assert suffixed_parsed.query_overrides.top_p == 0.95
+
 
 def test_custom_endpoint_and_vertex_routes_are_not_suggested(
     monkeypatch: pytest.MonkeyPatch,

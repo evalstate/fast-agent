@@ -186,7 +186,7 @@ async def resolve_live_turn_input(
     """
     from pathlib import Path
 
-    from fast_agent.mcp.helpers.content_helpers import _extract_name_from_url
+    from fast_agent.mcp.helpers.resource_links import resource_name_from_url
     from fast_agent.ptc.mentions import TOOL_MENTION_SERVER
     from fast_agent.ui.prompt.attachment_tokens import FILE_MENTION_SERVER, URL_MENTION_SERVER
     from fast_agent.ui.prompt.resource_mentions import (
@@ -233,7 +233,7 @@ async def resolve_live_turn_input(
             )
             labels.append(label)
         elif mention.server_name == URL_MENTION_SERVER:
-            labels.append(_extract_name_from_url(mention.resource_uri))
+            labels.append(resource_name_from_url(mention.resource_uri))
         else:
             labels.append(f"{mention.server_name}:{mention.resource_uri}")
 

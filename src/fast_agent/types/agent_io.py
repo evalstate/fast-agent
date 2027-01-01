@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from mcp_types import TextContent
 
-from fast_agent.mcp.helpers.content_helpers import normalize_to_extended_list
+from fast_agent.mcp.helpers.message_conversion import normalize_to_extended_list
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 if TYPE_CHECKING:

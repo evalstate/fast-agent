@@ -3934,6 +3934,76 @@ async def test_rapid_disclosure_changes_keep_one_rollup() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rapid_startup_and_same_turn_updates_keep_one_container_and_stable_focus() -> None:
+    """Rapid startup plus repeated updates for the same turn keep one container and stable focus."""
+    store = SessionActivityStore()
+    store.world.model = "example-model"
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Inspect status", agent_name="assistant")
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 30)) as pilot:
+        focused_before = app.focused
+        assert focused_before is not None
+        assert focused_before.id == "composer-input"
+
+        # Two rapid same-turn updates before Textual finishes initial mount/layout.
+        reducer.append_prose("First chunk. ")
+        app.sync_from_store()
+        reducer.append_prose("Second chunk.")
+        app.sync_from_store()
+        await pilot.pause()
+
+        (container,) = app.query(widgets.TranscriptTurnContainer)
+        assert container.turn is turn
+        assert container.model_label == "example-model"
+        prose = container.query_one(widgets.AssistantProseWidget)
+        assert prose.item.markdown_text == "First chunk. Second chunk."
+        assert app.focused is focused_before
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_middle_turn_preserves_order_and_first_visible_model_label() -> None:
+    from dataclasses import replace
+
+    store = SessionActivityStore()
+    store.world.model = "example-model"
+    reducer = ActivityReducer(store)
+    for prompt in ("First", "Second", "Third"):
+        reducer.begin_turn(prompt, agent_name="assistant")
+        reducer.append_prose(f"Answer to {prompt}")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        first, second, third = app.query(widgets.TranscriptTurnContainer)
+        assert first.model_label == "example-model"
+        assert second.model_label is None
+
+        # Reusing the ID must not reuse a widget bound to the previous object.
+        replacement = replace(store.turns[1])
+        store.turns[1] = replacement
+        app.sync_from_store()
+        await pilot.pause()
+
+        before, middle, after = app.query(widgets.TranscriptTurnContainer)
+        assert before is first
+        assert middle is not second
+        assert middle.turn is replacement
+        assert after is third
+
+        store.turns.pop(0)
+        app.sync_from_store()
+        await pilot.pause()
+
+        promoted, last = app.query(widgets.TranscriptTurnContainer)
+        assert promoted is middle
+        assert promoted.model_label == "example-model"
+        assert last is third
+
+
+@pytest.mark.asyncio
 async def test_dom_windowing_60_turns_banner_expand_and_copy() -> None:
     """Option 1: 60-turn session mounts windowed subset behind EarlierTurnsBanner, lossless store."""
     store = SessionActivityStore()

@@ -34,7 +34,7 @@ from fast_agent.command_actions.models import (
     PluginCommandCompletionContext,
 )
 from fast_agent.command_actions.session_metadata import with_native_session_hint
-from fast_agent.commands.command_catalog import get_command_spec
+from fast_agent.commands.command_catalog import SESSION_SHORTCUTS, get_command_spec
 from fast_agent.commands.handlers import history as history_handlers
 from fast_agent.commands.history_summaries import collect_user_turns
 from fast_agent.commands.model_capabilities import (
@@ -296,8 +296,7 @@ class CompletionEngine:
             "process": "Show, attach, or terminate shell processes",
             "events": _catalog_command_description("events"),
             "tasks": _catalog_command_description("tasks"),
-            "resume": "Resume the last session or specified session id",
-            "rename": "Set the current session title",
+            **{name: shortcut.completion_help for name, shortcut in SESSION_SHORTCUTS.items()},
             "session": "Manage sessions (/session list|new|resume|title|fork|delete|pin|unpin|export)",
             "card": _catalog_command_description("card"),
             "agent": _catalog_command_description("agent"),

@@ -26,6 +26,7 @@ from fast_agent.ui.model_picker_common import (
     ProviderCredentialSummary,
     ProviderOption,
     build_snapshot,
+    builtin_preset_default_query_pairs,
     has_explicit_provider_prefix,
     model_capabilities,
     model_options_for_option,
@@ -892,15 +893,10 @@ class ModelPickerController:
                     qualified = spec
                 else:
                     # An unqualified alias can carry tuning defaults as well.
-                    alias, _, _ = base.partition(":")
-                    defaults = ModelFactory.MODEL_PRESETS.get(alias, "").partition("?")[2]
-                    if defaults:
-                        explicit_keys = {key for key, _ in parse_qsl(query, keep_blank_values=True)}
-                        remaining = [
-                            pair
-                            for pair in parse_qsl(defaults, keep_blank_values=True)
-                            if pair[0] not in explicit_keys
-                        ]
+                    remaining = builtin_preset_default_query_pairs(
+                        base, parse_qsl(query, keep_blank_values=True)
+                    )
+                    if remaining:
                         query = "&".join(part for part in (urlencode(remaining), query) if part)
                     qualified = f"{qualified_base}?{query}" if query else qualified_base
                 # The factory expands presets before resolving provider prefixes.

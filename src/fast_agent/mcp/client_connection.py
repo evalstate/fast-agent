@@ -573,17 +573,22 @@ class MCPClientConnection:
         header_map: EventHeaderMap | None = None,
     ) -> PollEventsResult:
         """Poll one subscription under the MCP Events extension."""
-        request = PollEventsRequest(
-            params=PollEventsRequestParams(
-                name=name,
-                arguments=arguments or {},
-                cursor=cursor,
-                max_age_ms=max_age_ms,
-                max_events=max_events,
-            )
+        params = PollEventsRequestParams(
+            name=name,
+            arguments=arguments or {},
+            cursor=cursor,
+            max_age_ms=max_age_ms,
+            max_events=max_events,
         )
+        return await self.send_event_poll(params, header_map=header_map)
+
+    async def send_event_poll(
+        self, params: PollEventsRequestParams, *, header_map: EventHeaderMap | None = None
+    ) -> PollEventsResult:
+        """Encode a prepared poll, using connection-local headers only for direct calls."""
+        request = PollEventsRequest(params=params)
         if header_map is None:
-            header_map = self._event_param_headers.get(name)
+            header_map = self._event_param_headers.get(params.name)
         if not header_map:
             return await self.request(request, PollEventsResult)
         opts: CallOptions = {}

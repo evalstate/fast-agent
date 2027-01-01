@@ -135,16 +135,13 @@ def collect_citation_sources(message: "PromptMessageExtended") -> list[CitationS
     return sources
 
 
-def _render_sources_text(
-    message: "PromptMessageExtended",
-    *,
-    leading_breaks: int,
-) -> Text | None:
+def render_sources_additional_text(message: "PromptMessageExtended") -> Text | None:
+    """Render citations as styled multi-line text for post-answer console output."""
     sources = collect_citation_sources(message)
     if not sources:
         return None
 
-    rendered = Text("\n" * leading_breaks + "Sources\n")
+    rendered = Text("\n\nSources\n")
     for source in sources:
         rendered.append(" ")
         rendered.append(f"[{source.index}]", style="bright_green")
@@ -175,16 +172,6 @@ def split_citation_blocks(text: Text) -> Iterator[tuple[Text, int]]:
         start = span.end
     if start < len(text):
         yield text[start:] if start else text, 0
-
-
-def render_sources_additional_text(message: "PromptMessageExtended") -> Text | None:
-    """Render citations as styled multi-line text for post-answer console output."""
-    return _render_sources_text(message, leading_breaks=2)
-
-
-def render_sources_pre_content(message: "PromptMessageExtended") -> Text | None:
-    """Render citations as styled multi-line text for pre-answer console output."""
-    return _render_sources_text(message, leading_breaks=0)
 
 
 def web_tool_badges(message: "PromptMessageExtended") -> list[str]:

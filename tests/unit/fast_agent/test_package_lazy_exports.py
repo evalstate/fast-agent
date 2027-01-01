@@ -88,6 +88,35 @@ def test_mcp_connect_targets_import_defers_content_helpers() -> None:
         mcp.missing_export
 
 
+@pytest.mark.parametrize(
+    "first_module",
+    [
+        "fast_agent.mcp.prompt_message_extended",
+        "fast_agent.mcp.helpers.content_helpers",
+        "fast_agent.types",
+    ],
+)
+def test_message_helpers_can_be_imported_in_any_order(first_module: str) -> None:
+    importlib.import_module(first_module)
+    helpers = importlib.import_module("fast_agent.mcp.helpers.content_helpers")
+    types = importlib.import_module("fast_agent.types")
+    mcp = importlib.import_module("fast_agent.mcp")
+    message = helpers.normalize_to_extended_list("hello")[0]
+    assert isinstance(message, types.PromptMessageExtended)
+    assert mcp.get_text(message.content[0]) == "hello"
+    assert mcp.ensure_multipart_messages([message])[0] is message
+    assert types.AgentRequest.from_message(message).message is message
+
+
+def test_reading_mcp_blocks_does_not_import_message_models() -> None:
+    mcp = importlib.import_module("fast_agent.mcp")
+    assert mcp.get_text(mcp.text_content("hello")) == "hello"
+    helpers = importlib.import_module("fast_agent.mcp.helpers.content_helpers")
+    assert helpers.get_text is mcp.get_text
+    assert "fast_agent.mcp.prompt_message_extended" not in sys.modules
+    assert "fast_agent.types.conversation_summary" not in sys.modules
+
+
 def test_mcp_auth_context_import_defers_server_auth_stack() -> None:
     context = importlib.import_module("fast_agent.mcp.auth.context")
 
