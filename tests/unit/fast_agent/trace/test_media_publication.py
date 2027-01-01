@@ -96,7 +96,10 @@ def test_journal_preserves_digest_only_media_without_a_blob(tmp_path: Path) -> N
     assert set(tmp_path.iterdir()) == {journal_path(output), output}
 
 
-def test_journal_folds_repeated_blob_occurrences_and_survives_relocation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["", ".gz"])
+def test_journal_folds_repeated_blob_occurrences_and_survives_relocation(
+    tmp_path: Path, suffix: str
+) -> None:
     capture_dir = tmp_path / "capture"
     payload = b"shared blob fixture\xff"
     hex_digest = sha256(payload).hexdigest()
@@ -114,7 +117,7 @@ def test_journal_folds_repeated_blob_occurrences_and_survives_relocation(tmp_pat
         "size_bytes": len(payload),
         "uri": uri,
     }
-    output = capture_dir / "run.atif.jsonl"
+    output = capture_dir / f"run.atif.jsonl{suffix}"
     _publish(
         output,
         _event(

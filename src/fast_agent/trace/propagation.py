@@ -33,7 +33,7 @@ def read_context(raw: object) -> TraceContext | None:
     if (
         not isinstance(output, str)
         or "\x00" in output
-        or not output.endswith(".atif.jsonl")
+        or not output.endswith((".atif.jsonl", ".atif.jsonl.gz"))
         or not Path(output).is_absolute()
         or not isinstance(run, str)
         or not re.fullmatch("[a-f0-9]{32}", run)

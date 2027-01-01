@@ -852,10 +852,11 @@ def go(
         None,
         "--atif2-output",
         "--atif2",
-        metavar="PATH.atif.jsonl",
+        metavar="PATH.atif.jsonl[.gz]",
         help=(
             "Capture ATIF v2 and retain the PATH.atif-e.jsonl event journal. "
-            "Both files must be new and may contain sensitive prompts and tool data."
+            "Append .gz to compress both files on completion. "
+            "Files must be new and may contain sensitive prompts and tool data."
         ),
     ),
     atif2_exclude_tool_errors: bool = typer.Option(

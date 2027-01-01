@@ -45,10 +45,29 @@ the JSONL file, not the current directory. Each digest covers the decoded
 bytes. Repeated occurrences can share a file. Older recordings can contain
 inline data URIs instead.
 
-The output name must end in `.atif.jsonl`. **Both paths must be unused.**
+The default output name ends in `.atif.jsonl`. **Both paths must be unused.**
 Use a local filesystem that supports hard links. The recorder creates the
 journal exclusively and publishes the validated trajectory without overwriting
 an existing file.
+
+**Optional gzip compression.** Append `.gz` to the output name in the CLI or
+in Python's `capture_run`:
+
+```bash
+fast-agent go --atif2 run.atif.jsonl.gz
+```
+
+During execution, `run.atif-e.jsonl` stays readable for live inspection and
+[recovery](#recover-an-interrupted-recording). At finalization, fast-agent
+verifies the compressed journal against the original bytes and validates the
+trajectory. It publishes `run.atif-e.jsonl.gz` and `run.atif.jsonl.gz` before
+removing the plain journal. All three paths must be unused. Allow space for
+the live journal and both compressed files during finalization.
+
+The ATIF CLI reads the gzip files directly. Tool results retain both text
+and structured data, including the original text formatting. Keep the
+sibling blob tree with the files. Workers that inherit capture also inherit
+compression.
 
 **Storage and privacy.** Both files may contain prompts, reasoning, tool
 arguments, results (including [returned errors](#diagnose-a-failed-tool))
@@ -210,8 +229,8 @@ atif convert --from fast-agent --latest -o latest.atif.jsonl
 ```
 
 Select a particular recording with `--session RUN_ID` instead of `--latest`.
-The store lists matching pairs directly in that directory, not subdirectories
-or interrupted journals. Listing is not full validation.
+The store lists matching plain or gzip pairs directly in that directory,
+not subdirectories or interrupted journals. Listing is not full validation.
 Conversion reserializes the events and does not copy `blobs/` or worker files.
 For a portable copy, keep the original directory together.
 
