@@ -69,8 +69,15 @@ async def save_session_history(ctx: "HookContext") -> None:
     ):
         return
 
-    current_context = get_current_context()
-    config = current_context.config if current_context else None
+    agent_context = ctx.context
+    if agent_context is not None and agent_context.acp is not None:
+        # An unbound ACP session must not fall back to the application's store.
+        if agent_context.session_manager is None:
+            return
+        config = agent_context.config
+    else:
+        current_context = get_current_context()
+        config = current_context.config if current_context else None
     if config is not None and not config.session_history:
         return
 

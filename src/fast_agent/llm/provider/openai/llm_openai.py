@@ -2369,7 +2369,13 @@ class OpenAILLM(
             )
         except APIError as error:
             if not (self._classify_provider_tls_errors and is_tls_verification_error(error)):
-                self.logger.error("APIError during OpenAI completion", exc_info=error)
+                self.logger.error(
+                    "APIError during OpenAI completion",
+                    data={
+                        "error_type": type(error).__name__,
+                        "status": getattr(error, "status_code", None),
+                    },
+                )
             raise
         return await self._finalize_openai_completion(request, completion)
 

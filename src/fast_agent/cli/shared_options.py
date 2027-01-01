@@ -223,6 +223,17 @@ class CommonAgentOptions:
         )
 
     @staticmethod
+    def no_permissions():
+        return typer.Option(
+            False,
+            "--no-permissions",
+            help=(
+                "Disable ACP tool permission requests (allow all). "
+                "Without this flag, --no-home still asks for one-time approvals."
+            ),
+        )
+
+    @staticmethod
     def isolated():
         return typer.Option(
             False,

@@ -156,6 +156,7 @@ async def run_acp_server(context: ServerRuntimeContext) -> None:
         detach_agent_tools_callback=context.callbacks.detach_agent_tools_source,
         dump_agent_card_callback=context.callbacks.dump_agent_card,
         reload_callback=context.callbacks.reload_source,
+        registry_version_callback=context.callbacks.get_registry_version,
     )
     await acp_server.run_async()
 

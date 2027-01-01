@@ -39,8 +39,11 @@ class TestClient(Client):
 
     def __init__(self) -> None:
         self.permission_outcomes: list[RequestPermissionResponse] = []
+        self.permission_requests: list[ToolCallUpdate] = []
+        self.permission_options: list[list[PermissionOption]] = []
         self.files: dict[str, str] = {}
         self.file_reads: list[str] = []
+        self.file_read_errors: set[str] = set()
         self.file_writes: list[tuple[str, str]] = []
         self.notifications: list[dict[str, Any]] = []  # Store as dicts for flexibility
         self.ext_calls: list[tuple[str, dict[str, Any]]] = []
@@ -50,8 +53,11 @@ class TestClient(Client):
 
     def reset(self) -> None:
         self.permission_outcomes.clear()
+        self.permission_requests.clear()
+        self.permission_options.clear()
         self.files.clear()
         self.file_reads.clear()
+        self.file_read_errors.clear()
         self.file_writes.clear()
         self.notifications.clear()
         self.ext_calls.clear()
@@ -79,6 +85,8 @@ class TestClient(Client):
         options: list[PermissionOption],
         **kwargs: Any,
     ) -> RequestPermissionResponse:
+        self.permission_requests.append(tool_call)
+        self.permission_options.append(options)
         if self.permission_outcomes:
             return self.permission_outcomes.pop()
         return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
@@ -103,6 +111,8 @@ class TestClient(Client):
         **kwargs: Any,
     ) -> ReadTextFileResponse:
         self.file_reads.append(str(path))
+        if path in self.file_read_errors:
+            raise RequestError.resource_not_found()
         content = self.files.get(str(path), "default content")
         return ReadTextFileResponse(content=content)
 

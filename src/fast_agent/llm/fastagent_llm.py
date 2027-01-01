@@ -57,6 +57,7 @@ from fast_agent.llm.prompt_cache import CACHE_KEEP_WARM_MESSAGE, PromptCacheWarm
 from fast_agent.llm.provider.error_utils import (
     EmptyCompletionDiagnostics,
     EmptyCompletionError,
+    protect_provider_error_details,
     provider_policy_code,
 )
 from fast_agent.llm.provider.streaming_timeouts import (
@@ -1153,10 +1154,12 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     ) -> None:
         if wait_time is None:
             wait_time = self._retry_wait_seconds(attempt)
-        self._log_retry_webdebug(error, attempt=attempt, retries=retries)
-
+        is_protected = protect_provider_error_details.get()
+        if not is_protected:
+            self._log_retry_webdebug(error, attempt=attempt, retries=retries)
+        detail = type(error).__name__ if is_protected else str(error)
         if getattr(self.display, "manages_terminal_viewport", False):
-            err_preview = " ".join(str(error).split())[:240]
+            err_preview = " ".join(detail.split())[:240]
             self.display.show_status_message(
                 Text(
                     f"▲ Provider error: {err_preview} — retrying in {wait_time:g}s (attempt {attempt + 1}/{retries + 1})",
@@ -1165,7 +1168,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             )
         else:
             with self._paused_progress_display():
-                error_console.print(f"\n[yellow]▲ Provider Error: {str(error)[:300]}...[/yellow]")
+                error_console.print(f"\n[yellow]▲ Provider Error: {detail[:300]}...[/yellow]")
                 error_console.print(
                     f"[dim]⟳ Retrying in {wait_time:g}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
                 )
@@ -1205,6 +1208,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         last_error: Exception,
         on_final_error: Callable[[Exception], Awaitable[Any] | Any] | None,
     ) -> Any:
+        if (
+            protect_provider_error_details.get()
+            and getattr(last_error, "status_code", None) is not None
+            and not provider_policy_code(last_error)
+        ):
+            # Let the remote transport issue a sanitized, actionable request error.
+            raise last_error
         handler = on_final_error or self._handle_retry_failure
         handled = handler(last_error)
         if inspect.isawaitable(handled):
@@ -2432,6 +2442,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             return self._init_api_key
 
         return self._provider_api_key()
+
+    @property
+    def has_api_key_override(self) -> bool:
+        """Whether the model route has an explicitly supplied key."""
+        return bool(self._init_api_key)
 
     def validate_provider_credentials(self) -> None:
         """Validate that this provider has a locally configured credential source."""

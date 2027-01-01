@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from urllib.parse import urlparse
 
 from mcp_types import ContentBlock, Tool
 
@@ -26,6 +27,7 @@ from fast_agent.context import Context
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.core.logging.logger import Logger
 from fast_agent.interfaces import FastAgentLLMProtocol
+from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.llm.model_database import ModelDatabase, ModelParameters
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.resolved_model import ResolvedModelSpec
@@ -34,8 +36,14 @@ from fast_agent.llm.terminal_output_limits import (
     calculate_terminal_output_limit_for_model,
     calculate_terminal_output_limit_for_resolved_model,
 )
+from fast_agent.patch.engine import resolve_patch_target_path
+from fast_agent.patch.errors import ApplyPatchError
 from fast_agent.paths import resolve_home_paths
-from fast_agent.tools.apply_patch_tool import APPLY_PATCH_TOOL_NAME
+from fast_agent.tools.apply_patch_tool import (
+    APPLY_PATCH_TOOL_NAME,
+    extract_apply_patch_input,
+    parse_patch_hunks,
+)
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
 from fast_agent.tools.execution_environment import (
     EnvironmentTemporaryArtifacts,
@@ -44,6 +52,7 @@ from fast_agent.tools.execution_environment import (
 from fast_agent.tools.external_runtime_protocol import ExternalRuntime
 from fast_agent.tools.filesystem_runtime_protocol import FilesystemRuntime
 from fast_agent.tools.filesystem_tool_definitions import (
+    ATTACH_MEDIA_TOOL_NAME,
     READ_TEXT_FILE_TOOL_NAME,
     WRITE_TEXT_FILE_TOOL_NAME,
 )
@@ -152,6 +161,25 @@ class McpShellController:
         self.allow_shell_notice = False
         self.no_shell_requested = bool(context is not None and context.no_shell)
         self.filesystem_runtime: FilesystemRuntime | None = None
+        self.session_working_directory: Path | None = None
+
+    def bind_session_working_directory(self, cwd: Path) -> None:
+        """Use the ACP workspace for native host paths, never for a remote environment."""
+        from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+        self.session_working_directory = cwd
+        if not self.shell_targets_host(external_runtime=None):
+            return
+
+        # The ACP instance owns its local environment; detached clones in the same
+        # session share its filesystem base.
+        environment = self.shell_environment
+        if self.shell_runtime is not None:
+            self.shell_runtime.bind_session_working_directory(cwd)
+        elif type(environment) is LocalEnvironment:
+            environment.bind_session_working_directory(cwd)
+        if (runtime := self.local_filesystem_runtime()) is not None:
+            runtime.set_working_directory(cwd)
 
     def _context_requests_shell_runtime(self) -> bool:
         if self._context is None:
@@ -283,7 +311,7 @@ class McpShellController:
             if working_directory is not None and shell_runtime is not None:
                 shell_runtime.set_working_directory(working_directory)
                 local_runtime = self.local_filesystem_runtime()
-                if local_runtime is not None:
+                if local_runtime is not None and self.session_working_directory is None:
                     local_runtime.set_working_directory(working_directory)
 
             self.maybe_enable_local_filesystem_runtime(
@@ -396,13 +424,13 @@ class McpShellController:
             LocalFilesystemRuntime as LocalRuntimeCls,
         )
 
-        local_runtime = self.local_filesystem_runtime()
+        fallback = self.local_filesystem_runtime()
+        if fallback is None and self.session_working_directory is not None:
+            fallback = self.environment_filesystem_runtime()
         if isinstance(runtime, (LocalRuntimeCls, CompositeFilesystemRuntime)):
             self.filesystem_runtime = runtime
-        elif local_runtime is not None and runtime is not local_runtime:
-            self.filesystem_runtime = CompositeFilesystemRuntime(
-                primary=runtime, fallback=local_runtime
-            )
+        elif fallback is not None and runtime is not fallback:
+            self.filesystem_runtime = CompositeFilesystemRuntime(primary=runtime, fallback=fallback)
         else:
             self.filesystem_runtime = runtime
         current_local_runtime = self.local_filesystem_runtime()
@@ -459,14 +487,81 @@ class McpShellController:
         elif (environment_runtime := self.environment_filesystem_runtime()) is not None:
             directory = Path(environment_runtime.filesystem.resolve_path("."))
         else:
-            directory = self._config.cwd if self._config.cwd is not None else Path.cwd()
+            directory = self.session_working_directory or self._config.cwd or Path.cwd()
         return directory.absolute().as_posix()
 
-    def is_filesystem_runtime_tool(self, tool_name: str) -> bool:
-        return bool(
-            self.filesystem_runtime
-            and any(tool.name == tool_name for tool in self.filesystem_runtime.tools)
+    def filesystem_call_arguments(
+        self,
+        runtime: FilesystemRuntime,
+        name: str,
+        arguments: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Prepare native filesystem dispatch and permission payloads in a bound session."""
+        from fast_agent.tools.environment_filesystem_runtime import EnvironmentFilesystemRuntime
+        from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
+        from fast_agent.tools.local_shell_executor import LocalEnvironment
+
+        cwd = self.session_working_directory
+        if cwd is None or not arguments:
+            return arguments, arguments
+        local_environment = (
+            runtime.filesystem
+            if isinstance(runtime, EnvironmentFilesystemRuntime)
+            and type(runtime.filesystem) is LocalEnvironment
+            else None
         )
+        if not isinstance(runtime, LocalFilesystemRuntime) and local_environment is None:
+            return arguments, arguments
+
+        if name == APPLY_PATCH_TOOL_NAME:
+
+            def resolve_patch_path(path: Path) -> str:
+                if local_environment is not None:
+                    return local_environment.resolve_path(str(path))
+                return str(resolve_patch_target_path(path, cwd))
+
+            # Preserve the patch and the engine's directory-entry semantics. Show the
+            # targets (including move destinations) separately in the approval payload.
+            patch_text = extract_apply_patch_input(arguments)
+            if patch_text is not None:
+                with suppress(ApplyPatchError):
+                    paths = [
+                        resolve_patch_path(path)
+                        for hunk in parse_patch_hunks(patch_text)
+                        for path in (
+                            (hunk.path, hunk.move_path)
+                            if hunk.kind == "update" and hunk.move_path is not None
+                            else (hunk.path,)
+                        )
+                    ]
+                    return arguments, {**arguments, "cwd": str(cwd), "paths": paths}
+            return arguments, arguments
+
+        key = "source" if name == ATTACH_MEDIA_TOOL_NAME else "path"
+        raw_path = arguments.get(key)
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return arguments, arguments
+        path = Path(raw_path.strip()).expanduser()
+        if name == ATTACH_MEDIA_TOOL_NAME and not path.is_absolute():
+            uri = urlparse(raw_path.strip())
+            if uri.scheme == "file":
+                path = file_uri_to_path(uri).expanduser()
+            elif uri.scheme:
+                return arguments, arguments
+        resolved = {**arguments, key: str((cwd / path).resolve())}
+        return resolved, resolved
+
+    def is_filesystem_runtime_tool(self, tool_name: str) -> bool:
+        from fast_agent.tools.composite_filesystem_runtime import CompositeFilesystemRuntime
+
+        runtime = self.filesystem_runtime
+        if isinstance(runtime, CompositeFilesystemRuntime) and runtime.reserves_tool_name(
+            tool_name
+        ):
+            # Direct calls to hidden delegated names must still be rejected by the
+            # filesystem router, not tried against a native tool or another backend.
+            return True
+        return runtime is not None and any(tool.name == tool_name for tool in runtime.tools)
 
     def filesystem_tool_names(self) -> set[str]:
         if self.filesystem_runtime is None:
@@ -842,6 +937,7 @@ class McpShellController:
             self.drop_local_filesystem_runtime()
             return
 
+        working_directory = self.session_working_directory or working_directory
         local_runtime = self.local_filesystem_runtime()
         if local_runtime is not None:
             if working_directory is not None:
@@ -1000,7 +1096,13 @@ class McpShellController:
 
         from fast_agent.tools.shell_runtime import ShellRuntime as ShellRuntimeCls
 
-        self._warn_if_invalid_shell_working_directory(working_directory)
+        session_cwd = (
+            self.session_working_directory
+            if self.shell_targets_host(external_runtime=None)
+            else None
+        )
+        if session_cwd is None:
+            self._warn_if_invalid_shell_working_directory(working_directory)
 
         shell_settings = self._resolve_shell_runtime_settings(llm)
         shell_tool_name, require_description = self.resolve_minimal_shell_tool_contract(llm)
@@ -1040,6 +1142,8 @@ class McpShellController:
             session_id_provider=self._session_id_provider,
             host=self._host,
         )
+        if session_cwd is not None:
+            self.shell_runtime.bind_session_working_directory(session_cwd)
         self.shell_runtime_enabled = self.shell_runtime.enabled
         self.shell_access_modes = access_modes if self.shell_runtime_enabled else ()
         self.maybe_enable_local_filesystem_runtime(

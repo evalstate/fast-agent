@@ -21,8 +21,14 @@ if TYPE_CHECKING:
     from fast_agent.acp.permission_store import PermissionStore
 
 
-class _ToolCallIdLookup(Protocol):
-    async def get_tool_call_id_for_tool_use(self, tool_use_id: str) -> str | None: ...
+class _ToolCallReservation(Protocol):
+    async def ensure_tool_call_exists(
+        self,
+        tool_use_id: str,
+        tool_name: str,
+        server_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> str: ...
 
 
 class ACPToolPermissionAdapter(ToolPermissionHandler):
@@ -33,13 +39,19 @@ class ACPToolPermissionAdapter(ToolPermissionHandler):
     generic MCP permission handler interface.
     """
 
+    requires_tool_use_id = True
+    # Host filesystem access must go through a permission-checked tool call.
+    requires_routed_file_access = True
+
     def __init__(
         self,
         connection: AgentSideConnection,
         session_id: str,
         store: PermissionStore | None = None,
         cwd: str | Path | None = None,
-        tool_handler: _ToolCallIdLookup | None = None,
+        tool_handler: _ToolCallReservation | None = None,
+        *,
+        persist: bool = True,
     ) -> None:
         """
         Initialize the adapter.
@@ -49,7 +61,8 @@ class ACPToolPermissionAdapter(ToolPermissionHandler):
             session_id: The ACP session ID
             store: Optional PermissionStore for persistence
             cwd: Working directory for the store (only used if store not provided)
-            tool_handler: Optional tool progress manager for toolCallId lookup
+            tool_handler: Optional tool progress manager for toolCallId reservation
+            persist: Whether to consult and offer to save persistent approvals
         """
         self._tool_handler = tool_handler
         self._manager = ACPToolPermissionManager(
@@ -57,6 +70,7 @@ class ACPToolPermissionAdapter(ToolPermissionHandler):
             session_id=session_id,
             store=store,
             cwd=cwd,
+            persist=persist,
         )
 
     @property
@@ -86,13 +100,11 @@ class ACPToolPermissionAdapter(ToolPermissionHandler):
         Returns:
             ToolPermissionResult indicating whether execution is allowed
         """
-        # Look up the ACP toolCallId if a streaming notification was already sent
-        # This ensures the permission request references the same tool call
         tool_call_id = None
         if tool_use_id and self._tool_handler:
-            acp_tool_call_id = await self._tool_handler.get_tool_call_id_for_tool_use(tool_use_id)
-            if acp_tool_call_id:
-                tool_call_id = acp_tool_call_id
+            tool_call_id = await self._tool_handler.ensure_tool_call_exists(
+                tool_use_id, tool_name, server_name, arguments
+            )
 
         result = await self._manager.check_permission(
             tool_name=tool_name,

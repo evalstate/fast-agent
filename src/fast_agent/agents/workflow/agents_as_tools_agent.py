@@ -224,6 +224,7 @@ from fast_agent.core.agent_tool_shape import (
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import ToolRunnerHookCapable
+from fast_agent.llm.provider.error_utils import child_error_detail, protect_provider_error_details
 from fast_agent.mcp.helpers.content_helpers import get_text, text_content
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompts.prompt_load import load_prompt
@@ -955,20 +956,18 @@ class AgentsAsToolsAgent(McpAgent):
         except Exception as exc:
             import traceback
 
-            logger.error(
-                "Child agent tool call failed",
-                data={
-                    "agent_name": child.name,
-                    "error": str(exc),
-                    "error_type": type(exc).__name__,
-                    "traceback": traceback.format_exc(),
-                },
+            detail = child_error_detail(exc)
+            data = {"agent_name": child.name, "error": detail, "error_type": type(exc).__name__}
+            if not protect_provider_error_details.get():
+                data["traceback"] = traceback.format_exc()
+            logger.error("Child agent tool call failed", data=data)
+            result = record(
+                CallToolResult(content=[text_content(f"Error: {detail}")], is_error=True)
             )
-            result = record(CallToolResult(content=[text_content(f"Error: {exc}")], is_error=True))
             await self._fail_child_tool_call(
                 tool_handler=tool_handler,
                 tool_call_id=tool_call_id,
-                error=str(exc),
+                error=detail,
             )
             return result
         finally:
@@ -1098,15 +1097,18 @@ class AgentsAsToolsAgent(McpAgent):
         try:
             clone = await child.spawn_detached_instance(name=instance_name)
         except Exception as exc:
+            detail = child_error_detail(exc)
             logger.error(
                 "Failed to spawn dedicated child instance",
                 data={
                     "tool_name": tool_name,
                     "agent_name": child.name,
-                    "error": str(exc),
+                    "error": detail,
                 },
             )
-            result = CallToolResult(content=[text_content(f"Spawn failed: {exc}")], is_error=True)
+            result = CallToolResult(
+                content=[text_content(f"Spawn failed: {detail}")], is_error=True
+            )
             run_trace.outcome("error")
             receipt(result)
             return result
@@ -1172,6 +1174,8 @@ class AgentsAsToolsAgent(McpAgent):
             return
         try:
             session = self._resolve_trajectory_session(child.name)
+            if session is None:
+                return
             await save_trajectory_record(
                 session,
                 TrajectoryRecord(
@@ -1210,10 +1214,16 @@ class AgentsAsToolsAgent(McpAgent):
                 },
             )
 
-    def _resolve_trajectory_session(self, child_name: str) -> "Session":
-        current_context = get_current_context()
+    def _resolve_trajectory_session(self, child_name: str) -> "Session | None":
         agent_context = self.context
         acp_context = agent_context.acp if agent_context else None
+        if (
+            agent_context is not None
+            and acp_context is not None
+            and agent_context.session_manager is None
+        ):
+            return None
+        current_context = get_current_context()
         session_store_scope = normalize_session_store_scope(
             getattr(acp_context, "session_store_scope", "workspace")
             if acp_context is not None

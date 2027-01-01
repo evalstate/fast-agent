@@ -1914,7 +1914,13 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             raise
         except APIError as error:
             if not is_tls_verification_error(error):
-                logger.error("Streaming APIError during Anthropic completion", exc_info=error)
+                logger.error(
+                    "Streaming APIError during Anthropic completion",
+                    data={
+                        "error_type": type(error).__name__,
+                        "status": getattr(error, "status_code", None),
+                    },
+                )
             raise
         except Exception as error:
             logger.error("Unexpected error during Anthropic stream processing", exc_info=error)
@@ -2382,7 +2388,13 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 ) = await self._process_stream(stream, model, capture_filename)
         except Exception as error:
             if isinstance(error, APIError) and not is_tls_verification_error(error):
-                logger.error("Streaming APIError during Anthropic completion", exc_info=error)
+                logger.error(
+                    "Streaming APIError during Anthropic completion",
+                    data={
+                        "error_type": type(error).__name__,
+                        "status": getattr(error, "status_code", None),
+                    },
+                )
             self._record_stream_outcome(
                 timed_stream.timing if timed_stream is not None else None,
                 error=error,

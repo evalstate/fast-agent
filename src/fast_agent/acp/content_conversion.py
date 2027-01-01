@@ -6,6 +6,7 @@ to Model Context Protocol (MCP) format for processing by fast-agent.
 """
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -24,7 +25,20 @@ from mcp_types import ContentBlock as MCPContentBlock
 
 from fast_agent.acp.types import ACPContentBlock
 from fast_agent.io.path_uri import file_uri_to_path
+from fast_agent.ptc.context_blocks import user_authored_content
 from fast_agent.utils.commandline import quote_commandline_token
+
+
+def user_visible_mcp_content(
+    blocks: Iterable[MCPContentBlock], *, as_typed: bool = False
+) -> list[MCPContentBlock]:
+    """Apply the same display policy to live tool results and saved transcripts."""
+    visible: list[MCPContentBlock] = []
+    for block in user_authored_content(blocks, as_typed=as_typed):
+        audience = block.annotations.audience if block.annotations else None
+        if not audience or "user" in audience:
+            visible.append(block)
+    return visible
 
 
 def is_assistant_visible_block(acp_content: ACPContentBlock) -> bool:

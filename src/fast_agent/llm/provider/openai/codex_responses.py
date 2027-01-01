@@ -3,12 +3,16 @@ from __future__ import annotations
 import base64
 import io
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from openai import AsyncOpenAI, AuthenticationError
 from PIL import Image, UnidentifiedImageError
 
-from fast_agent.core.exceptions import ModelConfigError, ProviderKeyError
+from fast_agent.core.exceptions import (
+    ModelConfigError,
+    ProviderCredentialRejectedError,
+    ProviderKeyError,
+)
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.queued_input import active_steering
 from fast_agent.history.turns import is_request_continuation
@@ -259,6 +263,34 @@ class CodexResponsesLLM(ResponsesLLM):
             return settings.base_url
         return CODEX_BASE_URL
 
+    def _configured_codex_key(self) -> str | None:
+        from fast_agent.llm.provider_key_manager import ProviderKeyManager
+
+        if self._init_api_key is not None:
+            return self._init_api_key
+        name = self.provider.config_name
+        return ProviderKeyManager.get_config_file_key(
+            name, self.context.config
+        ) or ProviderKeyManager.get_env_var(name)
+
+    def uses_stored_oauth(self) -> bool:
+        """Whether a stored OAuth login can affect the route's effective credential."""
+        return self._configured_codex_key() is None
+
+    def local_auth_state(self) -> Literal["authenticated", "unauthenticated", "unknown"]:
+        """Check configured or stored Codex credentials without refreshing anything."""
+        from fast_agent.llm.provider.openai.codex_oauth import load_codex_tokens
+
+        key = self._configured_codex_key()
+        if key is None:
+            tokens = load_codex_tokens()
+            if not tokens:
+                return "unauthenticated"
+            if tokens.is_expired():
+                return "unknown" if tokens.refresh_token else "unauthenticated"
+            key = tokens.access_token
+        return "authenticated" if parse_chatgpt_account_id(key) else "unauthenticated"
+
     def _codex_credentials_and_headers(self) -> tuple[str, dict[str, str]]:
         token = self._api_key()
         account_id = parse_chatgpt_account_id(token)
@@ -421,18 +453,13 @@ class CodexResponsesLLM(ResponsesLLM):
         )
         from fast_agent.llm.provider.openai.codex_oauth import get_codex_access_token
 
-        try:
-            token = get_codex_access_token(force_refresh=True)
-        except ProviderKeyError as refresh_err:
-            raise ProviderKeyError(
-                "Codex OAuth token rejected (401) and refresh failed",
-                "The Codex OAuth token is invalid and could not be refreshed automatically. "
-                "Run `fast-agent auth provider login codex` to reauthenticate.",
-            ) from refresh_err
+        # Let refresh errors retain their own meaning (e.g. rate limits aren't login failures).
+        token = get_codex_access_token(force_refresh=True)
         if token is None:
-            raise ProviderKeyError(
+            raise ProviderCredentialRejectedError(
                 "Codex OAuth token rejected (401)",
                 "Run `fast-agent auth provider login codex` to reauthenticate.",
+                status_code=401,
             )
         fresh_base_headers = self._build_websocket_headers()
         fresh_auth_headers = {

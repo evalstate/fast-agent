@@ -6,12 +6,15 @@ import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
+from fast_agent.acp.acp_context import ACPContext
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import Settings
+from fast_agent.context import Context
 from fast_agent.core.agent_app import AgentApp, AgentRefreshResult
 from fast_agent.core.fastagent import (
     AgentInstance,
@@ -22,6 +25,8 @@ from fast_agent.core.fastagent import (
 )
 from fast_agent.core.server_runtime import ServerRuntimeContext, run_mcp_server
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult
+from fast_agent.mcp_server_registry import ServerRegistry
+from fast_agent.session.context import attach_session_manager
 from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
 from fast_agent.tools.execution_environment import (
     ShellExecution,
@@ -35,6 +40,8 @@ from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from acp.agent.connection import AgentSideConnection
 
     from fast_agent.config import MCPServerSettings
     from fast_agent.core.fastagent import RuntimeCallbacks
@@ -419,6 +426,7 @@ async def test_runtime_instance_mcp_management_is_isolated_from_primary(
     monkeypatch.setattr(FastAgent, "_load_instance_settings", lambda self: config)
     monkeypatch.setattr("fast_agent.core.managed_runtime.config.get_settings", lambda: config)
     fast = FastAgent("TestAgent", parse_cli_args=False)
+    monkeypatch.setattr(fast.app, "_context", Context(config=config))
     runtime = _run_runtime()
     primary_agent = McpAgent(AgentConfig("main", servers=["primary-docs"]))
     session_agent = McpAgent(AgentConfig("main", servers=["session-docs"]))
@@ -459,6 +467,111 @@ async def test_runtime_instance_mcp_management_is_isolated_from_primary(
     assert (await instance.app.attach_mcp_server("main", "runtime-demo")).attached
     assert await instance.app.list_attached_mcp_servers("main") == ["runtime-demo"]
     assert await primary.app.list_attached_mcp_servers("main") == []
+
+
+@pytest.mark.asyncio
+async def test_acp_instances_and_clones_persist_each_turn_to_their_own_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = Settings(session_history=True)
+    monkeypatch.setattr(FastAgent, "_load_instance_settings", lambda self: settings)
+    monkeypatch.setattr("fast_agent.core.managed_runtime.config.get_settings", lambda: settings)
+    fast = FastAgent("TestAgent", parse_cli_args=False)
+    root = Context(
+        config=settings,
+        server_registry=ServerRegistry(config=settings),
+        runtime_mcp_server_names={"other": ("static-server",)},
+    )
+    monkeypatch.setattr(fast.app, "_context", root)
+    fast.agents = {
+        "main": {
+            "type": AgentType.BASIC,
+            "config": AgentConfig("main", model="passthrough"),
+        },
+    }
+    run_settings = RunSettings(
+        quiet_mode=True,
+        cli_model_override="passthrough",
+        no_home_mode=False,
+        server_mode=True,
+        transport="acp",
+        is_acp_server_mode=True,
+        reload_enabled=False,
+    )
+    runtime = fast._create_run_runtime(run_settings)
+    bootstrap = await fast._initialize_managed_run_state(runtime)
+    callbacks = fast._build_runtime_callbacks(bootstrap, run_settings)
+    instance_a, instance_b = await asyncio.gather(
+        callbacks.create_instance(), callbacks.create_instance()
+    )
+    agent_a, agent_b = instance_a.agents["main"], instance_b.agents["main"]
+    assert isinstance(agent_a, McpAgent) and isinstance(agent_b, McpAgent)
+    assert agent_a.context is not None and agent_b.context is not None
+    assert agent_a.context is not agent_b.context
+    assert agent_a.context.acp is None and agent_b.context.acp is None
+    assert agent_a.context.session_manager is None and agent_b.context.session_manager is None
+    assert agent_a.context.config is root.config is agent_b.context.config
+    assert agent_a.aggregator.context is agent_a.context
+    assert agent_b.aggregator.context is agent_b.context
+    assert agent_a.context.server_registry is not root.server_registry
+    assert agent_b.context.server_registry is not root.server_registry
+    assert agent_a.context.server_registry is not agent_b.context.server_registry
+    assert bootstrap.active_agents["main"].context is root
+    agent_a.context.runtime_mcp_server_names["other"] = ("session-server",)
+    assert root.runtime_mcp_server_names["other"] == ("static-server",)
+    assert agent_b.context.runtime_mcp_server_names["other"] == ("static-server",)
+
+    connection = AsyncMock()
+    managers = []
+    instances = (instance_a, instance_b)
+    try:
+        for label, instance in zip(("a", "b"), instances, strict=True):
+            cwd = tmp_path / label
+            cwd.mkdir()
+            manager = SessionManager(
+                cwd=cwd, home_override=cwd / ".fast-agent", retain_multiple=True
+            )
+            managers.append(manager)
+            attach_session_manager(instance, manager)
+            context = instance.agents["main"].context
+            assert context is not None
+            context.acp = ACPContext(
+                cast("AgentSideConnection", connection), label, session_cwd=str(cwd)
+            )
+
+        assert root.acp is None and root.session_manager is None
+        assert agent_a._shell_environment is not None and agent_b._shell_environment is not None
+        assert agent_a._shell_environment is not agent_b._shell_environment
+        assert agent_a._shell_environment is not runtime.shell_environment
+        assert agent_b._shell_environment is not runtime.shell_environment
+        clone = await agent_a.spawn_detached_instance()
+        try:
+            assert clone.context is agent_a.context
+            assert clone.aggregator.context is agent_a.context
+            assert clone._shell_environment is agent_a._shell_environment
+        finally:
+            await clone.shutdown()
+
+        await asyncio.gather(agent_a.generate("only from A"), agent_b.generate("only from B"))
+
+        for label, manager in zip(("a", "b"), managers, strict=True):
+            session = manager.get_owned_session(label)
+            assert session is not None
+            assert session.snapshot.continuation.cwd == str(tmp_path / label)
+            history_file = session.snapshot.continuation.agents["main"].history_file
+            assert history_file is not None
+            history = (session.directory / history_file).read_text()
+            assert f"only from {label.upper()}" in history
+            assert f"only from {'A' if label == 'b' else 'B'}" not in history
+        assert {
+            note.kwargs["session_id"] for note in connection.session_update.await_args_list
+        } == {"a", "b"}
+    finally:
+        for instance in (*instances, bootstrap.primary_instance):
+            await callbacks.dispose_instance(instance)
+        for manager in managers:
+            manager.close()
 
 
 @pytest.mark.asyncio

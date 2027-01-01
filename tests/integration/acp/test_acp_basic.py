@@ -90,15 +90,10 @@ async def test_acp_initialize_and_prompt_roundtrip(
     )
     assert agent_info is not None
     assert agent_info.name == "fast-agent-acp-test"
-    auth_methods = getattr(init_response, "auth_methods", None) or getattr(
-        init_response, "authMethods", None
-    )
-    assert auth_methods is not None
-    assert any(getattr(m, "id", None) == "fast-agent-ai-secrets" for m in auth_methods), (
-        "Expected fast-agent-ai-secrets auth method to be advertised"
-    )
-    # Ensure authenticate RPC is wired (no session required).
-    await connection.authenticate(method_id="fast-agent-ai-secrets")
+    assert init_response.auth_methods == []
+    assert init_response.agent_capabilities.auth is not None
+    assert init_response.agent_capabilities.auth.status is not None
+    assert (await connection.auth_status()).state == "not_required"
     # AgentCapabilities schema changed upstream; ensure we advertised prompt support.
     prompt_caps = getattr(init_response.agent_capabilities, "prompts", None) or getattr(
         init_response.agent_capabilities, "prompt_capabilities", None

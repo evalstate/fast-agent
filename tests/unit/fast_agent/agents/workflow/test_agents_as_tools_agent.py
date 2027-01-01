@@ -869,6 +869,38 @@ async def test_run_tools_emits_progress_for_child_agent():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 429])
+async def test_protected_child_error_redacts_tool_and_progress(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    from fast_agent.llm.provider.error_utils import protect_provider_error_details
+
+    class UpstreamError(Exception):
+        status_code = status
+
+    async def fail(*args, **kwargs):
+        raise UpstreamError("private-provider-response")
+
+    child = FakeChildAgent("child")
+    monkeypatch.setattr(child, "generate", fail)
+    agent = AgentsAsToolsAgent(AgentConfig("parent"), [child])
+    await agent.initialize()
+    handler = RecordingToolHandler()
+    policy = protect_provider_error_details.set(True)
+    try:
+        result = await agent._invoke_child_agent(
+            child, {"message": "hi"}, request_params=RequestParams(tool_execution_handler=handler)
+        )
+        assert result.is_error
+        assert handler.completes
+        assert "private-provider-response" not in str(result) + str(handler.completes)
+        assert str(status) in str(result)
+    finally:
+        protect_provider_error_details.reset(policy)
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_invoke_child_completes_tool_call_on_cancellation() -> None:
     child = CancellingChild("child")
     agent = AgentsAsToolsAgent(AgentConfig("parent"), [child])

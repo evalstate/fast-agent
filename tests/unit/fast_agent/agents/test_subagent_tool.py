@@ -743,6 +743,36 @@ async def test_subagent_omits_transcript_without_model_visible_environment(tmp_p
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_ephemeral_acp_children_do_not_use_an_ambient_session(tmp_path: Path) -> None:
+    from fast_agent.acp.acp_context import ACPContext
+    from fast_agent.agents.workflow.agents_as_tools_agent import AgentsAsToolsAgent
+
+    with _parent_session(tmp_path) as (manager, unrelated):
+        # Even a matching ID in an embedded application's manager does not give
+        # this ACP instance permission to persist anything there.
+        acp = ACPContext(
+            connection=cast("AgentSideConnection", object()),
+            session_id=unrelated.session_id,
+            session_cwd=str(tmp_path),
+        )
+        parent = AgentsAsToolsAgent(
+            AgentConfig("parent", model="passthrough", subagents=True),
+            agents=[],
+            context=Context(acp=acp, server_registry=ServerRegistry()),
+        )
+        try:
+            await parent.attach_llm(inspecting_factory([]))
+            assert install_subagent_tool(parent)
+            result = await parent.call_tool(SUBAGENT_TOOL_NAME, {"message": "ephemeral"})
+            assert not result.is_error, get_text(result.content[0])
+            assert not manager.list_child_sessions(unrelated)
+            assert parent._resolve_trajectory_session("child") is None
+        finally:
+            await parent.shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 @pytest.mark.parametrize("runtime_kind", ["filesystem", "terminal"])
 async def test_subagent_omits_server_transcript_for_acp_runtime(
     tmp_path,
@@ -856,6 +886,25 @@ async def test_cancellation_during_finalization_removes_unreturned_transcript(tm
     assert not Path(artifact.path).exists()
     await parent.shutdown()
     await environment.close()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_protected_subagent_error_omits_upstream_detail() -> None:
+    from fast_agent.llm.provider.error_utils import protect_provider_error_details
+
+    parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
+    await parent.attach_llm(lambda agent, **kwargs: FailingLLM(name=agent.name, **kwargs))
+    assert install_subagent_tool(parent)
+
+    policy = protect_provider_error_details.set(True)
+    try:
+        result = await parent.call_tool(SUBAGENT_TOOL_NAME, {"message": "test"})
+        assert result.is_error
+        assert "simulated failure" not in str(result)
+    finally:
+        protect_provider_error_details.reset(policy)
+        await parent.shutdown()
 
 
 @pytest.mark.unit

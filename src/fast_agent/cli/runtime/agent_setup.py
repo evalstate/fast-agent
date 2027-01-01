@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 import uuid
 from contextlib import AsyncExitStack, suppress
+from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -31,7 +33,7 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
 from fast_agent.ui.startup_screen import restore_startup_screen, startup_screen
 from fast_agent.utils.commandline import join_commandline
-from fast_agent.utils.text import strip_casefold
+from fast_agent.utils.text import strip_casefold, strip_to_none
 from fast_agent.utils.transports import uses_mcp_remote_transport, uses_protocol_stdio
 
 from .harness_startup import (
@@ -1054,7 +1056,11 @@ async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> s
     return "model picker"
 
 
-async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | None:
+class _StartupAction(Enum):
+    ACP_SETUP = "acp_setup"
+
+
+async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | _StartupAction | None:
     if request.force_model_picker:
         settings = _load_request_settings(request)
         if not _should_prompt_for_model_picker(request):
@@ -1125,6 +1131,19 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
     if can_prompt_for_model:
         return await _pick_startup_model(request, settings)
 
+    # Only an absent model starts setup. An unresolved reference or a broken
+    # card must still go through normal validation, not look like a clean start.
+    if (
+        request.mode == "serve"
+        and request.transport == "acp"
+        and not request.agent_cards
+        and not request.card_tools
+        and not request.model_base_url
+        and strip_to_none(settings.default_model) is None
+        and strip_to_none(os.getenv("FAST_AGENT_MODEL")) is None
+    ):
+        return _StartupAction.ACP_SETUP
+
     return None
 
 
@@ -1154,7 +1173,9 @@ async def _resolve_hc_child_fallback_model(
 
 
 def _serve_permissions_enabled(request: AgentRunRequest) -> bool:
-    return request.permissions_enabled and not (request.no_home and request.mode == "serve")
+    return request.permissions_enabled and not (
+        request.no_home and request.mode == "serve" and request.transport != "acp"
+    )
 
 
 def _request_instruction(request: AgentRunRequest) -> str | None:
@@ -1838,10 +1859,15 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         restore_startup_screen()
         typer.echo(str(exc), err=True)
         raise SystemExit(1) from exc
+    _configure_stdio_server_console(request)
+    if startup_model_source_override is _StartupAction.ACP_SETUP:
+        from fast_agent.acp.server.setup import run_acp_setup
+
+        await run_acp_setup()
+        return
+
     serve_permissions_enabled = _serve_permissions_enabled(request)
     instruction = _request_instruction(request)
-    _configure_stdio_server_console(request)
-
     fast = _build_fast_agent(request)
     if (status := exit_status.get()) is not None:
         settings = fast._settings

@@ -210,7 +210,10 @@ def test_serve_command_builds_run_request() -> None:
     assert first_stdio_config.args == ["tool_server.py"]
 
 
-def test_serve_command_no_home_forces_permissions_disabled() -> None:
+@pytest.mark.parametrize("no_permissions", [False, True])
+def test_serve_command_no_home_preserves_explicit_acp_approval_setting(
+    no_permissions: bool,
+) -> None:
     ctx = typer.Context(TyperCommand("serve"))
     request = serve_command._build_run_request(
         ctx=ctx,
@@ -235,13 +238,13 @@ def test_serve_command_no_home_forces_permissions_disabled() -> None:
         port=7010,
         shell=False,
         instance_scope=serve_command.InstanceScope.CONNECTION,
-        no_permissions=False,
+        no_permissions=no_permissions,
         reload=False,
         watch=False,
     )
 
     assert request.no_home is True
-    assert request.permissions_enabled is False
+    assert request.permissions_enabled is (not no_permissions)
 
 
 def test_serve_command_builds_request_with_missing_shell_cwd_override() -> None:

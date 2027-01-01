@@ -111,18 +111,27 @@ async def handle_status_system(handler: "SlashCommandHandler") -> str:
     return render_system_prompt_markdown(summary, heading="system prompt")
 
 
-def _session_permissions_path(handler: "SlashCommandHandler") -> Path:
+def _session_permissions_path(handler: "SlashCommandHandler") -> Path | None:
+    if handler._no_home:
+        return None
     acp_context = handler._acp_context
     if acp_context and acp_context.permission_handler:
         return acp_context.permission_handler.manager.permissions_path
     return resolve_permissions_path(acp_context.session_cwd if acp_context else None)
 
 
+def _permissions_without_store_message(handler: "SlashCommandHandler") -> str:
+    acp_context = handler._acp_context
+    if acp_context and acp_context.permission_handler:
+        return "Tool approvals are one-time only. No permission store is used."
+    return "Tool permission requests are disabled. No permission store is used."
+
+
 def handle_status_auth(handler: "SlashCommandHandler") -> str:
     heading = "permissions"
-    if handler._no_home:
-        return "Permissions are disabled in --no-home mode."
     auths_path = _session_permissions_path(handler)
+    if auths_path is None:
+        return _permissions_without_store_message(handler)
     try:
         content = read_permissions_text(auths_path)
         message = strip_to_none(content) or "No permissions set"
@@ -137,9 +146,9 @@ def handle_status_auth(handler: "SlashCommandHandler") -> str:
 
 async def handle_status_authreset(handler: "SlashCommandHandler") -> str:
     heading = "reset permissions"
-    if handler._no_home:
-        return "Permissions are disabled in --no-home mode."
     auths_path = _session_permissions_path(handler)
+    if auths_path is None:
+        return _permissions_without_store_message(handler)
     try:
         removed = await reset_permissions(auths_path)
         message = (

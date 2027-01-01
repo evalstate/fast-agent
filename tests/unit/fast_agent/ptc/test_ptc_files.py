@@ -30,7 +30,7 @@ pytest.importorskip("pydantic_monty")
 
 @asynccontextmanager
 async def _agent(
-    tmp_path: Path, *, type_check: bool = True
+    tmp_path: Path, *, type_check: bool = True, session_cwd: Path | None = None
 ) -> AsyncGenerator[tuple[McpAgent, str]]:
     """Yield a code-only PTC agent working in ``tmp_path`` and its sandbox shell function."""
     environment = LocalEnvironment(logger=get_logger(__name__), working_directory=tmp_path)
@@ -45,6 +45,8 @@ async def _agent(
         ),
     )
     try:
+        if session_cwd is not None:
+            agent.bind_session_working_directory(session_cwd)
         await agent.list_tools()
         runtime = agent._ptc.runtime()
         assert runtime is not None
@@ -355,6 +357,21 @@ async def test_a_relative_agent_directory_resolves_for_the_sandbox(tmp_path, mon
     work = (tmp_path / "work").resolve().as_posix()
     assert _value(written) == [work, work]
     assert (tmp_path / "work" / "out.txt").read_text() == "hi"
+
+
+@pytest.mark.asyncio
+async def test_acp_binding_reaches_ptc_file_apis_and_shell(tmp_path: Path) -> None:
+    session = tmp_path / "session"
+    session.mkdir()
+    async with _agent(tmp_path, session_cwd=session) as (agent, shell):
+        result = await _run(
+            agent,
+            "open('out.txt', 'w').write('session')\nimport os\n"
+            f"[os.getcwd(), (await {shell}(command='pwd'))['stdout'].strip()]",
+        )
+    assert _value(result) == [session.as_posix(), session.as_posix()]
+    assert (session / "out.txt").read_text() == "session"
+    assert not (tmp_path / "out.txt").exists()
 
 
 @pytest.mark.asyncio

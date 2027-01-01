@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from acp.client.connection import ClientSideConnection
+    from acp.schema import ClientCapabilities, Implementation, InitializeResponse
 
 
 class _HasSessionId(Protocol):
@@ -48,3 +52,53 @@ async def wait_for_notifications(
 async def require_notifications(client: Any, timeout: float = 2.0) -> None:
     """Wait for at least one ACP notification, raising AssertionError on timeout."""
     await wait_for_notifications(client, count=1, timeout=timeout, require=True)
+
+
+async def _read_stream(stream: asyncio.StreamReader | None, *, limit: int = 2000) -> str:
+    if stream is None:
+        return ""
+    try:
+        data = await asyncio.wait_for(stream.read(), timeout=0.2)
+    except Exception:
+        return ""
+    return data.decode("utf-8", errors="replace")[:limit]
+
+
+async def initialize_agent(
+    connection: ClientSideConnection,
+    process: asyncio.subprocess.Process,
+    *,
+    protocol_version: int,
+    client_capabilities: ClientCapabilities,
+    client_info: Implementation,
+    timeout: float = 10.0,
+) -> InitializeResponse:
+    try:
+        return await asyncio.wait_for(
+            connection.initialize(
+                protocol_version=protocol_version,
+                client_capabilities=client_capabilities,
+                client_info=client_info,
+            ),
+            timeout=timeout,
+        )
+    except Exception as exc:
+        process_exited = process.returncode is not None
+        if not process_exited:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=0.1)
+            except asyncio.TimeoutError:
+                process_exited = False
+            else:
+                process_exited = True
+
+        stdout = await _read_stream(process.stdout)
+        stderr = await _read_stream(process.stderr)
+        if process_exited:
+            raise AssertionError(
+                "ACP agent process exited before initialization completed. "
+                f"returncode={process.returncode} stdout={stdout!r} stderr={stderr!r}"
+            ) from exc
+        raise AssertionError(
+            f"Timed out waiting for ACP agent initialization. stdout={stdout!r} stderr={stderr!r}"
+        ) from exc

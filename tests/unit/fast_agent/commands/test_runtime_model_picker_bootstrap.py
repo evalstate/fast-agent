@@ -977,6 +977,36 @@ async def test_run_agent_request_persists_and_reloads_last_used_for_shell_mode(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["cli", "env", "config", "card", "card-tool", "mcp"])
+async def test_acp_setup_does_not_hide_invalid_configuration_or_start_for_other_transports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FAST_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("FAST_AGENT_HOME", raising=False)
+    monkeypatch.setattr("fast_agent.integrations.hc_children.is_hc_child_terminal", lambda: False)
+    monkeypatch.setattr(config_module, "_settings", None)
+    request = _make_request()
+    request.mode = "serve"
+    request.transport = "acp"
+    if source == "cli":
+        request.model = "$missing.model"
+    elif source == "env":
+        monkeypatch.setenv("FAST_AGENT_MODEL", "$missing.model")
+    elif source == "config":
+        (tmp_path / "fast-agent.yaml").write_text('default_model: "$missing.model"\n')
+    elif source == "card":
+        request.agent_cards = ["missing.md"]
+    elif source == "card-tool":
+        request.card_tools = ["missing.md"]
+    else:
+        request.transport = "http"
+
+    # Leave startup and validation to the regular runner, not the setup responder.
+    assert await _select_startup_model_if_needed(request) is None
+
+
+@pytest.mark.asyncio
 async def test_run_agent_request_does_not_use_last_used_for_noninteractive_startup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

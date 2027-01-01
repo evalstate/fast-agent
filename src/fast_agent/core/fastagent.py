@@ -152,6 +152,7 @@ class RuntimeCallbacks:
     attach_agent_tools_source: Callable[[str, Sequence[str]], Awaitable[list[str]]]
     detach_agent_tools_source: Callable[[str, Sequence[str]], Awaitable[list[str]]]
     dump_agent_card: Callable[[str], Awaitable[str]]
+    get_registry_version: Callable[[], int]
 
     def instance_factory(self) -> CallableAgentInstanceFactory:
         return CallableAgentInstanceFactory(
@@ -1306,15 +1307,20 @@ class AgentInstance:
     app: AgentApp
     agents: dict[str, "AgentProtocol"]
     registry_version: int = 0
+    owned_shell_environment: ShellEnvironment | None = None
 
     async def shutdown(self) -> None:
-        for agent in self.agents.values():
-            try:
-                shutdown = getattr(agent, "shutdown", None)
-                if shutdown is None:
-                    continue
-                result = shutdown()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception:
-                block_fast_exit("agent.shutdown.failed")
+        try:
+            for agent in self.agents.values():
+                try:
+                    shutdown = getattr(agent, "shutdown", None)
+                    if shutdown is None:
+                        continue
+                    result = shutdown()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    block_fast_exit("agent.shutdown.failed")
+        finally:
+            if self.owned_shell_environment is not None:
+                await self.owned_shell_environment.close()

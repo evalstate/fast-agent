@@ -48,7 +48,10 @@ def test_acp_command_builds_request_with_watch() -> None:
     assert request.watch is True
 
 
-def test_acp_command_no_home_forces_permissions_disabled() -> None:
+@pytest.mark.parametrize("no_permissions", [False, True])
+def test_acp_command_no_home_preserves_explicit_acp_approval_setting(
+    no_permissions: bool,
+) -> None:
     ctx = typer.Context(TyperCommand("acp"))
     request = acp_command._build_run_request(
         ctx=ctx,
@@ -72,14 +75,14 @@ def test_acp_command_no_home_forces_permissions_disabled() -> None:
         host="127.0.0.1",
         port=8010,
         shell=False,
-        no_permissions=False,
+        no_permissions=no_permissions,
         resume=None,
         reload=False,
         watch=False,
     )
 
     assert request.no_home is True
-    assert request.permissions_enabled is False
+    assert request.permissions_enabled is (not no_permissions)
 
 
 def test_acp_command_builds_request_with_missing_shell_cwd_override() -> None:
@@ -258,6 +261,7 @@ async def test_run_acp_server_resolves_use_client_tools_from_config_and_cli_over
             detach_agent_tools_source=None,
             dump_agent_card=None,
             reload_source=None,
+            get_registry_version=lambda: 0,
         )
         return cast(
             "ServerRuntimeContext",

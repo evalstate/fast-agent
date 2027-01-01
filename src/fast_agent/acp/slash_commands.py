@@ -248,6 +248,8 @@ class SlashCommandHandler:
         set_current_mode_callback: Callable[[str], Awaitable[None] | None] | None = None,
         instruction_resolver: Callable[[str], Awaitable[str | None]] | None = None,
         no_home: bool = False,
+        provider_setup_callback: Callable[[str, AgentProtocol | None], Awaitable[str]]
+        | None = None,
     ):
         """
         Initialize the slash command handler.
@@ -266,6 +268,7 @@ class SlashCommandHandler:
         self.instance = instance
         self.primary_agent_name = primary_agent_name
         self._logger = get_logger(__name__)
+        self._provider_setup_callback = provider_setup_callback
         # Track current agent (can change via setSessionMode). Ensure it exists.
         if primary_agent_name in instance.agents:
             self.current_agent_name = primary_agent_name
@@ -324,6 +327,18 @@ class SlashCommandHandler:
             return lambda arguments: getattr(module, function)(self, arguments)
 
         specs = (
+            _BuiltinSlashCommandSpec(
+                "setup",
+                "Show model-provider setup and reconnect instructions (no credentials in chat)",
+                self._handle_provider_setup,
+                available=lambda: self._provider_setup_callback is not None,
+            ),
+            _BuiltinSlashCommandSpec(
+                "login",
+                "Show how to sign in to the model provider outside chat",
+                self._handle_provider_setup,
+                available=lambda: self._provider_setup_callback is not None,
+            ),
             _BuiltinSlashCommandSpec(
                 "status",
                 "Show fast-agent diagnostics",
@@ -469,6 +484,14 @@ class SlashCommandHandler:
             ),
         )
         return {spec.name: spec for spec in specs}
+
+    async def _handle_provider_setup(self, arguments: str) -> str:
+        if arguments.strip():
+            return "Use /setup or /login without arguments. Do not put credentials in chat."
+        assert self._provider_setup_callback is not None
+        return await self._provider_setup_callback(
+            self.current_agent_name, self._get_current_agent()
+        )
 
     def get_available_commands(self) -> list[AvailableCommand]:
         """Get combined session commands and current agent's commands."""
@@ -854,6 +877,15 @@ class SlashCommandHandler:
         """
         original_command_name = command_name
         normalized_command_name = strip_casefold(command_name)
+        # Arguments (e.g. /mcp connect --auth) and unknown command names are user input.
+        self._logger.info(
+            "Processing slash command",
+            name="acp_slash_command",
+            session_id=self.session_id,
+            command=normalized_command_name
+            if normalized_command_name in self._session_commands
+            else "other",
+        )
 
         # Legacy card-level plugins can survive config migration. Never let
         # those shadow the native route or bypass the session command policy.

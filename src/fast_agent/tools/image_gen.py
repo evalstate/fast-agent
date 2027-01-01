@@ -28,6 +28,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.progress_payloads import build_progress_payload
 from fast_agent.event_progress import ProgressAction
 from fast_agent.io.path_uri import local_file_url_path
+from fast_agent.llm.provider.error_utils import protect_provider_error_details
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.tool_result_metadata import set_tool_result_media_preview
@@ -872,6 +873,8 @@ def _format_bytes(num_bytes: int) -> str:
 
 
 def _extract_error_message(response: httpx.Response) -> str:
+    if protect_provider_error_details.get():
+        return f"HTTP {response.status_code}"
     try:
         payload = response.json()
     except ValueError:
@@ -2001,7 +2004,12 @@ class ImageGenRuntime:
             await _notify_handler_complete(success=False, content=None, error="cancelled")
             raise
         except Exception as exc:
-            message = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+            if protect_provider_error_details.get() and isinstance(exc, httpx.HTTPError):
+                message = "Image provider request failed"
+            else:
+                message = (
+                    str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+                )
             logger.warning(f"Image generation tool {name} failed: {message}")
             if progress_started:
                 self._emit_progress(

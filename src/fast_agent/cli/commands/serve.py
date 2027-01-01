@@ -303,11 +303,7 @@ def serve(
         "--instance-scope",
         help="Control how clients receive isolated agent instances. ACP is always connection-scoped.",
     ),
-    no_permissions: bool = typer.Option(
-        False,
-        "--no-permissions",
-        help="Disable tool permission requests (allow all tool executions without asking) - ACP only",
-    ),
+    no_permissions: bool = CommonAgentOptions.no_permissions(),
     missing_shell_cwd: MissingShellCwdPolicy | None = typer.Option(
         None,
         "--missing-shell-cwd",

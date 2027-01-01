@@ -3,6 +3,7 @@ Interface definitions to prevent circular imports.
 This module defines protocols (interfaces) that can be used to break circular dependencies.
 """
 
+from collections.abc import Mapping
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -43,7 +44,7 @@ class ServerRegistryProtocol(Protocol):
     """Configuration and capability storage used by MCP clients."""
 
     @property
-    def registry(self) -> dict[str, "MCPServerSettings"]: ...
+    def registry(self) -> Mapping[str, "MCPServerSettings"]: ...
 
     @property
     def active_home(self) -> "str | Path | None": ...

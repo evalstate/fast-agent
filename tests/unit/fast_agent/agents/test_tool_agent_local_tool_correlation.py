@@ -5,6 +5,7 @@ import pytest
 from fastmcp.tools import ToolResult
 from mcp_types import CallToolRequest, CallToolRequestParams, ContentBlock, Tool
 
+from fast_agent.acp.tool_call_context import acp_tool_call_context, get_acp_tool_call_meta
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.llm.internal.passthrough import PassthroughLLM
@@ -118,11 +119,13 @@ async def test_sequential_local_tools_receive_correlation_context_and_reset() ->
 @pytest.mark.asyncio
 async def test_parallel_local_tools_keep_independent_correlation_contexts() -> None:
     observed: dict[str, LocalToolInvocationContext] = {}
+    parents: dict[str, dict[str, Any] | None] = {}
 
     async def first_tool() -> str:
         context = _context()
         await asyncio.sleep(0)
         observed["first"] = _context()
+        parents["first"] = get_acp_tool_call_meta()
         assert observed["first"] == context
         return "first"
 
@@ -130,6 +133,7 @@ async def test_parallel_local_tools_keep_independent_correlation_contexts() -> N
         context = _context()
         await asyncio.sleep(0)
         observed["second"] = _context()
+        parents["second"] = get_acp_tool_call_meta()
         assert observed["second"] == context
         return "second"
 
@@ -142,11 +146,19 @@ async def test_parallel_local_tools_keep_independent_correlation_contexts() -> N
         }
     )
 
-    await agent.generate(
-        "run",
-        request_params=RequestParams(tool_execution_handler=handler),
-    )
+    with acp_tool_call_context(parent_tool_call_id="outer"):
+        await agent.generate(
+            "run",
+            request_params=RequestParams(tool_execution_handler=handler),
+        )
+        assert get_acp_tool_call_meta() == {"parentToolCallId": "outer"}
 
+    # A nested call (e.g. from a built-in subagent) belongs to its immediate
+    # tool, not to the outer sandbox or the provider's correlation ID.
+    assert parents == {
+        "first": {"parentToolCallId": "local-first_tool"},
+        "second": {"parentToolCallId": "local-second_tool"},
+    }
     assert observed == {
         "first": LocalToolInvocationContext(
             tool_name="first_tool",

@@ -42,6 +42,7 @@ from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction, ProgressEvent, SubagentMonitorSnapshot
 from fast_agent.llm.model_display_name import resolve_llm_display_name, resolve_model_display_name
+from fast_agent.llm.provider.error_utils import child_error_detail
 from fast_agent.mcp.helpers.content_helpers import text_content
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.session import (
@@ -571,7 +572,7 @@ def install_subagent_tool(
             cancellation = exc
         except Exception as exc:
             status = "failed"
-            response_text = f"Error: {exc!s}"
+            response_text = f"Error: {child_error_detail(exc)}"
             is_error = True
         finally:
             finalizer = asyncio.create_task(
@@ -843,6 +844,9 @@ def _create_child_session(
         parent_context.session_manager if parent_context is not None else None
     )
     acp = getattr(parent_context, "acp", None) if parent_context is not None else None
+    if acp is not None and manager is None:
+        # ACP persistence is opt-in via the session's own manager, never the host's.
+        return None
     acp_session_id = getattr(acp, "session_id", None)
     explicit_acp_id = acp_session_id if isinstance(acp_session_id, str) and acp_session_id else None
 

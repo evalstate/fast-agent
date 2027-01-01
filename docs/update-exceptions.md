@@ -537,10 +537,11 @@ Upgrade `mcp[skills]` and `mcp-types` together.
 
 ## `agent-client-protocol` (`acp`)
 
-- **`field_meta` attribute for wire `_meta` (`src/fast_agent/acp/tool_progress.py`)**
-  - Relies on the ACP Python SDK's `field_meta` attribute name when setting or
-    reading `_meta` on update payloads.
-  - Check on upgrade: verify `field_meta` naming/aliasing on ACP schema models.
+- **`field_meta` attribute for wire `_meta` (`src/fast_agent/acp/tool_progress.py`, `src/fast_agent/acp/tool_permissions.py`)**
+  - Relies on the ACP Python SDK's `field_meta` attribute name for nested tool
+    updates and the tool call in a permission request.
+  - Check on upgrade: verify `field_meta` naming/aliasing on ACP schema models,
+    including `_meta.parentToolCallId` in `tests/unit/acp/test_tool_progress.py`.
 - **Removed private `ToolCallTracker._calls` access (`src/fast_agent/acp/tool_progress.py`)**
   - `cleanup_session_tools()` previously inspected `ToolCallTracker._calls`; it
     now forgets locally tracked external IDs via the public `tracker.forget()`

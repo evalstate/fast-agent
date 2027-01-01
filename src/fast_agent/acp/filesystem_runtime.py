@@ -8,6 +8,8 @@ security compared to direct file system access.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from acp.schema import FileEditToolCallContent, ToolCallProgress
@@ -16,6 +18,7 @@ from mcp_types import CallToolResult, Tool
 from fast_agent import trace
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.helpers.content_helpers import text_content
+from fast_agent.mcp.tool_permission_handler import correlate_tool_use_id
 from fast_agent.mcp.tool_result_metadata import set_fatal_tool_error
 from fast_agent.tools.filesystem_tool_args import (
     parse_read_text_file_arguments,
@@ -76,7 +79,7 @@ class ACPFilesystemRuntime:
 
     This runtime implements the "read_text_file" and "write_text_file" tools by delegating
     to the ACP client's filesystem capabilities. The client (e.g., Zed editor) handles
-    file access and permissions, providing a secure sandboxed environment.
+    file access and permissions.
     """
 
     def __init__(
@@ -89,6 +92,8 @@ class ACPFilesystemRuntime:
         enable_write: bool = True,
         tool_handler: "ToolExecutionHandler | None" = None,
         permission_handler: "ToolPermissionHandler | None" = None,
+        *,
+        session_cwd: str | None = None,
     ):
         """
         Initialize the ACP filesystem runtime.
@@ -111,6 +116,7 @@ class ACPFilesystemRuntime:
         self._enable_write = enable_write
         self._tool_handler = tool_handler
         self._permission_handler = permission_handler
+        self._session_cwd = Path(session_cwd) if session_cwd is not None else None
 
         self._read_tool = set_tool_source(build_read_text_file_tool(), ACP_FILESYSTEM_TOOL_SOURCE)
         self._write_tool = set_tool_source(build_write_text_file_tool(), ACP_FILESYSTEM_TOOL_SOURCE)
@@ -161,6 +167,12 @@ class ACPFilesystemRuntime:
 
         return _fatal_error_result(f"Error: unsupported ACP filesystem tool '{name}'.")
 
+    def _session_path(self, path: str) -> str:
+        # Do not resolve symlinks or collapse '..' on behalf of the client.
+        if self._session_cwd is None or Path(path).is_absolute():
+            return path
+        return str(self._session_cwd / path)
+
     async def read_text_file(
         self, arguments: dict[str, Any] | None, tool_use_id: str | None = None
     ) -> CallToolResult:
@@ -176,13 +188,16 @@ class ACPFilesystemRuntime:
         """
         try:
             parsed = parse_read_text_file_arguments(arguments)
+            path = self._session_path(parsed.path)
+            parsed = replace(parsed, path=path, payload={**parsed.payload, "path": path})
         except ValueError as exc:
             return _error_result(str(exc))
 
+        tool_use_id = correlate_tool_use_id(tool_use_id, self._permission_handler)
         self.logger.info(
             "Reading file via ACP filesystem",
             session_id=self.session_id,
-            path=parsed.path,
+            tool_use_id=tool_use_id,
         )
 
         tool_call_id = (
@@ -202,10 +217,10 @@ class ACPFilesystemRuntime:
         if denied_result is not None:
             return denied_result
 
-        if tool_call_id is None:
-            tool_call_id = await self._ensure_tool_call(
-                READ_TEXT_FILE_TOOL_NAME, parsed.payload, tool_use_id
-            )
+        tool_call_id = (
+            await self._notify_tool_start(READ_TEXT_FILE_TOOL_NAME, parsed.payload, tool_use_id)
+            or tool_call_id
+        )
 
         record_read(parsed)
         try:
@@ -221,7 +236,7 @@ class ACPFilesystemRuntime:
             self.logger.info(
                 "File read completed",
                 session_id=self.session_id,
-                path=parsed.path,
+                tool_call_id=tool_call_id,
                 content_length=len(content),
             )
 
@@ -232,10 +247,10 @@ class ACPFilesystemRuntime:
 
         except Exception as e:
             self.logger.error(
-                f"Error reading file: {e}",
+                "Error reading ACP file",
                 session_id=self.session_id,
-                path=parsed.path,
-                exc_info=True,
+                tool_call_id=tool_call_id,
+                error_type=type(e).__name__,
             )
 
             await self._notify_tool_complete(tool_call_id, False, None, str(e))
@@ -257,13 +272,16 @@ class ACPFilesystemRuntime:
         """
         try:
             parsed = parse_write_text_file_arguments(arguments)
+            path = self._session_path(parsed.path)
+            parsed = replace(parsed, path=path, payload={**parsed.payload, "path": path})
         except ValueError as exc:
             return _error_result(str(exc))
 
+        tool_use_id = correlate_tool_use_id(tool_use_id, self._permission_handler)
         self.logger.info(
             "Writing file via ACP filesystem",
             session_id=self.session_id,
-            path=parsed.path,
+            tool_use_id=tool_use_id,
             content_length=len(parsed.content),
         )
 
@@ -296,10 +314,10 @@ class ACPFilesystemRuntime:
         if denied_result is not None:
             return denied_result
 
-        if tool_call_id is None:
-            tool_call_id = await self._ensure_tool_call(
-                WRITE_TEXT_FILE_TOOL_NAME, display_arguments, tool_use_id
-            )
+        tool_call_id = (
+            await self._notify_tool_start(WRITE_TEXT_FILE_TOOL_NAME, display_arguments, tool_use_id)
+            or tool_call_id
+        )
 
         old_text = await self._read_existing_text(parsed.path)
 
@@ -324,7 +342,7 @@ class ACPFilesystemRuntime:
             self.logger.info(
                 "File write completed",
                 session_id=self.session_id,
-                path=parsed.path,
+                tool_call_id=tool_call_id,
             )
 
             result = _success_result(
@@ -338,10 +356,10 @@ class ACPFilesystemRuntime:
 
         except Exception as e:
             self.logger.error(
-                f"Error writing file: {e}",
+                "Error writing ACP file",
                 session_id=self.session_id,
-                path=parsed.path,
-                exc_info=True,
+                tool_call_id=tool_call_id,
+                error_type=type(e).__name__,
             )
 
             await self._notify_tool_complete(tool_call_id, False, None, str(e))
@@ -382,7 +400,9 @@ class ACPFilesystemRuntime:
                 tool_use_id=tool_use_id,
             )
         except Exception as e:
-            self.logger.error(f"Error checking file {action} permission: {e}", exc_info=True)
+            self.logger.error(
+                f"Error checking file {action} permission", error_type=type(e).__name__
+            )
             return f"Permission check failed: {e}"
 
         if permission_result.allowed:
@@ -391,7 +411,7 @@ class ACPFilesystemRuntime:
         self.logger.info(
             f"File {_PERMISSION_ACTION_LOG_LABELS.get(action, action)} denied by permission handler",
             data={
-                "path": path,
+                "tool_use_id": tool_use_id,
                 "cancelled": permission_result.is_cancelled,
             },
         )
@@ -429,23 +449,32 @@ class ACPFilesystemRuntime:
         self,
         tool_name: str,
         arguments: dict[str, Any],
-        tool_use_id: str | None,
+        tool_use_id: str,
     ) -> str | None:
         if self._tool_handler is None:
             return None
         try:
-            if tool_use_id:
-                return await self._tool_handler.ensure_tool_call_exists(
-                    tool_use_id=tool_use_id,
-                    tool_name=tool_name,
-                    server_name=ACP_FILESYSTEM_TOOL_SOURCE,
-                    arguments=arguments,
-                )
+            return await self._tool_handler.ensure_tool_call_exists(
+                tool_use_id=tool_use_id,
+                tool_name=tool_name,
+                server_name=ACP_FILESYSTEM_TOOL_SOURCE,
+                arguments=arguments,
+            )
+        except Exception as e:
+            self.logger.error(f"Error ensuring tool call for {tool_name}: {e}", exc_info=True)
+            return None
+
+    async def _notify_tool_start(
+        self, tool_name: str, arguments: dict[str, Any], tool_use_id: str | None
+    ) -> str | None:
+        if self._tool_handler is None:
+            return None
+        try:
             return await self._tool_handler.on_tool_start(
                 tool_name, ACP_FILESYSTEM_TOOL_SOURCE, arguments, tool_use_id
             )
         except Exception as e:
-            self.logger.error(f"Error ensuring tool call for {tool_name}: {e}", exc_info=True)
+            self.logger.error(f"Error in tool start handler: {e}", exc_info=True)
             return None
 
     async def _notify_tool_complete(

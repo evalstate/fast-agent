@@ -144,6 +144,7 @@ class McpPtcCoordinator:
         call_unrouted_tool: UnroutedToolExecutor,
         llm_provider: Callable[[], FastAgentLLMProtocol | None] | None = None,
         environment_supported: Callable[[], bool] | None = None,
+        allow_direct_file_io: Callable[[], bool] | None = None,
         on_canonical_changed: CanonicalPtcSync | None = None,
         working_directory_provider: Callable[[], str] | None = None,
         display_provider: Callable[[], ConsoleDisplay] | None = None,
@@ -165,6 +166,7 @@ class McpPtcCoordinator:
             if environment_supported is not None
             else self._local_environment_supported
         )
+        self._allow_direct_file_io = allow_direct_file_io
         self._on_canonical_changed = on_canonical_changed
         self._working_directory_provider: Callable[[], str] = (
             working_directory_provider
@@ -346,7 +348,11 @@ class McpPtcCoordinator:
             return None
         assert self._context is not None and self._context.config is not None
         if self._runtime is None:
-            self._runtime = ProgrammaticToolRuntime(self._context.config.ptc, ledger=self._names)
+            self._runtime = ProgrammaticToolRuntime(
+                self._context.config.ptc,
+                ledger=self._names,
+                allow_direct_file_io=self._allow_direct_file_io,
+            )
             if self._runtime.helper_preview and (llm := self._llm_provider()):
                 self._runtime.set_helper_provider(llm.provider.config_name)
         self._runtime.function_names = self.decision.function_names
@@ -429,6 +435,8 @@ class McpPtcCoordinator:
     def sandbox_file_reads(self, *, shell_runtime_enabled: bool) -> SandboxFileReads | None:
         """Sandbox ``open()`` access when it replaces ``read_text_file``."""
         if not shell_runtime_enabled or not self.canonical:
+            return None
+        if self._allow_direct_file_io is not None and not self._allow_direct_file_io():
             return None
         assert self._context is not None and self._context.config is not None
         if any(

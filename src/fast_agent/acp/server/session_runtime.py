@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from acp.schema import (
@@ -20,11 +21,11 @@ from acp.schema import (
 from fast_agent.acp.acp_context import ACPContext, ClientInfo
 from fast_agent.acp.acp_context import ClientCapabilities as FAClientCapabilities
 from fast_agent.acp.filesystem_runtime import ACPFilesystemRuntime
-from fast_agent.acp.permission_store import PermissionStore
 from fast_agent.acp.protocols import (
     FilesystemRuntimeCapable,
     InstructionContextCapable,
     PlanTelemetryCapable,
+    SessionWorkingDirectoryCapable,
     ShellRuntimeCapable,
     WorkflowTelemetryCapable,
 )
@@ -34,7 +35,7 @@ from fast_agent.acp.server.common import (
 )
 from fast_agent.acp.server.mcp_server_conversion import (
     ACPConfiguredMCPServer,
-    convert_acp_mcp_server,
+    convert_acp_mcp_server_configs,
 )
 from fast_agent.acp.server.models import (
     ACPSessionState,
@@ -62,13 +63,16 @@ from fast_agent.core.prompt_templates import enrich_with_environment_context
 from fast_agent.interfaces import ACPAwareProtocol, AgentProtocol, LlmCapableProtocol
 from fast_agent.llm.usage_tracking import last_turn_usage
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
+from fast_agent.mcp.prompts.prompt_load import load_transcript_into_agent
 from fast_agent.mcp.types import McpAgentProtocol
+from fast_agent.session.context import attach_session_manager
 from fast_agent.tools.file_read_access import SKILL_READER_FILE_READS, FileReadAccess
 from fast_agent.types import RequestParams
 from fast_agent.workflow_telemetry import ACPPlanTelemetryProvider, ToolHandlerWorkflowTelemetry
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from fast_agent.acp.server.live_session_registry import ACPLiveSessionRegistry
     from fast_agent.config import MCPServerSettings
@@ -167,7 +171,6 @@ class _SessionInitialization:
     session_state: ACPSessionState
     instance: AgentInstance
     removed_session_mcp_servers: list[tuple[str, str]]
-    force_reconnect_targets: set[tuple[str, str]]
     created: bool
     tool_handler_created: bool = False
     permission_handler_created: bool = False
@@ -201,6 +204,10 @@ class SessionRuntimeHost(Protocol):
         session_state: ACPSessionState,
         instance: AgentInstance,
     ) -> Any: ...
+
+    def _stage_session_persisted_history(
+        self, candidate: ACPSessionState
+    ) -> AbstractAsyncContextManager[bool]: ...
 
     async def _rollback_session_initialization(self, session_id: str) -> None: ...
 
@@ -266,47 +273,24 @@ class ACPServerSessionRuntime:
         cwd: str | None = None,
     ) -> dict[str, SessionMCPServerState]:
         return {
-            server.name: SessionMCPServerState(
-                server_name=server.name,
-                server_config=deepcopy(convert_acp_mcp_server(server, cwd=cwd)),
-                attached=True,
-            )
-            for server in mcp_servers
+            name: SessionMCPServerState(server_name=name, server_config=config)
+            for name, config in convert_acp_mcp_server_configs(mcp_servers, cwd=cwd).items()
         }
 
-    def _diff_requested_session_mcp_servers(
+    def _removed_requested_session_mcp_servers(
         self,
         session_state: ACPSessionState,
-        instance: AgentInstance,
         requested_mcp_servers: dict[str, SessionMCPServerState],
-    ) -> tuple[list[tuple[str, str]], set[tuple[str, str]]]:
-        removed_servers: list[tuple[str, str]] = []
-        reconnect_servers: set[tuple[str, str]] = set()
-
-        for agent_name, _agent in self._mcp_capable_agents(instance):
-            agent_overrides = session_state.agent_mcp_servers.get(agent_name, {})
-
-            # Only session-level MCP requests should be diffed here.
-            # Runtime overlays created by /mcp connect or /mcp detach survive reloads.
-            for server_name, current_state in session_state.session_mcp_servers.items():
-                desired_state = requested_mcp_servers.get(server_name)
-                if (
-                    current_state.attached
-                    and (desired_state is None or not desired_state.attached)
-                    and server_name not in agent_overrides
-                ):
-                    removed_servers.append((agent_name, server_name))
-
-                if (
-                    desired_state is not None
-                    and desired_state.attached
-                    and current_state.attached
-                    and current_state.server_config != desired_state.server_config
-                    and server_name not in agent_overrides
-                ):
-                    reconnect_servers.add((agent_name, server_name))
-
-        return removed_servers, reconnect_servers
+    ) -> list[tuple[str, str]]:
+        # Runtime overlays created by /mcp connect or /mcp detach survive reloads.
+        return [
+            (agent_name, server_name)
+            for agent_name, _agent in self._mcp_capable_agents(session_state.instance)
+            for server_name, current_state in session_state.session_mcp_servers.items()
+            if current_state.attached
+            and server_name not in requested_mcp_servers
+            and server_name not in session_state.agent_mcp_servers.get(agent_name, {})
+        ]
 
     @staticmethod
     def _mcp_capable_agents(
@@ -322,8 +306,6 @@ class ACPServerSessionRuntime:
         self,
         session_state: ACPSessionState,
         instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
     ) -> None:
         mcp_agents = self._mcp_capable_agents(instance)
         if not mcp_agents:
@@ -341,17 +323,8 @@ class ACPServerSessionRuntime:
                     await runtime.detach(agent_name, server_state.server_name)
                     continue
 
-                attach_options = None
-                if (
-                    force_reconnect_targets
-                    and (agent_name, server_state.server_name) in force_reconnect_targets
-                ):
-                    attach_options = MCPAttachOptions(force_reconnect=True)
                 result = await runtime.attach(
-                    agent_name,
-                    server_state.server_name,
-                    deepcopy(server_state.server_config),
-                    attach_options,
+                    agent_name, server_state.server_name, deepcopy(server_state.server_config)
                 )
                 logger.info(
                     "ACP session MCP server attached",
@@ -493,50 +466,108 @@ class ACPServerSessionRuntime:
         session_state: ACPSessionState,
         *,
         dispose_error_name: str,
-        await_refresh_session_state: bool,
-    ) -> AgentInstance:
-        instance = await self._host._instance_factory.create_instance()
+    ) -> ACPSessionState:
         old_instance = session_state.instance
-        session_state.instance = instance
-        async with self._host._session_lock:
-            self._host._live_sessions.sessions[session_state.session_id] = instance
-        if await_refresh_session_state:
-            await self.refresh_session_state(session_state, instance)
-        else:
-            self._create_background_task(
-                self.refresh_session_state(session_state, instance),
-                name=f"acp-refresh-session-state:{session_state.session_id}",
-            )
+        original_mode = session_state.current_agent_name
+        instance = await self._host._instance_factory.create_instance()
+        if instance is old_instance:
+            raise RuntimeError("Session replacement requires a fresh agent instance.")
+
+        candidate = replace(
+            session_state,
+            instance=instance,
+            acp_context=None,
+            slash_handler=None,
+            prompt_context=session_state.prompt_context.copy(),
+            resolved_instructions={},
+            session_mcp_servers=session_state.session_mcp_servers.copy(),
+            agent_mcp_servers={
+                name: overrides.copy()
+                for name, overrides in session_state.agent_mcp_servers.items()
+            },
+        )
+        try:
+            self._bind_session_working_directory(candidate, instance)
+            await self._refresh_replacement(candidate)
+            async with self._host._stage_session_persisted_history(candidate) as restored:
+                for name, agent in instance.agents.items():
+                    previous_agent = old_instance.agents.get(name)
+                    if (
+                        (not restored or not agent.message_history)
+                        and previous_agent is not None
+                        and previous_agent.message_history
+                    ):
+                        load_transcript_into_agent(agent, previous_agent.message_history)
+
+                current_agent = candidate.current_agent_name
+                modes = self._build_session_modes_for_current_agent(
+                    candidate, instance, current_agent
+                )
+                self._publish_acp_modes(candidate, modes, current_agent)
+                primary_agent = self._host._resolve_primary_agent_name(instance)
+
+                async with self._host._session_lock:
+                    registry = self._host._live_sessions
+                    if (
+                        registry.session_state.get(candidate.session_id) is not session_state
+                        or session_state.current_agent_name != original_mode
+                    ):
+                        raise RuntimeError(
+                            "Session changed during replacement; retry the operation."
+                        )
+                    registry.session_state[candidate.session_id] = candidate
+                    registry.sessions[candidate.session_id] = instance
+                    self._host.primary_agent_name = primary_agent
+        except BaseException:
+            with suppress(Exception):
+                await self._host._instance_factory.dispose_instance(instance)
+            raise
+
+        # Publication is the commit point. Old callers may already see the
+        # replacement, so cancellation during shutdown cannot roll it back.
+        disposal = asyncio.create_task(
+            self._dispose_replaced_instance(old_instance, candidate.session_id, dispose_error_name)
+        )
+        try:
+            await asyncio.shield(disposal)
+        except asyncio.CancelledError:
+            await asyncio.shield(disposal)
+            raise
+        await self._host._send_available_commands_update(candidate.session_id)
+        return candidate
+
+    async def _dispose_replaced_instance(
+        self, old_instance: AgentInstance, session_id: str, dispose_error_name: str
+    ) -> None:
         try:
             await self._host._instance_factory.dispose_instance(old_instance)
         except Exception as exc:
             logger.warning(
                 "Failed to dispose old session instance",
                 name=dispose_error_name,
-                session_id=session_state.session_id,
+                session_id=session_id,
                 error=str(exc),
             )
-        return instance
 
-    async def refresh_session_state(
-        self, session_state: ACPSessionState, instance: AgentInstance
-    ) -> None:
-        await self._apply_session_mcp_overlay(session_state, instance)
+    async def _refresh_replacement(self, candidate: ACPSessionState) -> None:
+        instance = candidate.instance
+        await self._apply_session_mcp_overlay(candidate, instance)
         self._apply_session_agent_bindings(
-            session_state,
+            candidate,
             instance,
-            bind_tool_handler=session_state.progress_manager is not None,
-            bind_permission_handler=session_state.permission_handler is not None,
+            bind_tool_handler=candidate.progress_manager is not None,
+            bind_permission_handler=candidate.permission_handler is not None,
             bind_runtimes=True,
-            register_stream_listeners=session_state.progress_manager is not None,
+            register_stream_listeners=candidate.progress_manager is not None,
         )
-        if session_state.filesystem_runtime:
+        if candidate.filesystem_runtime:
             await self._rebuild_agent_instructions_for_filesystem(instance)
         await self._finalize_session_instance_state(
-            session_state,
+            candidate,
             instance,
-            session_cwd=session_state.session_cwd,
-            prompt_context=session_state.prompt_context or {},
+            session_cwd=candidate.session_cwd,
+            prompt_context=candidate.prompt_context,
+            send_available_commands=False,
         )
 
     def _apply_session_agent_bindings(
@@ -550,7 +581,7 @@ class ACPServerSessionRuntime:
         register_stream_listeners: bool,
     ) -> None:
         if session_state.session_manager is not None:
-            session_state.attach_session_manager(session_state.session_manager)
+            attach_session_manager(instance, session_state.session_manager)
 
         tool_handler = session_state.progress_manager
         permission_handler = session_state.permission_handler
@@ -628,7 +659,25 @@ class ACPServerSessionRuntime:
                 llm.add_tool_stream_listener(tool_handler.handle_tool_stream_event)
 
     @staticmethod
-    def _bind_agent_runtimes(session_state: ACPSessionState, agent: AgentProtocol) -> None:
+    def _bind_session_working_directory(
+        session_state: ACPSessionState, instance: AgentInstance
+    ) -> None:
+        if session_state.session_cwd is not None:
+            cwd = Path(session_state.session_cwd)
+            for agent in instance.agents.values():
+                if isinstance(agent, SessionWorkingDirectoryCapable):
+                    agent.bind_session_working_directory(cwd)
+
+    @staticmethod
+    def _uses_local_execution_environment(agent: AgentProtocol) -> bool:
+        return (
+            not isinstance(agent, SessionWorkingDirectoryCapable)
+            or agent.uses_local_execution_environment
+        )
+
+    def _bind_agent_runtimes(self, session_state: ACPSessionState, agent: AgentProtocol) -> None:
+        if not self._uses_local_execution_environment(agent):
+            return
         if (
             session_state.terminal_runtime
             and isinstance(agent, ShellRuntimeCapable)
@@ -720,6 +769,7 @@ class ACPServerSessionRuntime:
         *,
         session_cwd: str | None,
         prompt_context: dict[str, str],
+        send_available_commands: bool = True,
     ) -> SessionModeState:
         primary_agent_name = self._host._resolve_primary_agent_name(instance)
         session_state.prompt_context = prompt_context
@@ -757,7 +807,7 @@ class ACPServerSessionRuntime:
         )
         if acp_context is not None:
             self._publish_acp_modes(session_state, session_modes, current_agent)
-        if self._host._connection:
+        if send_available_commands and self._host._connection:
             self._create_background_task(
                 self._host._send_available_commands_update(session_state.session_id),
                 name=f"acp-send-available-commands:{session_state.session_id}",
@@ -855,16 +905,11 @@ class ACPServerSessionRuntime:
         live_sessions = self._host._live_sessions
         session_state = live_sessions.session_state.get(session_id)
         removed_session_mcp_servers: list[tuple[str, str]] = []
-        force_reconnect_targets: set[tuple[str, str]] = set()
 
         if session_state:
             if session_state.session_mcp_servers != requested_mcp_servers:
-                removed_session_mcp_servers, force_reconnect_targets = (
-                    self._diff_requested_session_mcp_servers(
-                        session_state,
-                        session_state.instance,
-                        requested_mcp_servers,
-                    )
+                removed_session_mcp_servers = self._removed_requested_session_mcp_servers(
+                    session_state, requested_mcp_servers
                 )
                 session_state.session_mcp_servers = requested_mcp_servers
             instance = session_state.instance
@@ -885,7 +930,6 @@ class ACPServerSessionRuntime:
             session_state=session_state,
             instance=instance,
             removed_session_mcp_servers=removed_session_mcp_servers,
-            force_reconnect_targets=force_reconnect_targets,
             created=created,
         )
 
@@ -927,9 +971,9 @@ class ACPServerSessionRuntime:
         permission_handler = ACPToolPermissionAdapter(
             connection=self._host._connection,
             session_id=session_id,
-            store=PermissionStore(cwd=session_cwd),
             cwd=session_cwd,
             tool_handler=tool_handler,
+            persist=not initialization.instance.app.no_home_mode,
         )
         session_state.permission_handler = permission_handler
         initialization.permission_handler_created = True
@@ -968,7 +1012,11 @@ class ACPServerSessionRuntime:
             return
 
         for agent_name, agent in initialization.instance.agents.items():
-            if not isinstance(agent, ShellRuntimeCapable) or not agent.shell_runtime_enabled:
+            if (
+                not self._uses_local_execution_environment(agent)
+                or not isinstance(agent, ShellRuntimeCapable)
+                or not agent.shell_runtime_enabled
+            ):
                 continue
             shell_runtime = agent.shell_runtime
             if shell_runtime is None:
@@ -986,6 +1034,7 @@ class ACPServerSessionRuntime:
                 connection=self._host._connection,
                 session_id=session_id,
                 activation_reason="via ACP terminal support",
+                session_cwd=session_state.session_cwd,
                 timeout_seconds=shell_runtime.timeout_seconds,
                 tool_handler=tool_handler,
                 default_output_byte_limit=default_limit,
@@ -1023,6 +1072,7 @@ class ACPServerSessionRuntime:
             connection=self._host._connection,
             session_id=session_id,
             activation_reason="via ACP filesystem support",
+            session_cwd=session_state.session_cwd,
             enable_read=self._host._client_supports_fs_read,
             enable_write=self._host._client_supports_fs_write,
             tool_handler=tool_handler,
@@ -1032,7 +1082,9 @@ class ACPServerSessionRuntime:
         initialization.filesystem_runtime_created = True
 
         for agent_name, agent in initialization.instance.agents.items():
-            if isinstance(agent, FilesystemRuntimeCapable):
+            if self._uses_local_execution_environment(agent) and isinstance(
+                agent, FilesystemRuntimeCapable
+            ):
                 agent.set_filesystem_runtime(filesystem_runtime)
                 logger.info(
                     "ACP filesystem runtime injected",
@@ -1049,6 +1101,7 @@ class ACPServerSessionRuntime:
         *,
         cwd: str,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio],
+        send_available_commands: bool = True,
     ) -> SessionStateInitialization:
         requested_mcp_servers = self._copy_requested_mcp_servers(mcp_servers, cwd=cwd)
 
@@ -1059,6 +1112,9 @@ class ACPServerSessionRuntime:
                     session_id,
                     cwd=cwd,
                     requested_mcp_servers=requested_mcp_servers,
+                )
+                self._bind_session_working_directory(
+                    initialization.session_state, initialization.instance
                 )
                 tool_handler = self._ensure_progress_manager(initialization, session_id=session_id)
                 self._ensure_permission_handler(
@@ -1082,11 +1138,7 @@ class ACPServerSessionRuntime:
                 instance = initialization.instance
                 for agent_name, server_name in initialization.removed_session_mcp_servers:
                     await instance.app.mcp_runtime.detach(agent_name, server_name)
-                await self._apply_session_mcp_overlay(
-                    session_state,
-                    instance,
-                    force_reconnect_targets=initialization.force_reconnect_targets,
-                )
+                await self._apply_session_mcp_overlay(session_state, instance)
 
                 session_context: dict[str, str] = {}
                 enrich_with_environment_context(
@@ -1114,7 +1166,9 @@ class ACPServerSessionRuntime:
                     instance,
                     session_cwd=cwd,
                     prompt_context=session_context,
+                    send_available_commands=send_available_commands,
                 )
+                self._host.primary_agent_name = self._host._resolve_primary_agent_name(instance)
             except BaseException:
                 if initialization is not None and initialization.created:
                     await self._host._rollback_session_initialization(session_id)

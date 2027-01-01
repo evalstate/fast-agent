@@ -7,6 +7,7 @@ and other clients to interact with fast-agent agents over stdio using the ACP pr
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from importlib.metadata import version as get_version
 from pathlib import Path
 from typing import Any, Never, cast
@@ -26,12 +27,15 @@ from acp import (
 from acp import (
     Client as ACPClient,
 )
+from acp.connection import StreamDirection, StreamEvent
 from acp.exceptions import RequestError
 from acp.schema import (
     AcpMcpServer,
+    AgentAuthCapabilities,
     AgentCapabilities,
-    AuthenticateResponse,
     AuthMethodAgent,
+    AuthStatusCapabilities,
+    AuthStatusResponse,
     AvailableCommandsUpdate,
     HttpMcpServer,
     Implementation,
@@ -62,10 +66,24 @@ from fast_agent.acp.acp_context import ClientInfo
 from fast_agent.acp.server.live_session_registry import ACPLiveSessionRegistry
 from fast_agent.acp.server.models import ACPSessionState, SessionStateInitialization
 from fast_agent.acp.server.prompt_flow import ACPPromptFlow, PromptFlowHost
+from fast_agent.acp.server.provider_auth import (
+    RECONNECT,
+    agent_llm,
+    auth_required,
+    credential_instructions,
+    local_status,
+    provider_for,
+    uses_codex_oauth,
+)
 from fast_agent.acp.server.session_runtime import ACPServerSessionRuntime, SessionRuntimeHost
 from fast_agent.acp.server.session_store import ACPServerSessionStore, SessionStoreHost
 from fast_agent.acp.server.slash_runtime import ACPServerSlashRuntime, SlashRuntimeHost
 from fast_agent.acp.server.unsupported_methods import UnsupportedACPMethods
+from fast_agent.acp.terminal_auth import (
+    ACP_LOGIN_OPTION,
+    CODEX_TERMINAL_AUTH_ID,
+    is_acp_wrapper_launch,
+)
 from fast_agent.acp.types import ACPContentBlock
 from fast_agent.agents.tool_runner import ToolRunnerHooks
 from fast_agent.config import get_settings
@@ -73,10 +91,9 @@ from fast_agent.constants import DEFAULT_HOME_DIR
 from fast_agent.core.agent_app import AgentCardLoadResult
 from fast_agent.core.agent_instance_factory import CallableAgentInstanceFactory
 from fast_agent.core.default_agent import agent_is_default, resolve_default_agent_name
-from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.fastagent import AgentInstance
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.interfaces import AgentProtocol, LlmCapableProtocol
+from fast_agent.interfaces import AgentProtocol
 from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.paths import resolve_home_paths
 from fast_agent.session.session_manager import SessionManager
@@ -84,15 +101,6 @@ from fast_agent.types import RequestParams
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
 
 logger = get_logger(__name__)
-
-ACP_AUTH_METHOD_ID = "fast-agent-ai-secrets"
-ACP_AUTH_DOCS_URL = "https://fast-agent.ai/ref/config_file/"
-ACP_AUTH_CONFIG_FILE = "fast-agent.secrets.yaml"
-ACP_AUTH_RECOMMENDED_COMMANDS: tuple[str, ...] = (
-    "fast-agent check",
-    "fast-agent model doctor",
-    "fast-agent model setup",
-)
 
 
 class AgentACPServer(UnsupportedACPMethods, ACPAgent):
@@ -124,6 +132,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         | None = None,
         dump_agent_card_callback: Callable[[str], Awaitable[str]] | None = None,
         reload_callback: Callable[[], Awaitable[bool]] | None = None,
+        registry_version_callback: Callable[[], int] | None = None,
     ) -> None:
         """
         Initialize the ACP server.
@@ -142,6 +151,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             detach_agent_tools_callback: Optional callback to detach agent tools at runtime
             dump_agent_card_callback: Optional callback to dump AgentCards at runtime
             reload_callback: Optional callback to reload AgentCards
+            registry_version_callback: Optional callback returning the current AgentCard registry version
         """
         super().__init__()
 
@@ -155,6 +165,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         self._detach_agent_tools_callback = detach_agent_tools_callback
         self._dump_agent_card_callback = dump_agent_card_callback
         self._reload_callback = reload_callback
+        self._registry_version_callback = registry_version_callback
         self.server_name = server_name
         self._skills_directory_override = skills_directory_override
         self._permissions_enabled = permissions_enabled
@@ -181,6 +192,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
 
         # Connection reference (set during run_async)
         self._connection: ACPClient | None = None
+        self._new_session_commands_after_response = False
         self._initialized = False
 
         # Client capabilities and info (set during initialize)
@@ -197,6 +209,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
 
         # Determine primary agent using FastAgent default flag when available
         self.primary_agent_name = self._select_primary_agent(bootstrap_instance)
+        self._auth_agent_name = self.primary_agent_name
+        self._auth_failed = False
         self._session_runtime = ACPServerSessionRuntime(cast("SessionRuntimeHost", self))
         self._session_store = (
             None
@@ -213,51 +227,71 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             primary_agent=self.primary_agent_name,
         )
 
-    def _build_auth_meta(self) -> dict[str, Any]:
-        """Return static setup guidance shared by initialize/authenticate/auth errors."""
-        return {
-            "configFile": ACP_AUTH_CONFIG_FILE,
-            "docsUrl": ACP_AUTH_DOCS_URL,
-            "recommendedCommands": list(ACP_AUTH_RECOMMENDED_COMMANDS),
-            "description": (
-                f"Configure provider keys in {ACP_AUTH_CONFIG_FILE} or environment variables. "
-                "For interactive setup, run `fast-agent model setup` in a terminal."
-            ),
-        }
+    def _default_auth_agent(self) -> AgentProtocol | None:
+        if self._auth_agent_name is None:
+            return None
+        return self._bootstrap_instance.agents.get(self._auth_agent_name)
 
-    def _build_auth_required_data(
-        self,
-        error: ProviderKeyError,
-        *,
-        agent: AgentProtocol | object | None = None,
-    ) -> dict[str, Any]:
-        """Translate provider auth failures into ACP AUTH_REQUIRED payload data."""
-        data: dict[str, Any] = {
-            "methodId": ACP_AUTH_METHOD_ID,
-            "message": error.message,
-            "details": error.details,
-            **self._build_auth_meta(),
-        }
+    def _is_default_auth_route(self, agent_name: str | None, agent: object) -> bool:
+        default_llm = agent_llm(self._default_auth_agent())
+        llm = agent_llm(agent)
+        return (
+            agent_name == self._auth_agent_name
+            and default_llm is not None
+            and llm is not None
+            and (llm.provider, llm.model_name) == (default_llm.provider, default_llm.model_name)
+        )
 
-        llm = agent.llm if isinstance(agent, LlmCapableProtocol) else None
-        provider = llm.provider if llm else None
-        provider_name = provider.value if provider else None
-        provider_display_name = provider.display_name if provider else None
-        if isinstance(provider_name, str) and provider_name:
-            from fast_agent.llm.provider_key_manager import ProviderKeyManager
+    async def _provider_setup_help(self, agent_name: str, agent: AgentProtocol | None) -> str:
+        if self._is_default_auth_route(agent_name, agent):
+            status = await self.auth_status()
+        else:
+            status = await local_status(agent)
+        provider = provider_for(agent)
+        name = provider.display_name if provider else "Model provider"
+        if status.state == "not_required":
+            return f"{name}: this model does not require provider credentials."
+        readiness = {
+            "authenticated": "credentials are configured locally (not verified by a model call)",
+            "unauthenticated": "credentials are missing or rejected",
+        }.get(status.state, "credential readiness is unknown")
+        return (
+            f"{name}: {readiness}. {credential_instructions(agent)} "
+            f"After updating credentials: {RECONNECT} Do not put credentials in chat."
+        )
 
-            env_var = ProviderKeyManager.get_env_key_name(provider_name)
-            if env_var:
-                data["envVars"] = [env_var]
-            if isinstance(provider_display_name, str) and provider_display_name:
-                data["provider"] = provider_display_name
-                if not data["details"] and env_var:
-                    data["details"] = (
-                        f"Add the {provider_display_name} credentials to "
-                        f"{ACP_AUTH_CONFIG_FILE} or set {env_var}."
-                    )
+    async def _provider_auth_required(
+        self, agent_name: str | None, agent: object, *, rejected: bool
+    ) -> RequestError:
+        if (
+            self._initialized
+            and not self._auth_failed
+            and self._is_default_auth_route(agent_name, agent)
+        ):
+            before = await local_status(self._default_auth_agent())
+            # An editor reconnect ensures new API-key configuration is loaded.
+            # A dynamic credential source can still recover on an explicit prompt.
+            if not self._auth_failed:
+                self._auth_failed = True
+                if before.state != "unauthenticated":
+                    await self._notify_auth_status(AuthStatusResponse(state="unauthenticated"))
+        return auth_required(agent, rejected=rejected)
 
-        return data
+    async def _provider_prompt_succeeded(self, agent_name: str | None, agent: object) -> None:
+        if self._auth_failed and self._is_default_auth_route(agent_name, agent):
+            self._auth_failed = False
+            status = await local_status(self._default_auth_agent())
+            if not self._auth_failed and status.state != "unauthenticated":
+                await self._notify_auth_status(status)
+
+    async def _notify_auth_status(self, status: AuthStatusResponse) -> None:
+        if self._connection is not None:
+            try:
+                await self._connection.auth_status_update(
+                    state=status.state, accounts=status.accounts
+                )
+            except Exception:
+                logger.debug("Unable to send ACP authentication status update")
 
     async def initialize(
         self,
@@ -327,6 +361,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
 
             # Build our capabilities
             agent_capabilities = AgentCapabilities(
+                auth=AgentAuthCapabilities(status=AuthStatusCapabilities()),
                 field_meta={
                     "co.huggingface": {
                         "structuredOutput": True,
@@ -358,20 +393,22 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                 version=self.server_version,
             )
 
-            # Minimal "agent auth" hint for ACP clients.
-            #
-            # In ACP 0.9.x this uses the explicit agent auth schema, but we still
-            # keep it to the minimal id/name/description shape.
-            auth_methods: list[TerminalAuthMethod | AuthMethodAgent] = [
-                AuthMethodAgent(
-                    id=ACP_AUTH_METHOD_ID,
-                    name="Configure fast-agent",
-                    description=(
-                        "Set provider keys in fast-agent.secrets.yaml or env vars. "
-                        "See docs: [Configuration Reference](https://fast-agent.ai/ref/config_file/)"
-                    ),
+            auth_methods: list[TerminalAuthMethod | AuthMethodAgent] = []
+            if (
+                is_acp_wrapper_launch.get()
+                and client_capabilities
+                and client_capabilities.auth
+                and client_capabilities.auth.terminal
+                and uses_codex_oauth(self._default_auth_agent())
+            ):
+                auth_methods.append(
+                    TerminalAuthMethod(
+                        id=CODEX_TERMINAL_AUTH_ID,
+                        name="Sign in to Codex",
+                        description="Sign in using a device code, then reconnect the ACP agent.",
+                        args=[ACP_LOGIN_OPTION, "codex"],
+                    )
                 )
-            ]
 
             response = InitializeResponse(
                 # We implement a single ACP version, even when the client requests a newer one.
@@ -407,21 +444,19 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             raise RequestError.method_not_found(method)
         return self._session_store
 
-    async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse | None:
-        # ACP clients use this hook to trigger a login/setup flow. Our initial implementation
-        # is intentionally conservative: we validate the method id and acknowledge the request.
-        #
-        # The actual credentials (LLM provider keys, MCP server auth, etc.) are configured via
-        # fast-agent config/secrets and existing CLI commands; see the advertised method text.
-        if method_id != ACP_AUTH_METHOD_ID:
-            raise RequestError.invalid_params(
-                {
-                    "methodId": method_id,
-                    "supported": [ACP_AUTH_METHOD_ID],
-                }
-            )
+    async def auth_status(self, **kwargs: Any) -> AuthStatusResponse:
+        self._require_initialized("auth/status")
+        if self._auth_failed:
+            return AuthStatusResponse(state="unauthenticated")
+        return await local_status(self._default_auth_agent())
 
-        return AuthenticateResponse(field_meta=self._build_auth_meta())
+    async def authenticate(self, method_id: str, **kwargs: Any) -> Never:
+        self._require_initialized("authenticate")
+        _ = method_id
+        # External setup never claims to have completed an agent-side login.
+        raise RequestError.invalid_params(
+            {"reason": "No agent authentication methods are available."}
+        )
 
     def _extract_fs_capabilities(
         self,
@@ -521,21 +556,18 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         session_state: ACPSessionState,
         *,
         dispose_error_name: str,
-        await_refresh_session_state: bool,
-    ) -> AgentInstance:
+    ) -> ACPSessionState:
         return await self._session_runtime.replace_instance_for_session(
             session_state,
             dispose_error_name=dispose_error_name,
-            await_refresh_session_state=await_refresh_session_state,
         )
 
-    async def _hydrate_session_state_from_persisted_session(
-        self,
-        session_state: ACPSessionState,
-    ) -> bool:
+    def _stage_session_persisted_history(
+        self, candidate: ACPSessionState
+    ) -> AbstractAsyncContextManager[bool]:
         if self._session_store is None:
-            return False
-        return await self._session_store.hydrate_session_state_from_persisted_session(session_state)
+            return nullcontext(False)
+        return self._session_store.stage_persisted_history(candidate)
 
     def _create_slash_handler(
         self,
@@ -566,11 +598,13 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         *,
         cwd: str,
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio],
+        send_available_commands: bool = True,
     ) -> SessionStateInitialization:
         return await self._session_runtime.initialize_session_state(
             session_id,
             cwd=cwd,
             mcp_servers=mcp_servers,
+            send_available_commands=send_available_commands,
         )
 
     async def set_config_option(
@@ -636,7 +670,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
         store = self._require_session_store("session/load")
-        _ = (additional_directories, system_prompt, config_options)
+        self._reject_system_prompt(system_prompt)
+        _ = (additional_directories, config_options)
         return await store.load_session(
             cwd=cwd,
             session_id=session_id,
@@ -657,13 +692,21 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         **kwargs: Any,
     ) -> ResumeSessionResponse:
         store = self._require_session_store("session/resume")
-        _ = (additional_directories, system_prompt, config_options)
+        self._reject_system_prompt(system_prompt)
+        _ = (additional_directories, config_options)
         return await store.resume_session(
             cwd=cwd,
             session_id=session_id,
             mcp_servers=mcp_servers,
             **kwargs,
         )
+
+    @staticmethod
+    def _reject_system_prompt(system_prompt: SystemPrompt | None) -> None:
+        if system_prompt is not None:
+            raise RequestError.invalid_params(
+                {"field": "systemPrompt", "reason": "Custom system prompts are not supported"}
+            )
 
     async def new_session(
         self,
@@ -682,7 +725,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         Creates a new ACP session with its own dedicated agent instance.
         """
         self._require_initialized("session/new")
-        _ = (additional_directories, system_prompt, config_options)
+        self._reject_system_prompt(system_prompt)
+        _ = (additional_directories, config_options)
         request_cwd = cast(
             "str",
             self._resolve_request_cwd(
@@ -710,6 +754,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             session_id,
             cwd=request_cwd,
             mcp_servers=mcp_servers or [],
+            send_available_commands=not self._new_session_commands_after_response,
         )
         session_state = initialization.session_state
         session_modes = initialization.session_modes
@@ -768,13 +813,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                 name="acp_set_mode_error",
                 session_id=session_id,
             )
-            raise RequestError.invalid_params(
-                {
-                    "sessionId": session_id,
-                    "modeId": mode_id,
-                    "reason": "session not found",
-                }
-            )
+            raise RequestError.session_not_found(session_id)
 
         # Validate that the mode_id exists in the instance's agents
         if mode_id not in instance.agents:
@@ -830,10 +869,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         )
 
     def _resolve_primary_agent_name(self, instance: AgentInstance) -> str | None:
-        """Recompute and cache the ACP primary agent for a specific instance."""
-        primary_agent_name = self._select_primary_agent(instance)
-        self.primary_agent_name = primary_agent_name
-        return primary_agent_name
+        """Resolve the default without mutating another session's live state."""
+        return self._select_primary_agent(instance)
 
     def _resolve_session_fallback_agent_name(self, instance: AgentInstance) -> str | None:
         return self._resolve_primary_agent_name(instance)
@@ -908,13 +945,32 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         logger.info("Starting ACP server on stdio")
         # Startup messages are handled by fastagent.py to respect quiet mode and use correct stream
 
+        pending_new_requests: set[int | str | None] = set()
+
+        def after_new_session(event: StreamEvent) -> Awaitable[None] | None:
+            message = event.message
+            if "id" not in message:
+                return None
+            request_id = message["id"]
+            if request_id is not None and not isinstance(request_id, (int, str)):
+                return None
+            if event.direction is StreamDirection.INCOMING:
+                if message.get("method") == "session/new":
+                    pending_new_requests.add(request_id)
+                return None
+            if "method" in message or request_id not in pending_new_requests:
+                return None
+            pending_new_requests.discard(request_id)
+            result = message.get("result")
+            if isinstance(result, dict) and isinstance(session_id := result.get("sessionId"), str):
+                return self._send_available_commands_update(session_id)
+            return None
+
+        # The SDK observes outgoing responses only once the transport has sent
+        # them, and owns the lifetime of any async observer callback.
+        self._new_session_commands_after_response = True
         try:
-            # Use the new run_agent helper which handles:
-            # - stdio stream setup
-            # - AgentSideConnection creation
-            # - Message loop
-            # The connection is passed to us via on_connect callback
-            await run_agent(self, use_unstable_protocol=True)
+            await run_agent(self, use_unstable_protocol=True, observers=[after_new_session])
         except (asyncio.CancelledError, KeyboardInterrupt):
             logger.info("ACP server shutting down")
             # Shutdown message is handled by fastagent.py to respect quiet mode
@@ -924,16 +980,11 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             raise
 
         finally:
-            # Clean up sessions
+            self._new_session_commands_after_response = False
             await self._cleanup_sessions()
 
     async def _send_available_commands_update(self, session_id: str) -> None:
-        """
-        Send available_commands_update notification for a session.
-
-        This is called as a background task after NewSessionResponse is returned
-        to ensure the client receives the session/new response before the session/update.
-        """
+        """Send the current slash commands for a session."""
         if not self._connection:
             return
 

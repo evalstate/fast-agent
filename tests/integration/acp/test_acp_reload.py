@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from acp.schema import ClientCapabilities, FileSystemCapabilities, Implementation, TextContentBlock
@@ -22,13 +23,18 @@ if str(TEST_DIR) not in sys.path:
 
 from test_client import TestClient  # noqa: E402
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from acp.client.connection import ClientSideConnection
+
 CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 
 def _write_card(path: Path, instruction: str) -> None:
-    content = f"name: reload-test\ninstruction: |\n  {instruction}\n"
+    content = f"name: reload-test\ndefault: true\ninstruction: |\n  {instruction}\n"
     path.write_text(content, encoding="utf-8")
 
 
@@ -68,13 +74,33 @@ async def _wait_for_message_text(
     raise AssertionError(f"Expected message containing {needle!r}")
 
 
-@pytest.mark.integration
-async def test_acp_reload_agent_cards(tmp_path: Path) -> None:
-    card_dir = tmp_path / "cards"
-    card_dir.mkdir()
-    card_path = card_dir / "reload_agent.yaml"
-    _write_card(card_path, "You are a helpful assistant.")
+async def _expect_response(
+    connection: ClientSideConnection,
+    client: TestClient,
+    session_id: str,
+    command: str,
+    expected: str,
+) -> None:
+    start_index = len(client.notifications)
+    response = await connection.prompt(
+        session_id=session_id, prompt=[TextContentBlock(text=command)]
+    )
+    assert _get_stop_reason(response) == "end_turn"
+    await _wait_for_message_text(client, session_id, expected, start_index=start_index)
 
+
+@pytest.fixture
+def card_path(tmp_path: Path) -> Path:
+    path = tmp_path / "cards" / "reload_agent.yaml"
+    path.parent.mkdir()
+    _write_card(path, "You are a helpful assistant.")
+    return path
+
+
+@asynccontextmanager
+async def _serve_cards(
+    tmp_path: Path, card_path: Path, *, reload: bool = True
+) -> AsyncGenerator[tuple[ClientSideConnection, TestClient]]:
     client = TestClient()
     cmd = [
         sys.executable,
@@ -90,11 +116,15 @@ async def test_acp_reload_agent_cards(tmp_path: Path) -> None:
         "--name",
         "fast-agent-acp-reload-test",
         "--card",
-        str(card_dir),
-        "--reload",
+        str(card_path.parent),
+        "--home",
+        str(tmp_path / "home"),
     ]
 
-    async with spawn_agent_process(lambda _: client, *cmd) as (connection, _process):
+    if reload:
+        cmd.append("--reload")
+
+    async with spawn_agent_process(lambda _: client, *cmd, cwd=tmp_path) as (connection, _process):
         await connection.initialize(
             protocol_version=1,
             client_capabilities=ClientCapabilities(
@@ -104,32 +134,118 @@ async def test_acp_reload_agent_cards(tmp_path: Path) -> None:
             client_info=Implementation(name="pytest-client", version="0.0.1"),
         )
 
-        session_response = await connection.new_session(mcp_servers=[], cwd=str(TEST_DIR))
-        session_id = session_response.session_id
+        yield connection, client
 
-        start_index = len(client.notifications)
-        response = await connection.prompt(
-            session_id=session_id, prompt=[TextContentBlock(text="/reload")]
+
+@pytest.mark.integration
+@pytest.mark.parametrize("corrupt_history", [False, True])
+async def test_acp_reload_agent_cards(
+    tmp_path: Path, card_path: Path, corrupt_history: bool
+) -> None:
+    async with _serve_cards(tmp_path, card_path) as (connection, client):
+        session_id = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
+        await _expect_response(
+            connection, client, session_id, "/reload", "No AgentCard changes detected."
         )
-        assert _get_stop_reason(response) == "end_turn"
-        await _wait_for_message_text(
-            client,
-            session_id,
-            "No AgentCard changes detected.",
-            start_index=start_index,
-        )
+
+        original = "A turn to keep across reload"
+        await connection.prompt(session_id=session_id, prompt=[TextContentBlock(text=original)])
+        session_dir = tmp_path / "home" / "sessions" / session_id
+        if corrupt_history:
+            [transcript] = session_dir.glob("history*.json")
+            saved_transcript = transcript.read_bytes()
+            transcript.write_text("{ invalid json")
 
         _write_card(card_path, "You are a reloaded assistant.")
-        await asyncio.sleep(0.05)
-
-        start_index = len(client.notifications)
-        response = await connection.prompt(
-            session_id=session_id, prompt=[TextContentBlock(text="/reload")]
-        )
-        assert _get_stop_reason(response) == "end_turn"
-        await _wait_for_message_text(
+        await _expect_response(
+            connection,
             client,
             session_id,
-            "AgentCards reloaded.",
-            start_index=start_index,
+            "/reload",
+            "Reload failed:" if corrupt_history else "AgentCards reloaded.",
         )
+
+        if corrupt_history:
+            await _expect_response(
+                connection, client, session_id, "/status system", "You are a helpful assistant."
+            )
+            # Repair only the checkpoint: the first attempt already consumed the card edit.
+            transcript.write_bytes(saved_transcript)
+            await _expect_response(
+                connection, client, session_id, "/reload", "AgentCards reloaded."
+            )
+
+        await _expect_response(
+            connection, client, session_id, "/status system", "You are a reloaded assistant."
+        )
+        await _expect_response(
+            connection, client, session_id, "/reload", "No AgentCard changes detected."
+        )
+
+        after_reload = "Another turn after reload"
+        await connection.prompt(session_id=session_id, prompt=[TextContentBlock(text=after_reload)])
+
+    assert any(
+        original in payload and after_reload in payload
+        for path in session_dir.glob("history*.json")
+        if (payload := path.read_text())
+    )
+
+
+@pytest.mark.integration
+async def test_acp_reload_catches_up_each_live_session(tmp_path: Path, card_path: Path) -> None:
+    async with _serve_cards(tmp_path, card_path) as (connection, client):
+        first = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
+        second = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
+        _write_card(card_path, "You are a reloaded assistant.")
+
+        await _expect_response(connection, client, first, "/reload", "AgentCards reloaded.")
+        await _expect_response(
+            connection, client, second, "/status system", "You are a helpful assistant."
+        )
+        await _expect_response(connection, client, second, "/reload", "AgentCards reloaded.")
+
+        for session_id in (first, second):
+            await _expect_response(
+                connection, client, session_id, "/status system", "You are a reloaded assistant."
+            )
+            await _expect_response(
+                connection, client, session_id, "/reload", "No AgentCard changes detected."
+            )
+
+
+@pytest.mark.integration
+async def test_acp_agent_tool_changes_retry_after_failed_replacement(
+    tmp_path: Path, card_path: Path
+) -> None:
+    (card_path.parent / "tool.yaml").write_text(
+        "name: helper\ninstruction: Help the parent agent.\n", encoding="utf-8"
+    )
+    async with _serve_cards(tmp_path, card_path, reload=False) as (connection, client):
+        session_id = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
+        await connection.prompt(
+            session_id=session_id, prompt=[TextContentBlock(text="Save a checkpoint")]
+        )
+        [transcript] = (tmp_path / "home" / "sessions" / session_id).glob("history*.json")
+        saved_transcript = transcript.read_bytes()
+        tools_query = "/tools agent__helper"
+        absent = "Tool not found: agent__helper"
+        present = "in retained history."
+
+        for action, failure, no_change, old_state, new_state in (
+            ("add", "attach", "attached", absent, present),
+            ("remove", "detach", "detached", present, absent),
+        ):
+            command = f"/agent tool {action} helper"
+            transcript.write_text("{ invalid json")
+            await _expect_response(
+                connection, client, session_id, command, f"Agent tool {failure} failed:"
+            )
+            await _expect_response(connection, client, session_id, tools_query, old_state)
+
+            transcript.write_bytes(saved_transcript)
+            # The mutation is already in the registry; the retry still has to apply it locally.
+            await _expect_response(
+                connection, client, session_id, command, f"No agent tools {no_change}."
+            )
+            await _expect_response(connection, client, session_id, tools_query, new_state)

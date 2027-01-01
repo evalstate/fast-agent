@@ -20,10 +20,10 @@ from acp.schema import ContentToolCallContent, TextContentBlock
 from mcp_types import ContentBlock as MCPContentBlock
 from mcp_types import TextContent
 
-from fast_agent.acp.content_conversion import convert_mcp_content_to_acp
-from fast_agent.acp.tool_call_context import get_acp_tool_call_meta
+from fast_agent.acp.content_conversion import convert_mcp_content_to_acp, user_visible_mcp_content
+from fast_agent.acp.tool_call_context import get_acp_tool_call_meta, scoped_tool_use_key
 from fast_agent.acp.tool_kind_inference import infer_tool_kind
-from fast_agent.acp.tool_titles import build_tool_title
+from fast_agent.acp.tool_titles import build_tool_title, tool_call_locations
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.common import get_resource_name, get_server_name, is_namespaced_name
 from fast_agent.tool_activity_presentation import hosted_tool_outcome, is_provider_hosted_tool
@@ -31,7 +31,9 @@ from fast_agent.ui.tool_call_ids import format_tool_call_id
 
 if TYPE_CHECKING:
     from acp import AgentSideConnection
-    from acp.schema import ToolCallStart
+    from acp.schema import ToolCallLocation, ToolCallStart
+
+    from fast_agent.acp.tool_call_context import ToolUseKey
 
 logger = get_logger(__name__)
 
@@ -108,11 +110,12 @@ class _ToolStream:
 class _ToolCall:
     tracker_id: str
     call_id: str
-    tool_use_id: str | None
+    use_key: ToolUseKey | None
     title: str
     arguments: dict[str, Any] | None
     stream: _ToolStream | None = None
-    finishing: bool = False
+    local_file_input: dict[str, Any] | None = None
+    finish_task: asyncio.Task[None] | None = None
 
 
 class ACPToolProgressManager:
@@ -125,7 +128,7 @@ class ACPToolProgressManager:
         # Both indexes refer to the same record. Register and remove it synchronously
         # on the session loop so no other event can observe a partially updated call.
         self._by_call_id: dict[str, _ToolCall] = {}
-        self._by_use_id: dict[str, _ToolCall] = {}
+        self._by_use_id: dict[ToolUseKey, _ToolCall] = {}
 
     def _start_call(
         self,
@@ -133,6 +136,8 @@ class ACPToolProgressManager:
         title: str,
         tool_use_id: str | None,
         arguments: dict[str, Any] | None = None,
+        *,
+        locations: list[ToolCallLocation] | None = None,
     ) -> tuple[_ToolCall, ToolCallStart]:
         tracker_id = str(uuid.uuid4())
         start = self._tracker.start(
@@ -141,29 +146,32 @@ class ACPToolProgressManager:
             kind=infer_tool_kind(name, arguments),
             status="pending",
             content=[],
+            locations=locations,
             raw_input=arguments,
         )
-        call = _ToolCall(tracker_id, start.tool_call_id, tool_use_id, title, arguments)
+        use_key = scoped_tool_use_key(tool_use_id) if tool_use_id else None
+        call = _ToolCall(tracker_id, start.tool_call_id, use_key, title, arguments)
         self._by_call_id[call.call_id] = call
-        if tool_use_id:
-            self._by_use_id[tool_use_id] = call
+        if use_key is not None:
+            self._by_use_id[use_key] = call
         return call, start
 
     def _forget_call(self, call: _ToolCall) -> None:
         if self._by_call_id.pop(call.call_id, None) is None:
             return
         self._tracker.forget(call.tracker_id)
-        if call.tool_use_id and self._by_use_id.get(call.tool_use_id) is call:
-            del self._by_use_id[call.tool_use_id]
+        if call.use_key is not None and self._by_use_id.get(call.use_key) is call:
+            del self._by_use_id[call.use_key]
 
     async def _pending_call(self, tool_use_id: str) -> _ToolCall | None:
-        call = self._by_use_id.get(tool_use_id)
-        if call is not None and call.stream is not None and call.stream.task is not None:
-            # A cancelled permission request must not cancel the session's writer.
-            await asyncio.shield(call.stream.task)
-            # A hosted stop may have completed the call while we waited.
-            return self._by_use_id.get(tool_use_id)
-        return call
+        use_key = scoped_tool_use_key(tool_use_id)
+        while (call := self._by_use_id.get(use_key)) is not None:
+            writer = call.stream.task if call.stream else None
+            if writer is None or writer.done():
+                return call
+            # A cancelled permission or start request must not cancel the session's writer.
+            await asyncio.shield(writer)
+        return None
 
     async def _send(self, update: Any, *, what: str, error_name: str) -> None:
         """Send a session update; notification failures must never break tool execution."""
@@ -171,7 +179,7 @@ class ACPToolProgressManager:
             _attach_acp_meta(update)
             await self._connection.session_update(session_id=self._session_id, update=update)
         except Exception as e:
-            logger.error(f"Error sending {what}: {e}", name=error_name, exc_info=True)
+            logger.error(f"Error sending {what}", name=error_name, error_type=type(e).__name__)
 
     async def get_tool_call_id_for_tool_use(self, tool_use_id: str) -> str | None:
         """
@@ -196,11 +204,24 @@ class ACPToolProgressManager:
         Returns the toolCallId of an existing (streamed) notification, or creates a new
         pending notification for the non-streaming case (e.g. before sending diffs).
         """
-        existing = await self.get_tool_call_id_for_tool_use(tool_use_id)
-        if existing:
-            return existing
-
-        return await self.on_tool_start(tool_name, server_name, arguments, tool_use_id)
+        call = await self._pending_call(tool_use_id)
+        if call is None:
+            title = build_tool_title(tool_name, server_name)
+            call, start = self._start_call(
+                tool_name,
+                title,
+                tool_use_id,
+                locations=tool_call_locations(tool_name, server_name, arguments),
+            )
+            # Publish pending before permission and serialize concurrent lookups of this ID.
+            stream = call.stream = _ToolStream(hosted=False, closed=True)
+            stream.task = asyncio.create_task(self._send_stream_updates(call, stream, start))
+            await asyncio.shield(stream.task)
+        if server_name == "local_filesystem":
+            # The underlying environment runtime reports a generic source and
+            # receives the patch text without the resolved list of targets.
+            call.local_file_input = arguments
+        return call.call_id
 
     def handle_tool_stream_event(self, event_type: str, info: dict[str, Any] | None = None) -> None:
         """
@@ -214,7 +235,7 @@ class ACPToolProgressManager:
         if not tool_use_id:
             return
 
-        call = self._by_use_id.get(tool_use_id)
+        call = self._by_use_id.get(scoped_tool_use_key(tool_use_id))
         if event_type == "start":
             name = info.get("tool_name")
             # A resumed or retried request can reuse an ID while the previous
@@ -280,7 +301,9 @@ class ACPToolProgressManager:
                 )
 
             if stream.terminal:
-                await self.on_tool_complete(call.call_id, stream.success)
+                await self._finish_call(
+                    call, success=stream.success, writer=asyncio.current_task(), title=call.title
+                )
         except Exception as e:
             logger.error(
                 f"Error creating stream notification: {e}",
@@ -325,9 +348,14 @@ class ACPToolProgressManager:
     ) -> str:
         """Start (or upgrade a streamed) tool call notification; returns the ACP tool_call_id."""
         call = await self._pending_call(tool_use_id) if tool_use_id else None
+        if call is not None and call.local_file_input is not None:
+            server_name, arguments = "local_filesystem", call.local_file_input
         title = build_tool_title(tool_name=tool_name, server_name=server_name)
+        locations = tool_call_locations(tool_name, server_name, arguments)
         if call is None:
-            call, update = self._start_call(tool_name, title, tool_use_id, arguments)
+            call, update = self._start_call(
+                tool_name, title, tool_use_id, arguments, locations=locations
+            )
         else:
             # Replace the streamed preview with the complete execution input.
             call.stream = None
@@ -338,6 +366,7 @@ class ACPToolProgressManager:
                 title=title,
                 kind=infer_tool_kind(tool_name, arguments),
                 status="in_progress",
+                locations=locations,
                 raw_input=arguments,
                 content=[],
             )
@@ -375,7 +404,7 @@ class ACPToolProgressManager:
     ) -> None:
         """Update the tool call title with progress and/or message."""
         call = self._by_call_id.get(tool_call_id)
-        if call is None or call.finishing:
+        if call is None or call.finish_task is not None:
             logger.warning(
                 f"Tool call {_display_tool_id(tool_call_id)} not found for progress update",
                 name="acp_tool_progress_not_found",
@@ -428,6 +457,7 @@ class ACPToolProgressManager:
             content_blocks = [ContentToolCallContent(content=TextContentBlock(text=error))]
             raw_output = error
         elif content:
+            content = user_visible_mcp_content(content)
             content_blocks = self._convert_mcp_content_to_tool_content(content)
             # rawOutput carries just the text content for backward compatibility
             text_parts = [c.text for c in content if isinstance(c, TextContent)]
@@ -446,10 +476,28 @@ class ACPToolProgressManager:
             raw_output=raw_output,
         )
 
-    async def _finish_call(self, call: _ToolCall, *, success: bool, **fields: Any) -> None:
-        if call.finishing:
+    async def _finish_call(
+        self,
+        call: _ToolCall,
+        *,
+        success: bool,
+        writer: asyncio.Task[None] | None = None,
+        **fields: Any,
+    ) -> None:
+        # A turn may have snapshotted this call before another task completed it.
+        if self._by_call_id.get(call.call_id) is not call:
             return
-        call.finishing = True
+        if call.finish_task is None:
+            if writer is not None:
+                # The hosted stream already owns notification order; don't schedule
+                # its terminal update behind a restarted call's pending update.
+                call.finish_task = writer
+                await self._emit_completion(call, success, **fields)
+                return
+            call.finish_task = asyncio.create_task(self._emit_completion(call, success, **fields))
+        await asyncio.shield(call.finish_task)
+
+    async def _emit_completion(self, call: _ToolCall, success: bool, **fields: Any) -> None:
         try:
             update = self._tracker.progress(
                 external_id=call.tracker_id,
@@ -472,13 +520,21 @@ class ACPToolProgressManager:
 
     def pending_stream_updates(self) -> list[asyncio.Task[None]]:
         """Snapshot the session's active writers before releasing the prompt lock."""
-        return [
-            call.stream.task
-            for call in self._by_call_id.values()
-            if call.stream is not None
-            and call.stream.task is not None
-            and not call.stream.task.done()
-        ]
+        return list(
+            dict.fromkeys(
+                task
+                for call in self._by_call_id.values()
+                for task in (call.stream.task if call.stream else None, call.finish_task)
+                if task is not None and not task.done()
+            )
+        )
+
+    async def finish_turn(self, writers: list[asyncio.Task[None]]) -> None:
+        """After the provider stops, fail any call that didn't receive an execution result."""
+        if writers:
+            await asyncio.shield(asyncio.gather(*writers, return_exceptions=True))
+        for call in tuple(self._by_call_id.values()):
+            await self._finish_call(call, success=False, title=call.title)
 
     async def cleanup_session_tools(self, session_id: str) -> None:
         """Forget the session's calls and drain its pending notification writers."""

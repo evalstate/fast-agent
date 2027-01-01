@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Any
 
 import typer
 
+from fast_agent.acp.terminal_auth import ACP_LOGIN_OPTION, is_acp_wrapper_launch
 from fast_agent.cli.commands import serve
 from fast_agent.cli.routing import ServeGroup
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import CommonAgentOptions, McpProtocolOption, apply_agent_profile
+from fast_agent.cli.workspace_helpers import resolve_workspace_option
 
 if TYPE_CHECKING:
     from fast_agent.cli.runtime.run_request import AgentRunRequest
@@ -42,6 +44,26 @@ def _build_run_request(**kwargs: Any) -> AgentRunRequest:
         instance_scope=serve.InstanceScope.CONNECTION,
         **kwargs,
     )
+
+
+def _login_for_acp(provider: str) -> None:
+    from fast_agent.auth.providers import get_oauth_provider
+
+    if provider != "codex":
+        typer.echo("Only Codex terminal authentication is supported.", err=True)
+        raise SystemExit(2)
+    try:
+        get_oauth_provider("codex").login()
+    except (KeyboardInterrupt, typer.Abort):
+        typer.echo("Codex login cancelled.", err=True)
+        raise SystemExit(130) from None
+    except Exception:
+        typer.echo(
+            "Codex login failed. Retry, or run ‘fast-agent auth provider login codex’ in a terminal.",
+            err=True,
+        )
+        raise SystemExit(1) from None
+    typer.echo("Codex login complete. Reconnect the editor’s agent to continue.")
 
 
 @app.callback(invoke_without_command=True, no_args_is_help=False)
@@ -103,11 +125,7 @@ def run_acp(
             "shell runtime instead of the ACP client's terminal capability"
         ),
     ),
-    no_permissions: bool = typer.Option(
-        False,
-        "--no-permissions",
-        help="Disable tool permission requests (allow all tool executions without asking)",
-    ),
+    no_permissions: bool = CommonAgentOptions.no_permissions(),
     missing_shell_cwd: serve.MissingShellCwdPolicy | None = typer.Option(
         None,
         "--missing-shell-cwd",
@@ -122,8 +140,17 @@ def run_acp(
     watch: bool = CommonAgentOptions.watch(),
     agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
+    acp_login: str | None = typer.Option(
+        None, ACP_LOGIN_OPTION, help="Run Codex terminal login instead of starting ACP."
+    ),
 ) -> None:
     """Run FastAgent with ACP transport defaults."""
+    if acp_login is not None:
+        # Keep the same cwd as the succeeding ACP launch (e.g. for relative
+        # FAST_AGENT_AUTH_FILE); Codex's credential store is not a model profile.
+        resolve_workspace_option(ctx, workspace)
+        _login_for_acp(acp_login)
+        return
     apply_agent_profile(ctx, agent_profile)
     request = _build_run_request(
         ctx=ctx,
@@ -163,7 +190,11 @@ def run_acp(
         missing_shell_cwd=missing_shell_cwd,
         model_profile=model_profile,
     )
-    run_request(request)
+    launch = is_acp_wrapper_launch.set(True)
+    try:
+        run_request(request)
+    finally:
+        is_acp_wrapper_launch.reset(launch)
 
 
 def main() -> None:

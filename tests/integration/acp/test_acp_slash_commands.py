@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from acp.schema import TextContentBlock
+from acp.stdio import spawn_agent_process
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from fast_agent.acp import ACPCommand
@@ -65,6 +67,53 @@ if str(TEST_DIR) not in sys.path:
 
 CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
 END_TURN: StopReason = "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_slash_and_tool_arguments_never_reach_acp_file_log(tmp_path: Path) -> None:
+    from test_client import TestClient
+
+    log_path = tmp_path / "agent.jsonl"
+    config = tmp_path / "fast-agent.yaml"
+    config.write_text(
+        "default_model: passthrough\n"
+        "logger:\n  type: file\n  level: info\n  batch_size: 1\n  path: agent.jsonl\n"
+    )
+    marker = "ACP_DUMMY_SECRET"
+    client = TestClient()
+    client.queue_permission_selected("reject_once")
+    async with spawn_agent_process(
+        lambda _: client,
+        sys.executable,
+        "-m",
+        "fast_agent.cli",
+        "serve",
+        "--transport",
+        "acp",
+        "--config-path",
+        str(config),
+        "-x",
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "FAST_AGENT_HOME": str(tmp_path / ".fast-agent")},
+    ) as (connection, _):
+        await connection.initialize(protocol_version=1)
+        session = await connection.new_session(cwd=str(tmp_path))
+        # Missing target: this exercises command parsing but never starts a server.
+        for text in (
+            f"/mcp connect --auth {marker}",
+            f"/{marker}",
+            f'***CALL_TOOL write_text_file {{"path":"out.txt","content":"{marker}"}}',
+        ):
+            await connection.prompt(
+                session_id=session.session_id, prompt=[TextContentBlock(text=text)]
+            )
+
+    assert client.permission_options
+    assert not (tmp_path / "out.txt").exists()
+    log = log_path.read_text()
+    assert "acp_slash_command" in log
+    assert marker not in log
 
 
 @dataclass

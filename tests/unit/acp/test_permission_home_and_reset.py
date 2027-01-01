@@ -148,14 +148,23 @@ async def test_reset_waits_for_an_in_flight_save(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_home_status_leaves_workspace_permissions_alone(tmp_path: Path) -> None:
+@pytest.mark.parametrize("permissions_enabled", [True, False])
+async def test_no_home_status_leaves_workspace_permissions_alone(
+    tmp_path: Path, permissions_enabled: bool
+) -> None:
     update_global_settings(get_settings(no_home=True))
     auths = tmp_path / ".fast-agent" / "auths.md"
     auths.parent.mkdir()
     auths.write_text("existing permissions")
-    handler = _handler(tmp_path, no_home=True)
-    assert "existing permissions" not in await handler.execute_command("status", "auth")
-    await handler.execute_command("status", "authreset")
+    adapter = (
+        ACPToolPermissionAdapter(Mock(), "session", persist=False) if permissions_enabled else None
+    )
+    handler = _handler(tmp_path, adapter, no_home=True)
+    expected = "one-time only" if permissions_enabled else "requests are disabled"
+    for subcommand in ("auth", "authreset"):
+        response = await handler.execute_command("status", subcommand)
+        assert expected in response
+        assert "existing permissions" not in response
     assert auths.read_text() == "existing permissions"
 
 

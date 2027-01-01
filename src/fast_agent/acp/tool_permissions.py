@@ -14,15 +14,14 @@ Key features:
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
-from typing import TYPE_CHECKING, Any, TypeGuard
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from acp.schema import (
     AllowedOutcome,
     DeniedOutcome,
     PermissionOption,
     RequestPermissionResponse,
-    ToolCallProgress,
     ToolCallUpdate,
 )
 
@@ -32,10 +31,10 @@ from fast_agent.acp.permission_store import (
     PermissionResult,
     PermissionStore,
 )
+from fast_agent.acp.tool_call_context import get_acp_tool_call_meta
 from fast_agent.acp.tool_kind_inference import infer_tool_kind
-from fast_agent.acp.tool_titles import build_tool_title
+from fast_agent.acp.tool_titles import build_tool_title, tool_call_locations
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -45,14 +44,8 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
-def _is_acp_tool_call_id(value: str | None) -> TypeGuard[str]:
-    if value is None or len(value) != 32:
-        return False
-    return all(ch in "0123456789abcdef" for ch in strip_casefold(value))
-
-
-def _permission_options() -> list[PermissionOption]:
-    return [
+def _permission_options(*, persist: bool) -> list[PermissionOption]:
+    options = [
         PermissionOption(
             option_id="allow_once",
             kind="allow_once",
@@ -74,6 +67,9 @@ def _permission_options() -> list[PermissionOption]:
             name="Never Allow This Tool",
         ),
     ]
+    if not persist:
+        return [option for option in options if option.kind in ("allow_once", "reject_once")]
+    return options
 
 
 class ACPToolPermissionManager:
@@ -95,6 +91,8 @@ class ACPToolPermissionManager:
         session_id: str,
         store: PermissionStore | None = None,
         cwd: str | Path | None = None,
+        *,
+        persist: bool = True,
     ) -> None:
         """
         Initialize the permission manager.
@@ -104,18 +102,19 @@ class ACPToolPermissionManager:
             session_id: The ACP session ID
             store: Optional PermissionStore for persistence (created if not provided)
             cwd: Working directory for the store (only used if store not provided)
+            persist: Whether to consult and offer to save persistent approvals
         """
         self._connection = connection
         self._session_id = session_id
-        self._store = store or PermissionStore(cwd=cwd)
+        self._store = (store or PermissionStore(cwd=cwd)) if persist else None
         # In-memory cache for session-level permissions (cleared on session end)
         self._session_cache: dict[PermissionEntry, bool] = {}
-        self._session_cache_generation = self._store.generation
+        self._session_cache_generation = self._store.generation if self._store is not None else 0
         self._lock = asyncio.Lock()
 
     @property
-    def permissions_path(self) -> Path:
-        return self._store.file_path
+    def permissions_path(self) -> Path | None:
+        return self._store.file_path if self._store is not None else None
 
     def _get_permission_key(self, tool_name: str, server_name: str) -> PermissionEntry:
         """Get a unique key for remembering permissions."""
@@ -131,10 +130,8 @@ class ACPToolPermissionManager:
         """
         Check if tool execution is permitted.
 
-        Order of checks:
-        1. Session-level cache (for allow_once/reject_once remembered within session)
-        2. Persistent store (for allow_always/reject_always)
-        3. ACP client permission request
+        When persistence is enabled, check cached and stored decisions before
+        asking the ACP client. One-time decisions are never remembered.
 
         Args:
             tool_name: Name of the tool to execute
@@ -148,33 +145,11 @@ class ACPToolPermissionManager:
         permission_key = self._get_permission_key(tool_name, server_name)
 
         try:
-            # 1. Check session-level cache
-            async with self._lock:
-                if self._session_cache_generation != self._store.generation:
-                    self._session_cache.clear()
-                    self._session_cache_generation = self._store.generation
-                if permission_key in self._session_cache:
-                    allowed = self._session_cache[permission_key]
-                    logger.debug(
-                        f"Using session-cached permission for {permission_key.display_key}: {allowed}",
-                        name="acp_tool_permission_session_cache",
-                    )
-                    return PermissionResult(allowed=allowed, remember=True)
+            if self._store is not None:
+                remembered = await self._remembered_permission(self._store, permission_key)
+                if remembered is not None:
+                    return remembered
 
-            # 2. Check persistent store
-            stored_decision = await self._store.get(server_name, tool_name)
-            if stored_decision is not None:
-                allowed = stored_decision == PermissionDecision.ALLOW_ALWAYS
-                logger.debug(
-                    f"Using stored permission for {permission_key.display_key}: {stored_decision.value}",
-                    name="acp_tool_permission_stored",
-                )
-                # Cache in session for faster subsequent lookups
-                async with self._lock:
-                    self._session_cache[permission_key] = allowed
-                return PermissionResult(allowed=allowed, remember=True)
-
-            # 3. Request permission from ACP client
             return await self._request_permission_from_client(
                 tool_name=tool_name,
                 server_name=server_name,
@@ -191,6 +166,33 @@ class ACPToolPermissionManager:
             )
             # FAIL-SAFE: Default to DENY on any error
             return PermissionResult(allowed=False, remember=False)
+
+    async def _remembered_permission(
+        self, store: PermissionStore, permission_key: PermissionEntry
+    ) -> PermissionResult | None:
+        async with self._lock:
+            if self._session_cache_generation != store.generation:
+                self._session_cache.clear()
+                self._session_cache_generation = store.generation
+            if permission_key in self._session_cache:
+                allowed = self._session_cache[permission_key]
+                logger.debug(
+                    f"Using session-cached permission for {permission_key.display_key}: {allowed}",
+                    name="acp_tool_permission_session_cache",
+                )
+                return PermissionResult(allowed=allowed, remember=True)
+
+        stored_decision = await store.get(permission_key.server_name, permission_key.tool_name)
+        if stored_decision is None:
+            return None
+        allowed = stored_decision == PermissionDecision.ALLOW_ALWAYS
+        logger.debug(
+            f"Using stored permission for {permission_key.display_key}: {stored_decision.value}",
+            name="acp_tool_permission_stored",
+        )
+        async with self._lock:
+            self._session_cache[permission_key] = allowed
+        return PermissionResult(allowed=allowed, remember=True)
 
     async def _request_permission_from_client(
         self,
@@ -215,32 +217,21 @@ class ACPToolPermissionManager:
         """
         title = build_tool_title(tool_name=tool_name, server_name=server_name)
 
-        # If we have an ACP toolCallId already (e.g. from streaming tool notifications),
-        # proactively update the tool call title so the client UI matches the permission prompt.
-        if _is_acp_tool_call_id(tool_call_id):
-            with suppress(Exception):
-                await self._connection.session_update(
-                    session_id=self._session_id,
-                    update=ToolCallProgress(
-                        tool_call_id=tool_call_id,
-                        title=title,
-                        status="pending",
-                        session_update="tool_call_update",
-                    ),
-                )
-
         # Create ToolCallUpdate object per ACP spec with raw_input for full argument visibility
         tool_kind = infer_tool_kind(tool_name, arguments)
 
+        tool_call_id = tool_call_id or uuid4().hex
         tool_call = ToolCallUpdate(
-            tool_call_id=tool_call_id or "pending",
+            tool_call_id=tool_call_id,
             title=title,
             kind=tool_kind,
             status="pending",
+            locations=tool_call_locations(tool_name, server_name, arguments),
             raw_input=arguments,  # Include full arguments so client can display them
+            field_meta=get_acp_tool_call_meta(),
         )
 
-        options = _permission_options()
+        options = _permission_options(persist=self._store is not None)
 
         try:
             logger.info(
@@ -259,14 +250,14 @@ class ACPToolPermissionManager:
 
             # Handle response
             return await self._handle_permission_response(
-                response, permission_key, server_name, tool_name
+                response, permission_key, {option.option_id for option in options}
             )
 
         except Exception as e:
             logger.error(
-                f"Error requesting tool permission from client: {e}",
+                "Error requesting tool permission from client",
                 name="acp_tool_permission_request_error",
-                exc_info=True,
+                error_type=type(e).__name__,
                 tool_name=tool_name,
                 server_name=server_name,
                 session_id=self._session_id,
@@ -279,8 +270,7 @@ class ACPToolPermissionManager:
         self,
         response: RequestPermissionResponse,
         permission_key: PermissionEntry,
-        server_name: str,
-        tool_name: str,
+        offered_options: set[str],
     ) -> PermissionResult:
         """
         Handle the permission response from the client.
@@ -288,8 +278,7 @@ class ACPToolPermissionManager:
         Args:
             response: The response from requestPermission
             permission_key: Cache key
-            server_name: Server name
-            tool_name: Tool name
+            offered_options: Option IDs sent to the client
 
         Returns:
             PermissionResult based on client response
@@ -304,18 +293,18 @@ class ACPToolPermissionManager:
 
         if isinstance(outcome, AllowedOutcome):
             option_id = outcome.option_id
-            option_handlers = {
-                "allow_once": self._handle_allow_once,
-                "allow_always": self._handle_allow_always,
-                "reject_once": self._handle_reject_once,
-                "reject_always": self._handle_reject_always,
-            }
-            option_handler = option_handlers.get(option_id)
-            if option_handler is not None:
-                return await option_handler(permission_key, server_name, tool_name)
+            if option_id in offered_options:
+                if option_id == "allow_once":
+                    return self._handle_once(permission_key, allowed=True)
+                if option_id == "reject_once":
+                    return self._handle_once(permission_key, allowed=False)
+                if self._store is not None and option_id in ("allow_always", "reject_always"):
+                    return await self._handle_always(
+                        self._store, permission_key, allowed=option_id == "allow_always"
+                    )
 
             logger.warning(
-                f"Unknown permission option '{option_id}' for {permission_key.display_key}, defaulting to reject",
+                f"Unadvertised permission option '{option_id}' for {permission_key.display_key}, defaulting to reject",
                 name="acp_tool_permission_unknown_option",
             )
             return PermissionResult(allowed=False, remember=False)
@@ -326,56 +315,32 @@ class ACPToolPermissionManager:
         )
         return PermissionResult(allowed=False, remember=False)
 
-    async def _handle_allow_once(
-        self,
-        permission_key: PermissionEntry,
-        server_name: str,
-        tool_name: str,
-    ) -> PermissionResult:
-        del server_name, tool_name
-        logger.info(
-            f"Permission granted once for {permission_key.display_key}",
-            name="acp_tool_permission_allow_once",
-        )
-        return PermissionResult.allow_once()
-
-    async def _handle_allow_always(
-        self,
-        permission_key: PermissionEntry,
-        server_name: str,
-        tool_name: str,
-    ) -> PermissionResult:
-        await self._store.set(server_name, tool_name, PermissionDecision.ALLOW_ALWAYS)
-        async with self._lock:
-            self._session_cache[permission_key] = True
-        logger.info(
-            f"Permission granted always for {permission_key.display_key}",
-            name="acp_tool_permission_allow_always",
-        )
-        return PermissionResult.allow_always()
-
-    async def _handle_reject_once(
-        self,
-        permission_key: PermissionEntry,
-        server_name: str,
-        tool_name: str,
-    ) -> PermissionResult:
-        del server_name, tool_name
+    def _handle_once(self, permission_key: PermissionEntry, *, allowed: bool) -> PermissionResult:
+        if allowed:
+            logger.info(
+                f"Permission granted once for {permission_key.display_key}",
+                name="acp_tool_permission_allow_once",
+            )
+            return PermissionResult.allow_once()
         logger.info(
             f"Permission rejected once for {permission_key.display_key}",
             name="acp_tool_permission_reject_once",
         )
         return PermissionResult.reject_once()
 
-    async def _handle_reject_always(
-        self,
-        permission_key: PermissionEntry,
-        server_name: str,
-        tool_name: str,
+    async def _handle_always(
+        self, store: PermissionStore, permission_key: PermissionEntry, *, allowed: bool
     ) -> PermissionResult:
-        await self._store.set(server_name, tool_name, PermissionDecision.REJECT_ALWAYS)
+        decision = PermissionDecision.ALLOW_ALWAYS if allowed else PermissionDecision.REJECT_ALWAYS
+        await store.set(permission_key.server_name, permission_key.tool_name, decision)
         async with self._lock:
-            self._session_cache[permission_key] = False
+            self._session_cache[permission_key] = allowed
+        if allowed:
+            logger.info(
+                f"Permission granted always for {permission_key.display_key}",
+                name="acp_tool_permission_allow_always",
+            )
+            return PermissionResult.allow_always()
         logger.info(
             f"Permission rejected always for {permission_key.display_key}",
             name="acp_tool_permission_reject_always",

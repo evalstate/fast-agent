@@ -48,8 +48,10 @@ A central context object to store global state that is shared across the applica
 
 class Context(BaseModel):
     """
-    Context that is passed around through the application.
-    This is a global context that is shared across the application.
+    Application services and agent runtime bindings.
+
+    The application owns the root context; ACP agent instances have their own
+    bindings while sharing the root's services.
     """
 
     config: Settings | None = None
@@ -80,6 +82,21 @@ class Context(BaseModel):
         extra="allow",
         arbitrary_types_allowed=True,  # Tell Pydantic to defer type evaluation
     )
+
+    def for_acp_session(self) -> "Context":
+        """Share application services, not session bindings or mutable bookkeeping."""
+        return self.model_copy(
+            update={
+                "acp": None,
+                "session_manager": None,
+                "server_registry": (
+                    self.server_registry.for_acp_session()
+                    if self.server_registry is not None
+                    else None
+                ),
+                "runtime_mcp_server_names": self.runtime_mcp_server_names.copy(),
+            }
+        )
 
 
 async def configure_otel(config: "Settings") -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,10 @@ def test_acp_profile_and_config_are_not_exported(
     auth = importlib.import_module("hf_inference_acp.hf_config")
     stored = tmp_path / "stored_tokens"
     stored.write_text("[oauth-reviewer]\nhf_token = hf_review\n")
+    # Server construction must not pick up the developer's ambient Hub login.
+    monkeypatch.setattr(constants, "HF_TOKEN_PATH", str(tmp_path / "token"))
     monkeypatch.setattr(constants, "HF_STORED_TOKENS_PATH", str(stored))
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
     monkeypatch.delenv("HF_TOKEN", raising=False)
 
     config = Settings(hf=HuggingFaceSettings(api_key=configured_key))
@@ -51,3 +55,32 @@ def test_acp_profile_and_config_are_not_exported(
         assert auth.configure_hf_mcp_auth(context)
         assert server.headers == {"X-HF-Authorization": "Bearer hf_explicit"}
         assert os.environ["HF_TOKEN"] == "hf_owner"
+
+
+@pytest.mark.asyncio
+async def test_setup_verifies_selected_credential_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    package = Path(__file__).resolve().parents[3] / "publish" / "hf-inference-acp" / "src"
+    monkeypatch.syspath_prepend(str(package))
+    wizard = importlib.import_module("hf_inference_acp.wizard.wizard_llm")
+    monkeypatch.setenv("HF_TOKEN", "hf_other")
+    loop_thread = threading.get_ident()
+    calls: list[tuple[str | None, int]] = []
+
+    def whoami(*, token: str | None = None) -> dict[str, str]:
+        calls.append((token, threading.get_ident()))
+        if len(calls) == 1:
+            raise RuntimeError(f"private provider diagnostic: {token}")
+        return {"name": "reviewer"}
+
+    monkeypatch.setattr("huggingface_hub.whoami", whoami)
+    config = Settings(hf=HuggingFaceSettings(api_key="hf_selected"))
+    llm = wizard.WizardSetupLLM(context=Context(config=config))
+    failed = await llm._process_stage("go")
+    assert "verification failed" in failed
+    assert "private provider diagnostic" not in failed
+    assert "hf_selected" not in failed
+    assert "reviewer" in await llm._process_stage("check")
+    assert [token for token, _ in calls] == ["hf_selected", "hf_selected"]
+    assert all(thread != loop_thread for _, thread in calls)

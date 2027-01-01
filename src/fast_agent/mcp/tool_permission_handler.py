@@ -7,6 +7,7 @@ allowing permission systems (like ACP) to be integrated without tight coupling.
 
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
+from uuid import uuid4
 
 
 @dataclass
@@ -81,3 +82,12 @@ class NoOpToolPermissionHandler(ToolPermissionHandler):
     ) -> ToolPermissionResult:
         """Always allows tool execution."""
         return ToolPermissionResult.allow()
+
+
+def correlate_tool_use_id(
+    tool_use_id: str | None, permission_handler: ToolPermissionHandler | None
+) -> str | None:
+    """Give direct calls an ID when approval and execution need to share a correlation key."""
+    if not tool_use_id and getattr(permission_handler, "requires_tool_use_id", False) is True:
+        return uuid4().hex
+    return tool_use_id

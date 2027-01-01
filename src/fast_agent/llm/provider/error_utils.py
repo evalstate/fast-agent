@@ -1,6 +1,7 @@
 """Utility functions for LLM provider error handling."""
 
 import json
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 
 from mcp_types import TextContent
@@ -20,6 +21,12 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.text import strip_str_to_none
 
 PROVIDER_ERROR_SCHEMA = "fast-agent.provider-error/v1"
+
+# A remote frontend must not get unsanitized upstream error strings through
+# progress messages or a failed attempt converted into assistant text.
+protect_provider_error_details: ContextVar[bool] = ContextVar(
+    "protect_provider_error_details", default=False
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +93,14 @@ def _status(error: Exception) -> int | None:
         return error.status
     status = getattr(error, "status_code", None)  # OpenAI and Anthropic SDK status errors
     return status if isinstance(status, int) else None
+
+
+def child_error_detail(error: Exception) -> str:
+    """Do not put an upstream response body in a remote tool result or transcript."""
+    if not protect_provider_error_details.get():
+        return str(error)
+    status = _status(error)
+    return f"Child agent request failed (HTTP {status})" if status else "Child agent request failed"
 
 
 def _code(error: Exception) -> str | None:
@@ -165,12 +180,16 @@ def build_stream_failure_response(
 
     provider_label = provider.value if isinstance(provider, Provider) else str(provider)
 
-    detail = strip_str_to_none(getattr(error, "message", None)) or str(error).strip()
+    if protect_provider_error_details.get():
+        detail = ""
+        code = None
+    else:
+        detail = strip_str_to_none(getattr(error, "message", None)) or str(error).strip()
+        code = _code(error)
 
     parts: list[str] = [f"{provider_label} request failed"]
     if model_name:
         parts.append(f"for model '{model_name}'")
-    code = _code(error)
     policy_code = provider_policy_code(error)
     if code:
         parts.append(f"(code: {code})")

@@ -18,6 +18,7 @@ from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from mcp_types import CallToolResult
 
@@ -103,6 +104,7 @@ def build_runtime(
     default_limit: int | None = None,
     tool_handler: RecordingToolHandler | None = None,
     permission_handler: Any | None = None,
+    session_cwd: str | None = None,
 ):
     """Create a runtime wired to a recording connection."""
     conn = RecordingConnection(responses)
@@ -116,6 +118,7 @@ def build_runtime(
         if default_limit is not None
         else DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT,
         permission_handler=permission_handler,
+        session_cwd=session_cwd,
     )
     return runtime, conn
 
@@ -138,6 +141,37 @@ def success_responses(output: str = "ok", terminal_id: str = "terminal-1") -> li
         {"output": output, "truncated": False, "exitCode": 0},
         {},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["default", "relative", "absolute"])
+async def test_session_cwd_is_identical_in_permission_and_terminal_create(
+    tmp_path: Path, kind: str
+) -> None:
+    session = tmp_path / "session"
+    arguments = {"command": 'echo "$PWD"'}
+    expected = session
+    if kind == "relative":
+        arguments["cwd"] = "./link/../nested"
+        expected = session / "link" / ".." / "nested"
+    elif kind == "absolute":
+        expected = tmp_path / "outside"
+        arguments["cwd"] = str(expected)
+    permission = AsyncMock()
+    permission.check_permission.return_value = ToolPermissionResult.allow()
+    runtime, conn = build_runtime(
+        success_responses(), session_cwd=str(session), permission_handler=permission
+    )
+
+    result = await runtime.execute(arguments)
+
+    assert result.is_error is False
+    payload = permission.check_permission.await_args.kwargs["arguments"]
+    assert payload == {**arguments, "cwd": str(expected)}
+    method, params = conn.calls[0]
+    assert method == "terminal/create"
+    assert params["cwd"] == str(expected)
+    assert_shell_wrapped(params, arguments["command"])
 
 
 async def create_params_for(arguments: dict[str, Any], **build_kwargs: Any) -> dict[str, Any]:

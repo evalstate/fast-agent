@@ -8,23 +8,42 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from acp import PROTOCOL_VERSION
 from acp.agent.router import build_agent_router
 from acp.exceptions import RequestError
-from acp.schema import AgentMessageChunk, SessionModeState, UserMessageChunk
-from mcp_types import TextContent
+from acp.schema import (
+    AgentMessageChunk,
+    SessionModeState,
+    TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
+    UserMessageChunk,
+)
+from mcp_types import (
+    Annotations,
+    CallToolRequest,
+    CallToolRequestParams,
+    CallToolResult,
+    TextContent,
+)
 
 from fast_agent.acp.server.agent_acp_server import ACPSessionState, AgentACPServer
 from fast_agent.acp.server.models import SessionStateInitialization
 from fast_agent.acp.server.session_store import ACPServerSessionStore, SessionStoreHost
+from fast_agent.constants import MCP_EVENTS_BLOCK_META
 from fast_agent.core.agent_app import AgentApp
+from fast_agent.core.agent_instance_factory import CallableAgentInstanceFactory
 from fast_agent.core.fastagent import AgentInstance
 from fast_agent.session import (
     SessionAgentSnapshot,
+    SessionBusyError,
     SessionContinuationSnapshot,
     SessionHydrationResult,
+    SessionHydrationWarning,
+    SessionManager,
     SessionMetadataSnapshot,
     SessionSnapshot,
     StoredSession,
@@ -35,12 +54,16 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from acp import Client
+
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.mcp.message_roles import MessageRole
+    from fast_agent.session import Session
 
 
 class _Agent:
     instruction = ""
+    usage_accumulator = None
     acp_commands: ClassVar[dict[str, object]] = {}
 
     def __init__(self) -> None:
@@ -50,6 +73,9 @@ class _Agent:
 
     def set_instruction(self, instruction: str) -> None:
         self.instruction = instruction
+
+    def clear(self, *, clear_prompts: bool = False) -> None:
+        self.message_history.clear()
 
 
 def _build_instance(agent_names: list[str]) -> AgentInstance:
@@ -137,9 +163,83 @@ def test_build_history_updates_maps_supported_message_roles() -> None:
         ]
     )
 
-    assert [type(update) for update in updates] == [UserMessageChunk, AgentMessageChunk]
-    assert updates[0].content.text == "hello"
-    assert updates[1].content.text == "hi"
+    user, assistant = updates
+    assert isinstance(user, UserMessageChunk) and isinstance(user.content, TextContentBlock)
+    assert isinstance(assistant, AgentMessageChunk) and isinstance(
+        assistant.content, TextContentBlock
+    )
+    assert user.content.text == "hello"
+    assert assistant.content.text == "hi"
+
+
+def test_history_replay_closes_calls_interrupted_before_a_result_was_saved() -> None:
+    store = ACPServerSessionStore(cast("SessionStoreHost", SimpleNamespace()))
+    call = CallToolRequest(method="tools/call", params=CallToolRequestParams(name="read_text_file"))
+    request = PromptMessageExtended(role="assistant", tool_calls={"reused": call})
+    updates = store.build_history_updates([request, request])
+    starts = [item.tool_call_id for item in updates if isinstance(item, ToolCallStart)]
+    results = [item for item in updates if isinstance(item, ToolCallProgress)]
+    assert len(set(starts)) == 2
+    assert [item.tool_call_id for item in results] == starts
+    assert [item.status for item in results] == ["failed", "failed"]
+
+
+def test_history_projection_correlates_reused_provider_ids_without_exposing_context() -> None:
+    store = ACPServerSessionStore(cast("SessionStoreHost", SimpleNamespace()))
+    internal = TextContent(
+        type="text", text="private context", annotations=Annotations(audience=["assistant"])
+    )
+    generated = TextContent(
+        type="text", text="private events", meta={MCP_EVENTS_BLOCK_META: {"task": "secret"}}
+    )
+    call = CallToolRequest(
+        method="tools/call",
+        params=CallToolRequestParams(name="read_text_file", arguments={"token": "secret"}),
+    )
+    history = [
+        PromptMessageExtended(role="user", is_template=True, content=[internal]),
+        PromptMessageExtended(role="user", content=[generated]),
+        _prompt_message("user", "read two files"),
+        PromptMessageExtended(role="assistant", tool_calls={"same-id": call}),
+        PromptMessageExtended(
+            role="user",
+            content=[internal],
+            tool_results={
+                "same-id": CallToolResult(
+                    content=[TextContent(type="text", text="file content"), internal, generated],
+                    structured_content={"token": "secret"},
+                ),
+                "orphan": CallToolResult(content=[TextContent(type="text", text="orphan result")]),
+            },
+        ),
+        PromptMessageExtended(role="assistant", tool_calls={"same-id": call}),
+        PromptMessageExtended(
+            role="user",
+            tool_results={
+                "same-id": CallToolResult(
+                    content=[TextContent(type="text", text="not found")], is_error=True
+                ),
+            },
+        ),
+        _prompt_message("assistant", "all done"),
+    ]
+
+    updates = store.build_history_updates(history)
+    user, first, first_result, second, second_result, reply = updates
+    assert isinstance(user, UserMessageChunk)
+    assert isinstance(reply, AgentMessageChunk)
+    assert isinstance(first, ToolCallStart) and isinstance(second, ToolCallStart)
+    assert isinstance(first_result, ToolCallProgress)
+    assert isinstance(second_result, ToolCallProgress)
+    assert first.tool_call_id == first_result.tool_call_id != second.tool_call_id
+    assert second.tool_call_id == second_result.tool_call_id
+    assert first_result.status == "completed"
+    assert second_result.status == "failed"
+    assert updates == store.build_history_updates(history)
+    serialized = str([update.model_dump(exclude_none=True) for update in updates])
+    assert "file content" in serialized
+    assert "not found" in serialized
+    assert all(text not in serialized for text in ("secret", "private", "orphan result"))
 
 
 def test_extract_session_cwd_trims_metadata_value() -> None:
@@ -463,6 +563,37 @@ async def test_initialize_session_state_serializes_setup_before_reuse(
 
     assert first.created is True
     assert second.created is False
+
+
+@pytest.mark.asyncio
+async def test_load_and_resume_do_not_interrupt_a_live_session_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _load_harness(request_store=_SessionStore(session=_persisted()))
+    server = harness.server
+    await server.initialize(protocol_version=1)
+    harness.install(monkeypatch)
+    replay_started = asyncio.Event()
+    allow_replay = asyncio.Event()
+
+    async def block_replay(*args: Any, **kwargs: Any) -> None:
+        replay_started.set()
+        await allow_replay.wait()
+
+    monkeypatch.setattr(server._session_store, "hydrate_session_state", block_replay)
+    load = asyncio.create_task(server.load_session(cwd="/workspace", session_id="s-1"))
+    try:
+        await asyncio.wait_for(replay_started.wait(), timeout=2)
+        with pytest.raises(RequestError) as exc_info:
+            await server.resume_session(cwd="/workspace", session_id="s-1")
+        assert exc_info.value.code == -31900
+        assert exc_info.value.data == {
+            "sessionId": "s-1",
+            "reason": "Session has another request in progress",
+        }
+    finally:
+        allow_replay.set()
+        await load
 
 
 @pytest.mark.asyncio
@@ -827,13 +958,14 @@ async def test_load_session_rejects_noncanonical_identifier(
 
     monkeypatch.setattr(server, "_get_session_manager", fake_get_session_manager)
 
-    with pytest.raises(RequestError, match="Session not found: 1"):
+    with pytest.raises(RequestError, match="Resource not found") as exc_info:
         await server.load_session(
             cwd="/workspace",
             session_id="1",
             mcp_servers=[],
         )
 
+    assert exc_info.value.data == {"sessionId": "1"}
     assert requested_ids == []
 
 
@@ -873,19 +1005,15 @@ async def test_list_sessions_rejects_boolean_cursor_offset() -> None:
 
 
 @pytest.mark.asyncio
-async def test_set_session_mode_rejects_unknown_session_as_invalid_params() -> None:
+async def test_set_session_mode_reports_unknown_session() -> None:
     server = _build_server(_build_instance(["main"]))
     await server.initialize(protocol_version=1)
 
     with pytest.raises(RequestError) as exc_info:
         await server.set_session_mode(session_id="missing", mode_id="main")
 
-    assert exc_info.value.code == -32602
-    assert exc_info.value.data == {
-        "sessionId": "missing",
-        "modeId": "main",
-        "reason": "session not found",
-    }
+    assert exc_info.value.code == -32002
+    assert exc_info.value.data == {"sessionId": "missing"}
 
 
 @pytest.mark.asyncio
@@ -912,6 +1040,133 @@ async def test_set_session_mode_rejects_unknown_mode_as_invalid_params() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["busy", "missing", "unreadable", "cancel"])
+async def test_failed_reload_keeps_the_live_agent_and_slash_state(
+    failure: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    old = _build_instance(["main"])
+    old_agent = old.agents["main"]
+    old_agent.message_history.append(_prompt_message("user", "keep this transcript"))
+    candidate = _build_instance(["candidate-only", "main"])
+    server = _build_server(old)
+    updates = AsyncMock()
+    server._connection = cast("Client", SimpleNamespace(session_update=updates))
+    server._reload_callback = AsyncMock(return_value=True)
+    dispose = AsyncMock()
+    server._instance_factory = CallableAgentInstanceFactory(
+        AsyncMock(return_value=candidate), dispose
+    )
+    live = ACPSessionState(session_id="s-1", instance=old, session_cwd=str(tmp_path))
+    if failure == "missing":
+        live.persisted_session = cast("Session", _persisted())
+    server._session_state["s-1"] = live
+    server.sessions["s-1"] = old
+    await server._session_runtime._finalize_session_instance_state(
+        live, old, session_cwd=str(tmp_path), prompt_context={}, send_available_commands=False
+    )
+    slash_handler = live.slash_handler
+    acp_context = live.acp_context
+    assert slash_handler is not None and acp_context is not None
+    instructions = live.resolved_instructions
+    hydrate_started = asyncio.Event()
+
+    class _Manager(_SessionStore):
+        def load_session(self, name: str) -> Any:
+            if failure == "busy":
+                raise SessionBusyError(name, None)
+            return None if failure == "missing" else super().load_session(name)
+
+    class _Hydrator:
+        async def hydrate_session(self, *, session: Any, **_: Any) -> SessionHydrationResult:
+            hydrate_started.set()
+            if failure == "cancel":
+                await asyncio.Future()
+            result = _hydration_result(session=session, session_id="s-1", active_agent="main")
+            result.warnings.append(
+                SessionHydrationWarning(
+                    code="history-load-failed", message="bad transcript", agent_name="main"
+                )
+            )
+            return result
+
+    monkeypatch.setattr(server, "_get_session_manager", lambda **_: _Manager(session=_persisted()))
+    monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
+
+    if failure == "cancel":
+        manager = SessionManager(
+            cwd=tmp_path, home_override=tmp_path / "home", surface="acp", retain_multiple=True
+        )
+        manager.release_session(manager.create_session_with_id("s-1"))
+        live.attach_session_manager(manager)
+        request = asyncio.create_task(server._slash_runtime.reload_agent_cards_for_session("s-1"))
+        try:
+            await asyncio.wait_for(hydrate_started.wait(), timeout=2)
+            assert server.sessions["s-1"] is old
+            assert live.slash_handler is slash_handler
+            assert manager.owns_session("s-1")
+            with pytest.raises(RuntimeError, match="another session operation is active"):
+                await server._slash_runtime.reload_agent_cards_for_session("s-1")
+        finally:
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+            assert not manager.owns_session("s-1")
+            manager.close()
+    else:
+        with pytest.raises(RequestError) as exc_info:
+            await server._slash_runtime.reload_agent_cards_for_session("s-1")
+        assert (
+            exc_info.value.code
+            == {"busy": -31900, "missing": -32002, "unreadable": -32603}[failure]
+        )
+
+    assert server.sessions["s-1"] is old
+    assert server._session_state["s-1"] is live
+    assert live.instance is old
+    assert live.slash_handler is slash_handler
+    assert live.acp_context is acp_context
+    assert live.resolved_instructions is instructions
+    assert server.primary_agent_name == "main"
+    updates.assert_not_awaited()
+    assert old_agent.message_history[0].first_text() == "keep this transcript"
+    dispose.assert_awaited_once_with(candidate)
+    await server.initialize(protocol_version=1)
+    await server.prompt("s-1", [TextContentBlock(text="/help")])
+    assert any(
+        isinstance(call.kwargs["update"], AgentMessageChunk) for call in updates.await_args_list
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_checkpoint", [False, True])
+async def test_reload_copies_unsaved_transcript_without_reusing_live_objects(
+    empty_checkpoint: bool, tmp_path: Path
+) -> None:
+    old = _build_instance(["main"])
+    message = _prompt_message("user", "not yet saved")
+    old.agents["main"].message_history.append(message)
+    server = _build_server(old, created_instance=_build_instance(["main"]))
+    server._reload_callback = AsyncMock(return_value=True)
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / "home", surface="acp", retain_multiple=True
+    )
+    live = ACPSessionState(session_id="s-1", instance=old, session_cwd=str(tmp_path))
+    live.attach_session_manager(manager)
+    server._session_state["s-1"] = live
+    server.sessions["s-1"] = old
+
+    try:
+        if empty_checkpoint:
+            manager.create_session_with_id("s-1")
+        assert await server._slash_runtime.reload_agent_cards_for_session("s-1")
+        [copied] = server.sessions["s-1"].agents["main"].message_history
+        assert copied == message
+        assert copied is not message
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
 async def test_reload_agent_cards_rehydrates_persisted_session_state(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -927,17 +1182,6 @@ async def test_reload_agent_cards_rehydrates_persisted_session_state(
     )
     server._session_state["s-1"] = session_state
     server.sessions["s-1"] = primary_instance
-
-    async def fake_replace_instance_for_session(
-        session_state_arg: ACPSessionState,
-        *,
-        dispose_error_name: str,
-        await_refresh_session_state: bool,
-    ) -> AgentInstance:
-        del dispose_error_name, await_refresh_session_state
-        session_state_arg.instance = refreshed_instance
-        server.sessions[session_state_arg.session_id] = refreshed_instance
-        return refreshed_instance
 
     async def fake_reload_callback() -> bool:
         return True
@@ -967,7 +1211,6 @@ async def test_reload_agent_cards_rehydrates_persisted_session_state(
                 prompts={"main": "Persisted session prompt"},
             )
 
-    monkeypatch.setattr(server, "_replace_instance_for_session", fake_replace_instance_for_session)
     monkeypatch.setattr(server, "_reload_callback", fake_reload_callback)
     monkeypatch.setattr(server, "_get_session_manager", lambda *, cwd=None: manager)
     monkeypatch.setattr("fast_agent.acp.server.session_store.SessionHydrator", _Hydrator)
@@ -975,10 +1218,12 @@ async def test_reload_agent_cards_rehydrates_persisted_session_state(
     changed = await server._slash_runtime.reload_agent_cards_for_session("s-1")
 
     assert changed is True
-    assert session_state.instance is refreshed_instance
-    assert session_state.current_agent_name == "main"
-    assert session_state.resolved_instructions["main"] == "Persisted session prompt"
-    refreshed_agent = session_state.instance.agents["main"]
+    assert session_state.instance is primary_instance
+    replacement = server._session_state["s-1"]
+    assert replacement.instance is refreshed_instance
+    assert replacement.current_agent_name == "main"
+    assert replacement.resolved_instructions["main"] == "Persisted session prompt"
+    refreshed_agent = replacement.instance.agents["main"]
     assert isinstance(refreshed_agent, _Agent)
     assert refreshed_agent.instruction == "Persisted session prompt"
     assert refreshed_agent.message_history == ["persisted transcript"]

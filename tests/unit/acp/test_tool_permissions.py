@@ -20,8 +20,8 @@ from fast_agent.acp.permission_store import (
 from fast_agent.acp.tool_permission_adapter import ACPToolPermissionAdapter
 from fast_agent.acp.tool_permissions import (
     ACPToolPermissionManager,
-    _is_acp_tool_call_id,
 )
+from fast_agent.acp.tool_progress import ACPToolProgressManager
 from fast_agent.acp.tool_titles import build_tool_title
 
 # =============================================================================
@@ -103,16 +103,36 @@ class FakeAgentSideConnection:
         )
 
 
-class FakeToolProgressManager:
-    """Test double for ACP tool-call id lookup."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("selected", "allowed"),
+    [
+        ("allow_once", True),
+        ("reject_once", False),
+        ("allow_always", False),
+        ("reject_always", False),
+    ],
+)
+async def test_ephemeral_approvals_ignore_store_and_reject_unadvertised_options(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, selected: str, allowed: bool
+) -> None:
+    def fail_store_creation(*args: object, **kwargs: object) -> None:
+        pytest.fail("Ephemeral permissions must not open a store")
 
-    def __init__(self, mapping: dict[str, str | None] | None = None) -> None:
-        self._mapping = mapping or {}
-        self.lookups: list[str] = []
+    monkeypatch.setattr("fast_agent.acp.tool_permissions.PermissionStore", fail_store_creation)
+    client = FakeAgentSideConnection(permission_responses={"server/tool": selected})
+    manager = ACPToolPermissionManager(client, "session", cwd=tmp_path, persist=False)
+    assert manager.permissions_path is None
 
-    async def get_tool_call_id_for_tool_use(self, tool_use_id: str) -> str | None:
-        self.lookups.append(tool_use_id)
-        return self._mapping.get(tool_use_id)
+    for _ in range(2):
+        result = await manager.check_permission("tool", "server")
+        assert result.allowed is allowed
+        assert not result.remember
+
+    assert len(client.permission_requests) == 2
+    for request in client.permission_requests:
+        assert [option.option_id for option in request["options"]] == ["allow_once", "reject_once"]
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.fixture
@@ -365,11 +385,10 @@ class TestACPToolPermissionAdapter:
     """Tests for MCP permission-handler to ACP permission-manager adaptation."""
 
     @pytest.mark.asyncio
-    async def test_uses_acp_tool_call_id_from_progress_manager(self, temp_dir: Path) -> None:
-        """Known progress ids should be forwarded to the permission prompt."""
-        acp_tool_call_id = "0123456789abcdef0123456789abcdef"
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_permission_uses_the_execution_id(self, temp_dir: Path, streamed: bool) -> None:
         connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
-        progress = FakeToolProgressManager({"provider-call-1": acp_tool_call_id})
+        progress = ACPToolProgressManager(connection, "test-session")
         adapter = ACPToolPermissionAdapter(
             connection=connection,
             session_id="test-session",
@@ -377,50 +396,22 @@ class TestACPToolPermissionAdapter:
             tool_handler=progress,
         )
 
-        result = await adapter.check_permission(
-            "tool1",
-            "server1",
-            tool_use_id="provider-call-1",
-        )
+        provider_id = "provider-call-1"
+        if streamed:
+            progress.handle_tool_stream_event(
+                "start", {"tool_use_id": provider_id, "tool_name": "tool1"}
+            )
+        result = await adapter.check_permission("tool1", "server1", tool_use_id=provider_id)
 
-        assert result.allowed is True
-        assert progress.lookups == ["provider-call-1"]
-        tool_call = connection.permission_requests[0]["tool_call"]
-        assert tool_call.toolCallId == acp_tool_call_id
-
-    @pytest.mark.asyncio
-    async def test_does_not_use_provider_tool_use_id_as_acp_tool_call_id(
-        self, temp_dir: Path
-    ) -> None:
-        """Provider tool-use ids are not necessarily valid ACP tool-call ids."""
-        connection = FakeAgentSideConnection(permission_responses={"server1/tool1": "allow_once"})
-        progress = FakeToolProgressManager({"provider-call-1": None})
-        adapter = ACPToolPermissionAdapter(
-            connection=connection,
-            session_id="test-session",
-            cwd=temp_dir,
-            tool_handler=progress,
-        )
-
-        result = await adapter.check_permission(
-            "tool1",
-            "server1",
-            tool_use_id="provider-call-1",
-        )
-
-        assert result.allowed is True
-        assert progress.lookups == ["provider-call-1"]
-        tool_call = connection.permission_requests[0]["tool_call"]
-        assert tool_call.toolCallId == "pending"
-
-
-def test_is_acp_tool_call_id_accepts_only_32_hex_chars() -> None:
-    assert _is_acp_tool_call_id("0123456789abcdef0123456789abcdef")
-    assert _is_acp_tool_call_id("0123456789ABCDEF0123456789ABCDEF")
-    assert not _is_acp_tool_call_id(None)
-    assert not _is_acp_tool_call_id("provider-call-1")
-    assert not _is_acp_tool_call_id("g" * 32)
-    assert not _is_acp_tool_call_id("0" * 31)
+        assert result.allowed
+        call_id = await progress.on_tool_start("tool1", "server1", tool_use_id=provider_id)
+        await progress.on_tool_complete(call_id, success=True)
+        assert len(connection.permission_requests) == 1
+        assert connection.permission_requests[0]["tool_call"].toolCallId == call_id
+        assert call_id != provider_id and call_id != "pending"
+        updates = [event["update"] for event in connection.session_updates]
+        assert [update.status for update in updates] == ["pending", "in_progress", "completed"]
+        assert {update.tool_call_id for update in updates} == {call_id}
 
 
 class TestACPToolPermissionManager:

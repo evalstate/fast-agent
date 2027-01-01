@@ -189,10 +189,12 @@ With local shell access, every model gets the same keyword-only functions:
   `replace_all=True` for all matches. Only `shell_execution.write_text_file_mode: off`
   disables both tools in PTC. Model edit preferences and `apply_patch` are
   direct-mode only.
-- No `read_text_file`: code reads files with `open()`/`pathlib`, and the skills prompt,
-  `attach_media` and retained-output notices say so. Add `read_text_file` to
-  `ptc.direct_tools` to keep it as a direct tool. In the sandbox, keep file I/O
-  out of generator expressions. Use `f.readlines()` before `enumerate` or `zip`.
+- When ACP tool permissions are active, code uses the permission-checked
+  `read_text_file`, `write_text_file`, and `edit_file` functions when enabled.
+  Otherwise, code reads local files with `open()`/`pathlib` instead of
+  `read_text_file`. Add `read_text_file` to `ptc.direct_tools` to keep it as a
+  direct tool. In the sandbox, keep file I/O out of generator expressions.
+  Use `f.readlines()` before `enumerate` or `zip`.
 - `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
   The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
 
@@ -258,9 +260,11 @@ once for `shell`; hooks still see the outer code tool. MCP tools merely named
     execution environments or non-POSIX hosts (including native Windows, even
     when using `pwsh`). A model default falls back to direct tools there; an
     explicit `--ptc`, `--ptc-search`, `--ptc-all`, `ptc=on` or
-    `ptc.enabled: true` is rejected. With local shell/filesystem access
-    enabled, sandbox file operations access the host working directory directly,
-    without tool permission prompts; this is not a filesystem sandbox.
+    `ptc.enabled: true` is rejected. When local shell/filesystem access is
+    enabled, sandbox file operations access the host working directory directly;
+    this is not a filesystem sandbox. ACP sessions with tool permissions enabled
+    disable these direct file operations; pure code and permission-checked tool
+    calls remain available.
 
 PTC is decided when a session starts and stays fixed for it: when the model is
 attached (including `/model`, which starts a new session) and, for ACP, when the

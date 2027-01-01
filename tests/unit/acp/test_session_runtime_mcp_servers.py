@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
     from fast_agent.mcp.runtime import McpRuntime
+    from fast_agent.types import PromptMessageExtended
 
 
 class _Agent:
@@ -30,6 +31,7 @@ class _Agent:
     def __init__(self, name: str) -> None:
         self.name = name
         self.config = SimpleNamespace(default=False)
+        self.message_history: list[PromptMessageExtended] = []
 
 
 class _VisibleAgentNamesOnlyApp(AgentApp):
@@ -224,10 +226,7 @@ async def test_initialize_session_state_applies_session_mcp_overlay(
     async def fake_apply_session_mcp_overlay(
         session_state: ACPSessionState,
         instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
     ) -> None:
-        del force_reconnect_targets
         attach_calls.append((instance, sorted(session_state.session_mcp_servers)))
 
     monkeypatch.setattr(
@@ -275,10 +274,12 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
     async def fake_apply_session_mcp_overlay(
         session_state: ACPSessionState,
         instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
     ) -> None:
-        del force_reconnect_targets
+        if instance is refreshed_session_instance:
+            # Refresh may suspend while attaching MCP servers. Agents visible to
+            # a turn must remain the original instance until binding is done.
+            assert server._session_state["session-1"].instance is first_session_instance
+            assert server.sessions["session-1"] is first_session_instance
         attach_calls.append((instance, sorted(session_state.session_mcp_servers)))
 
     monkeypatch.setattr(
@@ -306,11 +307,11 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
     replaced = await server._replace_instance_for_session(
         session_state,
         dispose_error_name="test_dispose_error",
-        await_refresh_session_state=True,
     )
 
-    assert replaced is refreshed_session_instance
-    assert session_state.instance is refreshed_session_instance
+    assert replaced is server._session_state["session-1"]
+    assert replaced.instance is refreshed_session_instance
+    assert session_state.instance is first_session_instance
     assert server.sessions["session-1"] is refreshed_session_instance
     assert attach_calls == [
         (first_session_instance, ["session-tools"]),
@@ -333,10 +334,7 @@ async def test_initialize_session_state_detaches_removed_session_mcp_servers(
     async def fake_apply_session_mcp_overlay(
         session_state: ACPSessionState,
         instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
     ) -> None:
-        del force_reconnect_targets
         apply_calls.append((instance, sorted(session_state.session_mcp_servers)))
 
     monkeypatch.setattr(
@@ -416,69 +414,6 @@ async def test_initialize_session_state_detaches_removed_session_mcp_servers(
     assert apply_calls == [
         (session_instance, ["keep-tools", "remove-tools"]),
         (session_instance, ["keep-tools"]),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_initialize_session_state_reconnects_same_name_when_config_changes(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [session_instance])
-
-    apply_calls: list[tuple[AgentInstance, set[tuple[str, str]]]] = []
-
-    async def fake_apply_session_mcp_overlay(
-        session_state: ACPSessionState,
-        instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
-    ) -> None:
-        del session_state
-        apply_calls.append((instance, force_reconnect_targets or set()))
-
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_apply_session_mcp_overlay",
-        fake_apply_session_mcp_overlay,
-    )
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_mcp_capable_agents",
-        lambda instance: [("main", cast("AgentProtocol", instance.agents["main"]))],
-    )
-
-    await server._initialize_session_state(
-        "session-1",
-        cwd=str(tmp_path),
-        mcp_servers=[
-            McpServerStdio(
-                name="session-tools",
-                command="/bin/echo",
-                args=["hello"],
-                env=[],
-            )
-        ],
-    )
-
-    await server._initialize_session_state(
-        "session-1",
-        cwd=str(tmp_path),
-        mcp_servers=[
-            McpServerStdio(
-                name="session-tools",
-                command="/bin/echo",
-                args=["updated"],
-                env=[],
-            )
-        ],
-    )
-
-    assert apply_calls == [
-        (session_instance, set()),
-        (session_instance, {("main", "session-tools")}),
     ]
 
 

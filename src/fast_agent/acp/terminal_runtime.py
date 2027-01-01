@@ -12,6 +12,7 @@ import asyncio
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mcp_types import CallToolResult, Tool
@@ -19,6 +20,7 @@ from mcp_types import CallToolResult, Tool
 from fast_agent.constants import DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT, TERMINAL_BYTES_PER_TOKEN
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.helpers.content_helpers import text_content
+from fast_agent.mcp.tool_permission_handler import correlate_tool_use_id
 from fast_agent.tools.filesystem_tool_args import (
     coerce_optional_string_argument,
     coerce_required_string_argument,
@@ -256,6 +258,8 @@ class ACPTerminalRuntime:
         tool_handler: "ToolExecutionHandler | None" = None,
         default_output_byte_limit: int = DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT,
         permission_handler: "ToolPermissionHandler | None" = None,
+        *,
+        session_cwd: str | None = None,
     ):
         """
         Initialize the ACP terminal runtime.
@@ -279,6 +283,7 @@ class ACPTerminalRuntime:
             default_output_byte_limit or DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
         )
         self._permission_handler = permission_handler
+        self._session_cwd = Path(session_cwd) if session_cwd is not None else None
 
         # Tool definition for LLM
         self._tool = set_tool_source(
@@ -358,16 +363,19 @@ class ACPTerminalRuntime:
             arguments = _coerce_arguments(arguments)
             command = _coerce_command(arguments)
             create_params = self._build_create_params(command, arguments)
+            if "cwd" in create_params:
+                arguments = {**arguments, "cwd": create_params["cwd"]}
         except ValueError as exc:
             return _error_result(str(exc))
 
+        tool_use_id = correlate_tool_use_id(tool_use_id, self._permission_handler)
         self.logger.info(
             "Executing command via ACP terminal",
             session_id=self.session_id,
-            command=command[:100],  # Log first 100 chars
+            tool_use_id=tool_use_id,
         )
 
-        permission_error = await self._permission_error(command, arguments, tool_use_id)
+        permission_error = await self._permission_error(arguments, tool_use_id)
         if permission_error:
             await self._notify_permission_denied(arguments, tool_use_id, permission_error)
             return _error_result(permission_error)
@@ -378,7 +386,7 @@ class ACPTerminalRuntime:
 
         try:
             output_byte_limit = create_params["outputByteLimit"]
-            terminal_id = await self._create_terminal(command, create_params)
+            terminal_id = await self._create_terminal(create_params)
             if not terminal_id:
                 error = "Error: Client did not return terminal ID"
                 await self._notify_tool_complete(
@@ -409,6 +417,7 @@ class ACPTerminalRuntime:
 
             self.logger.info(
                 "Terminal execution completed",
+                tool_call_id=tool_call_id,
                 terminal_id=terminal_id,
                 exit_code=exit_code,
                 output_length=len(terminal_output.output),
@@ -430,9 +439,10 @@ class ACPTerminalRuntime:
 
         except Exception as e:
             self.logger.error(
-                f"Error executing terminal command: {e}",
+                "Error executing terminal command",
+                tool_call_id=tool_call_id,
                 terminal_id=terminal_id,
-                exc_info=True,
+                error_type=type(e).__name__,
             )
             await self._notify_tool_complete(
                 tool_call_id, success=False, content=None, error=str(e)
@@ -440,7 +450,7 @@ class ACPTerminalRuntime:
             return _error_result(f"Terminal execution error: {e}")
 
     async def _permission_error(
-        self, command: str, arguments: dict[str, Any], tool_use_id: str | None
+        self, arguments: dict[str, Any], tool_use_id: str | None
     ) -> str | None:
         if self._permission_handler is None:
             return None
@@ -452,7 +462,7 @@ class ACPTerminalRuntime:
                 tool_use_id=tool_use_id,
             )
         except Exception as e:
-            self.logger.error(f"Error checking terminal permission: {e}", exc_info=True)
+            self.logger.error("Error checking terminal permission", error_type=type(e).__name__)
             return f"Permission check failed: {e}"
 
         if permission_result.allowed:
@@ -461,7 +471,7 @@ class ACPTerminalRuntime:
         self.logger.info(
             "Terminal execution denied by permission handler",
             data={
-                "command": command[:100],
+                "tool_use_id": tool_use_id,
                 "cancelled": permission_result.is_cancelled,
             },
         )
@@ -536,6 +546,12 @@ class ACPTerminalRuntime:
         if "env" in arguments and arguments["env"] is not None:
             create_params["env"] = _terminal_env_params(arguments["env"])
         cwd = _coerce_terminal_cwd(arguments.get("cwd"))
+        # The client owns path lookup (in particular symlinks and '..').
+        if self._session_cwd is not None:
+            if cwd is None:
+                cwd = str(self._session_cwd)
+            elif not Path(cwd).is_absolute():
+                cwd = str(self._session_cwd / cwd)
         if cwd is not None:
             create_params["cwd"] = cwd
 
@@ -545,18 +561,14 @@ class ACPTerminalRuntime:
         )
         return create_params
 
-    async def _create_terminal(self, command: str, create_params: dict[str, Any]) -> str | None:
+    async def _create_terminal(self, create_params: dict[str, Any]) -> str | None:
         self.logger.debug("Creating terminal")
         create_result = await self.connection._conn.send_request("terminal/create", create_params)
         terminal_id = create_result.get("terminalId")
         if not terminal_id:
             self.logger.error(
                 "terminal/create did not return terminalId",
-                data={
-                    "session_id": self.session_id,
-                    "command": command,
-                    "create_result": create_result,
-                },
+                session_id=self.session_id,
             )
             return None
         self.logger.debug(f"Terminal created with ID: {terminal_id}")
@@ -640,7 +652,9 @@ class ACPTerminalRuntime:
         except TimeoutError:
             self.logger.warning(f"{method} timed out for terminal {terminal_id}")
         except Exception as exc:
-            self.logger.error(f"{method} failed for terminal {terminal_id}: {exc}")
+            self.logger.error(
+                f"{method} failed for terminal {terminal_id}", error_type=type(exc).__name__
+            )
 
     def metadata(self) -> dict[str, Any]:
         """

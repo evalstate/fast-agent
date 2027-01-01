@@ -169,6 +169,41 @@ def test_tool_schemas_are_provider_tailored_and_marked_builtin(
 
 
 @pytest.mark.asyncio
+async def test_acp_image_failure_does_not_echo_provider_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from fast_agent.llm.provider.error_utils import protect_provider_error_details
+
+    marker = "private-upstream-detail"
+    _patch_mock_transport(
+        monkeypatch, lambda _: httpx.Response(401, json={"error": {"message": marker}})
+    )
+    monkeypatch.setattr(
+        image_gen, "_resolve_backend_endpoint", lambda *_: ("https://unused.invalid", {})
+    )
+    logger = Mock()
+    monkeypatch.setattr(image_gen, "logger", logger)
+    settings = Settings()
+    model = resolve_image_gen_model("openai.gpt-image-2.6-flare", settings=settings)
+    runtime = ImageGenRuntime(model, settings=settings, working_dir=tmp_path)
+    handler = AsyncMock()
+    handler.on_tool_start.return_value = "card"
+    token = protect_provider_error_details.set(True)
+    try:
+        result = await runtime.call_tool(
+            GENERATE_IMAGE_TOOL_NAME, {"prompt": "test"}, tool_handler=handler
+        )
+    finally:
+        protect_provider_error_details.reset(token)
+    assert result.is_error and "HTTP 401" in str(result.content)
+    handler.on_tool_complete.assert_awaited_once()
+    assert "HTTP 401" in str(handler.on_tool_complete.await_args)
+    assert marker not in str((result, handler.mock_calls, logger.mock_calls))
+
+
+@pytest.mark.asyncio
 async def test_codex_generate_edit_and_text_only_preview(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

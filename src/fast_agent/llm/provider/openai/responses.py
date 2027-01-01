@@ -838,7 +838,7 @@ class ResponsesLLM(
             "session_closed": connection.session.closed,
             "websocket_closed": websocket.closed,
             "websocket_close_code": close_code,
-            "websocket_exception": str(exception_obj) if exception_obj else None,
+            "websocket_exception": type(exception_obj).__name__ if exception_obj else None,
         }
         if idle_age_seconds is not None:
             diagnostics["idle_age_seconds"] = round(idle_age_seconds, 3)
@@ -1525,7 +1525,8 @@ class ResponsesLLM(
             data={
                 "model": context.model_name,
                 "requested_transport": context.transport,
-                "error": str(error),
+                "error_type": type(error).__name__,
+                "status": error.status,
             },
         )
         self._show_responses_sse_fallback_status()
@@ -2119,7 +2120,13 @@ class ResponsesLLM(
             ) from e
         except APIError as error:
             if not is_tls_verification_error(error):
-                self.logger.error("Streaming APIError during Responses completion", exc_info=error)
+                self.logger.error(
+                    "Streaming APIError during Responses completion",
+                    data={
+                        "error_type": type(error).__name__,
+                        "status": getattr(error, "status_code", None),
+                    },
+                )
             raise
 
     @asynccontextmanager
@@ -2475,9 +2482,8 @@ class ResponsesLLM(
     ) -> None:
         retry_data: dict[str, Any] = {
             "model": context.model_name,
-            "url": context.ws_url,
             "attempt": attempt_state.attempt + 1,
-            "error": str(last_error) if last_error else None,
+            "status": last_error.status if last_error else None,
         }
         if attempt_state.reconnect_diagnostics is not None:
             retry_data.update(attempt_state.reconnect_diagnostics)

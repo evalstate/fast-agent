@@ -105,7 +105,9 @@ async def add_servers_to_config(fast_app: Any, servers: dict[str, dict[str, Any]
         # Ensure ServerRegistry sees dynamic additions even when no config file exists
         server_registry = vars(context).get("server_registry")
         if server_registry is not None:
-            server_registry.register_runtime(server_name, mcp_server, owner="cli")
+            server_registry.register_runtime(
+                server_name, mcp_server, owner="cli", shared_with_acp_sessions=True
+            )
         config.mcp.servers[server_name] = mcp_server
 
 
@@ -131,4 +133,6 @@ async def register_runtime_servers(
             )
             for name, cfg in servers.items()
         }
-    fast_app.app.context.server_registry.register_runtime_batch(effective_servers, owner=owner)
+    fast_app.app.context.server_registry.register_runtime_batch(
+        effective_servers, owner=owner, shared_with_acp_sessions=True
+    )

@@ -5,7 +5,7 @@ from typing import cast
 
 import pytest
 from acp.schema import AgentMessageChunk, ImageContentBlock, TextContentBlock, UserMessageChunk
-from mcp_types import ImageContent, TextContent, Tool
+from mcp_types import Annotations, ImageContent, TextContent, Tool
 
 from fast_agent.acp.server.session_store import ACPServerSessionStore, SessionStoreHost
 from fast_agent.config import ProgrammaticToolCallingSettings
@@ -88,3 +88,6 @@ def test_session_load_replays_mcp_events_messages() -> None:
     assert [type(update) for update in updates] == [UserMessageChunk]
     assert isinstance(updates[0].content, TextContentBlock)
     assert 'subscription="sub1"' in updates[0].content.text
+
+    event_message.content[0].annotations = Annotations(audience=["assistant"])
+    assert store.build_history_updates([event_message]) == []

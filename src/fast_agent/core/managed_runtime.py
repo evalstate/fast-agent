@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,6 +16,7 @@ from fast_agent.core.agent_app import AgentApp, AgentCardLoadResult, AgentRefres
 from fast_agent.core.card_tool_attachment import load_and_attach_card_tool_agents
 from fast_agent.core.default_agent import agent_is_default, resolve_default_agent_name
 from fast_agent.core.direct_factory import (
+    CoreContextProtocol,
     active_agents_in_dependency_group,
     create_agents_in_dependency_order,
 )
@@ -55,6 +58,11 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 _DEFAULT_CLI_AGENT_PLACEHOLDER = "agent"
+
+
+@dataclass(frozen=True)
+class _AgentBuildScope:
+    context: Context
 
 
 def _sync_subagent_tool(agent: "AgentProtocol") -> None:
@@ -160,6 +168,9 @@ class ManagedRuntimeMixin:
     async def reload_agents(self) -> bool:
         raise NotImplementedError
 
+    def _get_registry_version(self) -> int:
+        raise NotImplementedError
+
     def dump_agent_card_text(self, name: str, *, as_yaml: bool = False) -> str:
         raise NotImplementedError
 
@@ -212,17 +223,38 @@ class ManagedRuntimeMixin:
         self,
         runtime: "RunRuntime",
         app_override: AgentApp | None = None,
+        *,
+        for_acp_session: bool = False,
     ) -> "AgentInstance":
         from fast_agent.core.fastagent import AgentInstance
 
         async with runtime.instance_lock:
-            agents_map = await create_agents_in_dependency_order(
-                self.app,
-                self.agents,
-                runtime.model_factory_func,
-                global_function_tools=self._registered_tools,
-                shell_environment=runtime.shell_environment,
-            )
+            # An edit during construction must not mark this instance as up to date.
+            registry_version = self._get_registry_version()
+            build_scope: CoreContextProtocol = self.app
+            session_environment = None
+            if for_acp_session:
+                # Bind before construction: agents, LLMs and MCP clients all retain
+                # the context they receive, including in detached agent clones.
+                build_scope = _AgentBuildScope(self.context.for_acp_session())
+                # Custom/remote environments are explicitly selected, run-owned
+                # services. Only the stock local adapter has session-local cwd.
+                if type(runtime.shell_environment) is LocalEnvironment:
+                    session_environment = runtime.shell_environment.fork()
+
+            try:
+                agents_map = await create_agents_in_dependency_order(
+                    build_scope,
+                    self.agents,
+                    runtime.model_factory_func,
+                    global_function_tools=self._registered_tools,
+                    shell_environment=session_environment or runtime.shell_environment,
+                )
+            except BaseException:
+                if session_environment is not None:
+                    with suppress(Exception):
+                        await session_environment.close()
+                raise
 
             tool_only_agents = {
                 name for name, data in self.agents.items() if data.get("tool_only", False)
@@ -263,7 +295,8 @@ class ManagedRuntimeMixin:
             instance = AgentInstance(
                 app,
                 agents_map,
-                registry_version=self._agent_registry_version,
+                registry_version=registry_version,
+                owned_shell_environment=session_environment,
             )
             runtime.managed_instances.append(instance)
             self._apply_agent_card_histories(instance.agents)
@@ -625,7 +658,11 @@ class ManagedRuntimeMixin:
         from fast_agent.core.fastagent import RuntimeCallbacks
 
         return RuntimeCallbacks(
-            create_instance=partial(self._instantiate_agent_instance, state.runtime),
+            create_instance=partial(
+                self._instantiate_agent_instance,
+                state.runtime,
+                for_acp_session=state.runtime.is_acp_server_mode,
+            ),
             dispose_instance=partial(self._dispose_agent_instance, state.runtime),
             refresh_shared_instance=partial(self._refresh_shared_instance, state),
             reload_and_refresh=partial(self._reload_and_refresh, state),
@@ -637,6 +674,7 @@ class ManagedRuntimeMixin:
             attach_agent_tools_source=partial(self._update_agent_tools, None, attach=True),
             detach_agent_tools_source=partial(self._update_agent_tools, None, attach=False),
             dump_agent_card=self._dump_agent_card_callback,
+            get_registry_version=self._get_registry_version,
         )
 
     def _configure_wrapper_callbacks(

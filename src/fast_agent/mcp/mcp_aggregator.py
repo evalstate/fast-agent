@@ -168,6 +168,7 @@ from fast_agent.mcp.tool_permission_handler import (
     NoOpToolPermissionHandler,
     ToolPermissionHandler,
     ToolPermissionResult,
+    correlate_tool_use_id,
 )
 from fast_agent.mcp.tool_result_metadata import (
     set_url_elicitation_required_payload,
@@ -3397,6 +3398,7 @@ class MCPAggregator(ContextDependent):
                 content=[TextContent(type="text", text=mismatch_error)],
             )
 
+        tool_use_id = correlate_tool_use_id(tool_use_id, self._permission_handler)
         permission_error = await self.tool_permission_error_result(
             local_tool_name=local_tool_name,
             server_name=display_server_name,

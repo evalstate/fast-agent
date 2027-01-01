@@ -65,6 +65,7 @@ from fast_agent.agents.mcp_tool_presentation import (
 from fast_agent.agents.subagent_directive import resolve_subagent_directive
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
+from fast_agent.agents.tool_loop_progress import notify_tool_start
 from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
     HUMAN_INPUT_TOOL_NAME,
@@ -100,6 +101,7 @@ from fast_agent.mcp.provider_management import (
     split_managed_server_names,
 )
 from fast_agent.mcp.runtime import AgentMcpRuntime
+from fast_agent.mcp.tool_permission_handler import correlate_tool_use_id
 from fast_agent.mcp.tool_result_metadata import (
     ProcessPreviewResult,
     ToolResultDisplayMetadata,
@@ -138,6 +140,7 @@ from fast_agent.tools.file_read_access import (
     TOOL_FILE_READS,
     FileReadAccess,
 )
+from fast_agent.tools.filesystem_runtime_base import text_result
 from fast_agent.tools.image_gen import (
     IMAGE_GEN_AUTO_SPEC,
     ImageGenModelOption,
@@ -307,6 +310,11 @@ class McpAgent(ABC, ToolAgent):
             call_unrouted_tool=self._call_unrouted_tool,
             llm_provider=lambda: self._llm,
             environment_supported=lambda: self._ptc_environment_supported(),
+            allow_direct_file_io=lambda: (
+                not getattr(
+                    self._aggregator.permission_handler, "requires_routed_file_access", False
+                )
+            ),
             on_canonical_changed=lambda llm, canonical: self._shell.configure_for_llm(
                 llm, canonical_ptc=canonical
             ),
@@ -635,6 +643,16 @@ class McpAgent(ABC, ToolAgent):
         mcp_clone = cast("McpAgent", clone)
         # Tool invocations can share names and context, but not search references.
         mcp_clone._codex_web_search.detached = True
+        if (cwd := self._shell.session_working_directory) is not None:
+            mcp_clone.bind_session_working_directory(cwd)
+            mcp_clone.aggregator.set_permission_handler(self.aggregator.permission_handler)
+            # Inherit the parent's actual delegation choices, not just client capabilities.
+            # Let the clone build its own local fallback rather than sharing the parent's.
+            if self._external_runtime is not None:
+                mcp_clone.set_external_runtime(self._external_runtime)
+            acp = self._context.acp if self._context else None
+            if acp and acp.filesystem_runtime and self.uses_local_execution_environment:
+                mcp_clone.set_filesystem_runtime(acp.filesystem_runtime)
         # Never replay a display alias as a registry key, or automatically retry
         # a server that already failed during the clone's own initialization.
         existing = {s.key for s in mcp_clone.mcp_server_inventory().reconnectable}
@@ -1072,6 +1090,13 @@ class McpAgent(ABC, ToolAgent):
             self.config.tools, get_server_name(packed_name), get_resource_name(packed_name)
         )
 
+    @property
+    def uses_local_execution_environment(self) -> bool:
+        return self._shell.shell_targets_host(external_runtime=None)
+
+    def bind_session_working_directory(self, cwd: Path) -> None:
+        self._shell.bind_session_working_directory(cwd)
+
     def set_external_runtime(self, runtime: ExternalRuntime | None) -> None:
         """
         Set an external runtime (e.g., ACPTerminalRuntime) to replace ShellRuntime.
@@ -1149,6 +1174,7 @@ class McpAgent(ABC, ToolAgent):
         *,
         request_params: RequestParams | None = None,
     ) -> CallToolResult:
+        tool_use_id = correlate_tool_use_id(tool_use_id, self._aggregator.permission_handler)
         if (route := self._ptc.alias_route(name)) is not None:
             return await self._call_tool_route(
                 name,
@@ -1385,9 +1411,15 @@ class McpAgent(ABC, ToolAgent):
             )
             if target is None:
                 return unsupported_filesystem_tool_result(name)
+            try:
+                arguments, permission_arguments = self._shell.filesystem_call_arguments(
+                    target, name, arguments
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                return text_result(f"Error resolving file path: {exc}", is_error=True)
             source = self._filesystem_permission_source(target)
             denial = await self._local_permission_denial(
-                name, source, arguments, tool_use_id, request_params, runtime=target
+                name, source, permission_arguments, tool_use_id, request_params, runtime=target
             )
             if denial is not None:
                 return denial
@@ -1410,18 +1442,48 @@ class McpAgent(ABC, ToolAgent):
                 if self._shell.shell_targets_host(external_runtime=None)
                 else "environment_shell"
             )
+            permission_arguments = arguments
+            if self._shell.session_working_directory is not None:
+                try:
+                    permission_arguments = shell_runtime.permission_arguments(
+                        name, arguments, tool_use_id
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    return text_result(f"Error resolving shell cwd: {exc}", is_error=True)
             denial = await self._local_permission_denial(
-                name, source, arguments, tool_use_id, request_params
+                name, source, permission_arguments, tool_use_id, request_params
             )
             if denial is not None:
                 return denial
-            return await shell_runtime.call_tool(
-                name,
-                arguments,
-                tool_use_id,
-                show_tool_call_id=self._show_shell_tool_call_id,
-                defer_display_to_tool_result=self._defer_shell_display_to_tool_result,
+            acp_context = self._context.acp if self._context else None
+            tool_handler = acp_context.progress_manager if acp_context else None
+            tool_call_id = (
+                await notify_tool_start(
+                    tool_handler, name, source, permission_arguments, tool_use_id
+                )
+                if tool_handler is not None
+                else None
             )
+            try:
+                result = await shell_runtime.call_tool(
+                    name,
+                    arguments,
+                    tool_use_id,
+                    show_tool_call_id=self._show_shell_tool_call_id,
+                    defer_display_to_tool_result=self._defer_shell_display_to_tool_result,
+                )
+            except (Exception, asyncio.CancelledError) as exc:
+                if tool_handler is not None and tool_call_id is not None:
+                    await tool_handler.on_tool_complete(
+                        tool_call_id, False, error=str(exc) or "Shell execution cancelled"
+                    )
+                raise
+
+            if tool_handler is not None and tool_call_id is not None:
+                await tool_handler.on_tool_complete(
+                    tool_call_id, not result.is_error, content=result.content
+                )
+            return result
 
         image_gen_runtime = self._image_gen_runtime
         if image_gen_runtime and image_gen_runtime.owns_tool(name):

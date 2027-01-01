@@ -34,9 +34,6 @@ class UnsupportedACPMethods:
     async def set_session_title(self, session_id: str, title: str, **kwargs: Any) -> Never:
         raise RequestError.method_not_found("session/set_title")
 
-    async def auth_status(self, **kwargs: Any) -> Never:
-        raise RequestError.method_not_found("auth/status")
-
     async def quota_status(self, **kwargs: Any) -> Never:
         raise RequestError.method_not_found("quota/status")
 

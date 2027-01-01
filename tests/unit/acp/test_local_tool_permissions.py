@@ -148,6 +148,39 @@ async def test_nested_acp_filesystem_asks_once_on_allow(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_read_only_delegation_hides_write_but_preserves_native_edit(tmp_path: Path) -> None:
+    agent, _ = _agent(tmp_path)
+    permission = AsyncMock()
+    permission.check_permission.return_value = ToolPermissionResult.allow()
+    agent.aggregator.set_permission_handler(permission)
+    connection = AsyncMock()
+    runtime = ACPFilesystemRuntime(
+        connection, "session", "test", enable_write=False, permission_handler=permission
+    )
+    agent.bind_session_working_directory(tmp_path)
+    agent.set_filesystem_runtime(runtime)
+    try:
+        tool_names = {tool.name for tool in (await agent.list_tools()).tools}
+        assert {"read_text_file", "edit_file", "apply_patch"} <= tool_names
+        assert "write_text_file" not in tool_names
+
+        result = await agent.call_tool("write_text_file", {"path": "out", "content": "blocked"})
+        assert result.is_error
+        assert isinstance(result.content[0], TextContent)
+        assert "unsupported filesystem tool" in result.content[0].text
+        assert not (tmp_path / "out").exists()
+        permission.check_permission.assert_not_awaited()
+
+        edit = await agent.call_tool("edit_file", {"path": "out", "new_string": "allowed"})
+        assert not edit.is_error
+        assert (tmp_path / "out").read_text() == "allowed"
+        permission.check_permission.assert_awaited_once()
+        connection.write_text_file.assert_not_awaited()
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_approved_write_stays_on_selected_filesystem(tmp_path: Path) -> None:
     agent, _ = _agent(tmp_path)
     fallback = agent._shell.filesystem_runtime

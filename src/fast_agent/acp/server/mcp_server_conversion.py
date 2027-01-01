@@ -57,6 +57,14 @@ def convert_acp_mcp_server(
     raise TypeError(f"Unsupported ACP MCP server type: {type(server)!r}")
 
 
+def convert_acp_mcp_server_configs(
+    servers: Sequence[ACPConfiguredMCPServer],
+    *,
+    cwd: str | None = None,
+) -> dict[str, MCPServerSettings]:
+    return {server.name: convert_acp_mcp_server(server, cwd=cwd) for server in servers}
+
+
 def _env_map(env: Sequence[EnvVariable] | None) -> dict[str, str] | None:
     if not env:
         return None

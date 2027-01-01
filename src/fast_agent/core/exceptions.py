@@ -64,6 +64,14 @@ class ProviderKeyError(FastAgentError):
     """
 
 
+class ProviderCredentialRejectedError(ProviderKeyError):
+    """A provider confirmed a credential must be renewed or replaced."""
+
+    def __init__(self, message: str, details: str, *, status_code: int) -> None:
+        super().__init__(message, details)
+        self.status_code = status_code
+
+
 class ProviderAccessError(ProviderKeyError):
     """A provider access problem with its own guidance instead of an API key hint."""
 

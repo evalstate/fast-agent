@@ -342,7 +342,11 @@ class ProgrammaticToolRuntime:
     """Owns the Monty pool, a fresh sandbox per run, and the store that runs share."""
 
     def __init__(
-        self, settings: ProgrammaticToolCallingSettings, *, ledger: PtcNameLedger | None = None
+        self,
+        settings: ProgrammaticToolCallingSettings,
+        *,
+        ledger: PtcNameLedger | None = None,
+        allow_direct_file_io: Callable[[], bool] | None = None,
     ) -> None:
         self._settings = settings
         # ptc-vocab-v0: route override can change without resetting the sandbox store.
@@ -378,11 +382,24 @@ class ProgrammaticToolRuntime:
             on_restore_functions=self._restore_helpers if self.helper_preview else None,
         )
         self._environment: Callable[[], dict[str, str]] | None = None
-        self._file_read = False
-        self._file_write = False
+        self._allow_direct_file_io = allow_direct_file_io
+        self._file_read_capable = False
+        self._file_write_capable = False
         self._lock = asyncio.Lock()
         self._executions = 0
         self._media = MediaStore()
+
+    def _direct_file_io_allowed(self) -> bool:
+        # The session can bind a consent handler after building the runtime or its catalog.
+        return self._allow_direct_file_io is None or self._allow_direct_file_io()
+
+    @property
+    def _file_read(self) -> bool:
+        return self._file_read_capable and self._direct_file_io_allowed()
+
+    @property
+    def _file_write(self) -> bool:
+        return self._file_write_capable and self._direct_file_io_allowed()
 
     @property
     def helper_preview(self) -> bool:
@@ -519,8 +536,8 @@ class ProgrammaticToolRuntime:
             (tool.name for tool in direct if _returns_shell_output(tool)), None
         )
         self._environment = environment
-        self._file_read = file_read
-        self._file_write = file_write
+        self._file_read_capable = file_read
+        self._file_write_capable = file_write
         self._catalog = self._build_catalog(
             nested,
             direct_names={tool.name for tool in direct},
@@ -791,6 +808,11 @@ class ProgrammaticToolRuntime:
             if self._direct_shell_tool:
                 return hint + f"Use the `{self._direct_shell_tool}` tool outside the sandbox."
             return hint + "Monty cannot launch processes itself. " + self._io_guidance(catalog)
+        if not self._direct_file_io_allowed() and "PermissionError: Local filesystem" in detail:
+            return (
+                "\nHint: Direct filesystem access is disabled while tool approval is required. "
+                "Use the permission-checked file tools instead."
+            )
         unsupported = bool(missing & _IO_MODULES) or "Module `os` has no member" in detail
         if self._file_read or self._file_write:
             if not unsupported:

@@ -634,8 +634,8 @@ def build_agent_run_request(
         explicit_card_tools=bool(card_tools),
     )
 
-    effective_permissions_enabled = (
-        permissions_enabled if not (no_home and mode == "serve") else False
+    effective_permissions_enabled = permissions_enabled and not (
+        no_home and mode == "serve" and transport != "acp"
     )
     effective_shell_enabled = shell_enabled or (environment is not None and not no_shell)
 
