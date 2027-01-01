@@ -1208,6 +1208,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
 
     from fast_agent.commands.handlers import mcp_runtime as mcp_handlers
     from fast_agent.commands.results import CommandOutcome
+    from fast_agent.mcp.runtime import CallbackMcpRuntime
 
     store = SessionActivityStore()
     emitted = []
@@ -1226,6 +1227,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
         on_progress: Any = None,
         on_oauth_event: Any = None,
     ) -> CommandOutcome:
+        assert manager is fake_provider.mcp_runtime
         srv_name = request.target.server_name or "demo-srv"
         connected_calls.append(
             {
@@ -1253,6 +1255,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
     monkeypatch.setattr(mcp_handlers, "handle_mcp_connect", _fake_mcp_connect)
 
     fake_provider = SimpleNamespace(
+        mcp_runtime=CallbackMcpRuntime(),
         registered_agents=lambda: {"dev": SimpleNamespace(config=SimpleNamespace(model="gpt-5"))},
         _agent=lambda name: SimpleNamespace(config=SimpleNamespace(model="gpt-5")),
     )

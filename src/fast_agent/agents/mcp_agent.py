@@ -99,6 +99,7 @@ from fast_agent.mcp.provider_management import (
     build_provider_managed_mcp_state,
     split_managed_server_names,
 )
+from fast_agent.mcp.runtime import AgentMcpRuntime
 from fast_agent.mcp.tool_result_metadata import (
     ProcessPreviewResult,
     ToolResultDisplayMetadata,
@@ -2888,51 +2889,18 @@ class McpAgent(ABC, ToolAgent):
                 return self._shell.shell_environment.working_directory()
         return (self.config.cwd or Path.cwd()).resolve()
 
-    def _ensure_plugin_runtime_target(self, target_agent_name: str) -> None:
+    def _resolve_plugin_runtime_agent(self, target_agent_name: str) -> McpAgent:
         if target_agent_name != self.name:
             raise RuntimeError(
                 f"Plugin tool runtime is scoped to agent '{self.name}' "
                 f"and cannot target '{target_agent_name}'."
             )
+        return self
 
     def _build_plugin_tool_runtime(self) -> PluginRuntime:
-        from fast_agent.core.instruction_refresh import rebuild_agent_instruction
-
-        async def _attach(
-            target_agent_name: str,
-            server_name: str,
-            server_config: MCPServerSettings | None,
-            options: MCPAttachOptions | None,
-        ) -> MCPAttachResult:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            result = await self.attach_mcp_server(
-                server_name=server_name,
-                server_config=server_config,
-                options=options,
-            )
-            await rebuild_agent_instruction(self)
-            return result
-
-        async def _detach(target_agent_name: str, server_name: str) -> MCPDetachResult:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            result = await self.detach_mcp_server(server_name)
-            await rebuild_agent_instruction(self)
-            return result
-
-        async def _list_attached(target_agent_name: str) -> list[str]:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            return self.list_attached_mcp_servers()
-
-        async def _list_detached(target_agent_name: str) -> list[str]:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            return self._aggregator.list_configured_detached_servers()
-
         return PluginRuntimeFacade(
             current_agent_name=self.name,
-            attach_mcp_server_callback=_attach,
-            detach_mcp_server_callback=_detach,
-            list_attached_mcp_servers_callback=_list_attached,
-            list_configured_detached_mcp_servers_callback=_list_detached,
+            mcp_runtime=AgentMcpRuntime(self._resolve_plugin_runtime_agent),
         )
 
     def _make_plugin_tool_context_factory(

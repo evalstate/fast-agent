@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx2
@@ -15,12 +16,14 @@ from fast_agent.config import MCPServerSettings, MCPSettings, Settings
 from fast_agent.mcp.connect_targets import parse_connect_command_text
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult
 from fast_agent.mcp.oauth_client import OAuthEvent
+from fast_agent.mcp.runtime import McpRuntime
 from fast_agent.mcp.server_card import (
     fetch_and_resolve_mcp_server_card,
     rebuild_edited_mcp_card_settings,
     resolve_direct_mcp_endpoint,
     resolve_mcp_server_card,
 )
+from fast_agent.mcp.server_lifecycle import ServerInventory, ServerLifecycle, StartupFailure
 from fast_agent.net import (
     NetworkPolicyError,
     OutboundNetworkPolicy,
@@ -206,19 +209,18 @@ def _context(**servers: MCPServerSettings) -> CommandContext:
     )
 
 
-def _manager():
-    manager = Mock()
-    manager.attach_mcp_server = AsyncMock(
-        return_value=MCPAttachResult(
-            server_name="example",
-            transport="http",
-            attached=True,
-            already_attached=False,
-            tools_added=["example.echo"],
-            prompts_added=[],
-            warnings=[],
-        )
+def _manager() -> Mock:
+    manager = Mock(spec=McpRuntime)
+    manager.attach.return_value = MCPAttachResult(
+        server_name="example",
+        transport="http",
+        attached=True,
+        already_attached=False,
+        tools_added=["example.echo"],
+        prompts_added=[],
+        warnings=[],
     )
+    manager.inventory.return_value = ServerInventory.from_names()
     return manager
 
 
@@ -233,8 +235,8 @@ async def test_dotted_configured_name_has_priority():
         request=parse_connect_command_text("site.example", resolve_configured_name=True),
         resolve_configured_name=True,
     )
-    assert manager.attach_mcp_server.await_args.args == ("main", "site.example")
-    assert manager.attach_mcp_server.await_args.kwargs["server_config"] is None
+    assert manager.attach.await_args.args == ("main", "site.example")
+    assert manager.attach.await_args.kwargs["config"] is None
 
 
 @pytest.mark.asyncio
@@ -251,8 +253,8 @@ async def test_settings_first_attach_preserves_settings_progress_and_oauth():
         attach_options=MCPAttachOptions(startup_timeout_seconds=12.0),
         on_progress=progress,
     )
-    kwargs = manager.attach_mcp_server.await_args.kwargs
-    assert kwargs["server_config"] is resolved.settings
+    kwargs = manager.attach.await_args.kwargs
+    assert kwargs["config"] is resolved.settings
     assert kwargs["options"].startup_timeout_seconds == 12.0
     assert "example connected · 1 tool" in str(outcome.messages[0].text)
     await kwargs["options"].oauth_event_handler(
@@ -266,30 +268,69 @@ async def test_settings_first_attach_preserves_settings_progress_and_oauth():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("previous", [True, False])
+@pytest.mark.parametrize("previous", ["attached", "failed", None])
 async def test_interactive_cancel_only_detaches_new_server(previous):
     manager = _manager()
-    manager.list_attached_mcp_servers = AsyncMock(return_value=["example"] if previous else [])
-    manager.attach_mcp_server.side_effect = asyncio.CancelledError()
-    manager.detach_mcp_server = AsyncMock()
+    servers = ServerLifecycle([])
+    if previous:
+        servers.begin("example", MCPServerSettings())
+        if previous == "failed":
+            servers.fail("example", StartupFailure.from_error(ConnectionError("offline")))
+        else:
+            servers.attach("example")
+    manager.inventory.return_value = servers.inventory(lambda key: "alias")
+    manager.attach.side_effect = asyncio.CancelledError()
     command = parse_special_input(f"/connect {URL} --name example")
     assert isinstance(command, McpConnectCommand)
     outcome = await _handle_live_mcp_connect(
         command,
         context=_context(),
-        prompt_provider=manager,
+        prompt_provider=SimpleNamespace(mcp_runtime=manager),
         current_agent="main",
         store=None,
     )
     assert "cancelled" in outcome.messages[0].plain_text()
-    assert manager.detach_mcp_server.await_count == (0 if previous else 1)
+    assert manager.detach.await_count == (0 if previous else 1)
+
+
+@pytest.mark.asyncio
+async def test_interactive_cancel_uses_configured_key_not_inferred_command_name():
+    manager = _manager()
+    manager.inventory.return_value = ServerInventory.from_names(detached=["site.example"])
+    manager.attach.side_effect = asyncio.CancelledError()
+    command = parse_special_input("/connect site.example")
+    assert isinstance(command, McpConnectCommand)
+    await _handle_live_mcp_connect(
+        command,
+        context=_context(**{"site.example": MCPServerSettings(url=URL)}),
+        prompt_provider=SimpleNamespace(mcp_runtime=manager),
+        current_agent="main",
+        store=None,
+    )
+    manager.detach.assert_awaited_once_with("main", "site.example")
+
+
+@pytest.mark.asyncio
+async def test_unavailable_inventory_does_not_prevent_direct_connect():
+    manager = _manager()
+    manager.inventory.side_effect = RuntimeError("cannot list")
+    command = parse_special_input(f"/connect {URL} --name example")
+    assert isinstance(command, McpConnectCommand)
+    await _handle_live_mcp_connect(
+        command,
+        context=_context(),
+        prompt_provider=SimpleNamespace(mcp_runtime=manager),
+        current_agent="main",
+        store=None,
+    )
+    manager.attach.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", ["HTTP 404", "HTTP 405", "Invalid Content-Type: text/html"])
 async def test_root_site_connect_failures_suggest_discovery(error):
     manager = _manager()
-    manager.attach_mcp_server.side_effect = RuntimeError(error)
+    manager.attach.side_effect = RuntimeError(error)
     outcome = await handle_mcp_connect(
         _context(),
         manager=manager,
@@ -302,9 +343,7 @@ async def test_root_site_connect_failures_suggest_discovery(error):
 @pytest.mark.asyncio
 async def test_root_oauth_registration_failure_keeps_auth_remediation():
     manager = _manager()
-    manager.attach_mcp_server.side_effect = PreRegistrationRequiredError(
-        "Registration failed: HTTP 404"
-    )
+    manager.attach.side_effect = PreRegistrationRequiredError("Registration failed: HTTP 404")
     outcome = await handle_mcp_connect(
         _context(),
         manager=manager,

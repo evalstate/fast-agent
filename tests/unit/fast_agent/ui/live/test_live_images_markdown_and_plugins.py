@@ -412,18 +412,6 @@ async def test_live_plugin_slash_command_renders_images_and_markup_without_sessi
         def agent_names(self) -> list[str]:
             return ["agent"]
 
-        async def attach_mcp_server(self, *_a: object, **_k: object) -> None:
-            return None
-
-        async def detach_mcp_server(self, *_a: object, **_k: object) -> None:
-            return None
-
-        def list_attached_mcp_servers(self, *_a: object, **_k: object) -> list[str]:
-            return []
-
-        def list_configured_detached_mcp_servers(self, *_a: object, **_k: object) -> list[str]:
-            return []
-
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
     cmd_io = LiveCommandIO(store=store, agent_name="agent")

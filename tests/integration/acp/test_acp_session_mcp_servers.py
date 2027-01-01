@@ -92,3 +92,37 @@ async def test_acp_session_new_attaches_client_supplied_mcp_servers(
     assert str(getattr(tool_updates[-1], "raw_output", "")).startswith(
         "Successfully completed 1 steps"
     )
+
+
+@pytest.mark.integration
+async def test_detached_session_server_remains_available_to_mcp_commands(
+    acp_permissions_no_perms: tuple[ClientSideConnection, TestClient, InitializeResponse],
+) -> None:
+    connection, client, _ = acp_permissions_no_perms
+    server = McpServerStdio(
+        name="sessiononly", command=sys.executable, args=[str(PROGRESS_SERVER_PATH)], env=[]
+    )
+    session = await connection.new_session(cwd=str(TEST_DIR), mcp_servers=[server])
+
+    async def command(text: str, *, session_id: str = session.session_id) -> str:
+        client.notifications.clear()
+        reply = await connection.prompt(session_id=session_id, prompt=[TextContentBlock(text=text)])
+        assert _get_stop_reason(reply) == END_TURN
+        await _wait_for_agent_message(client, session_id)
+        return "".join(
+            note["update"].content.text
+            for note in client.notifications
+            if note["session_id"] == session_id
+            and _get_session_update_type(note["update"]) == "agent_message_chunk"
+        )
+
+    other = await connection.new_session(cwd=str(TEST_DIR), mcp_servers=[])
+    assert "sessiononly" not in await command("/mcp list", session_id=other.session_id)
+    await command("/mcp attach sessiononly", session_id=other.session_id)
+    assert "sessiononly" not in await command("/mcp list", session_id=other.session_id)
+    assert "Disconnected MCP server" in await command("/mcp disconnect sessiononly")
+    assert "Configured but detached: sessiononly" in await command("/mcp list")
+    assert "/mcp attach sessiononly" in await command("/mcp reconnect sessiononly")
+    assert "sessiononly attached" in await command("/mcp attach sessiononly")
+    listed = await command("/mcp list")
+    assert "sessiononly" in next(line for line in listed.splitlines() if "Attached MCP" in line)

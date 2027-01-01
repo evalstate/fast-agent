@@ -77,7 +77,6 @@ if TYPE_CHECKING:
     from fast_agent.core.agent_card_types import AgentCardData
     from fast_agent.core.harness import AgentHarness
     from fast_agent.interfaces import AgentProtocol, ModelFactoryFunctionProtocol
-    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
     from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentRegistry, EnvironmentSelection
@@ -152,13 +151,6 @@ class RuntimeCallbacks:
     detach_agent_tools_and_refresh: Callable[[str, Sequence[str]], Awaitable[list[str]]]
     attach_agent_tools_source: Callable[[str, Sequence[str]], Awaitable[list[str]]]
     detach_agent_tools_source: Callable[[str, Sequence[str]], Awaitable[list[str]]]
-    attach_mcp_server: Callable[
-        [str, str, MCPServerSettings | None, MCPAttachOptions | None],
-        Awaitable[MCPAttachResult],
-    ]
-    detach_mcp_server: Callable[[str, str], Awaitable[MCPDetachResult]]
-    list_attached_mcp_servers: Callable[[str], Awaitable[list[str]]]
-    list_configured_detached_mcp_servers: Callable[[str], Awaitable[list[str]]]
     dump_agent_card: Callable[[str], Awaitable[str]]
 
     def instance_factory(self) -> CallableAgentInstanceFactory:

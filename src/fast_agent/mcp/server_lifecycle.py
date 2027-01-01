@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from fast_agent.mcp.server_selectors import ServerSelectors
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Mapping
 
     from fast_agent.config import MCPServerSettings
 
@@ -65,16 +65,50 @@ class ServerInventory:
     servers: tuple[ServerInfo, ...]
     _selectors: ServerSelectors
 
+    @classmethod
+    def _from_rows(
+        cls, rows: Mapping[str, tuple[str, ServerPhase, StartupFailure | None]]
+    ) -> ServerInventory:
+        selectors = ServerSelectors({key: name for key, (name, _, _) in rows.items()})
+        return cls(
+            tuple(
+                ServerInfo(key, name, selectors.label(key), phase, failure)
+                for key, (name, phase, failure) in rows.items()
+            ),
+            selectors,
+        )
+
+    @classmethod
+    def from_names(
+        cls, attached: Iterable[str] = (), detached: Iterable[str] = ()
+    ) -> ServerInventory:
+        """Adapt legacy lists that use server names as keys."""
+        phases = dict.fromkeys(attached, ServerPhase.ATTACHED)
+        for key in detached:
+            phases.setdefault(key, ServerPhase.DETACHED)
+        return cls._from_rows({key: (key, phase, None) for key, phase in phases.items()})
+
+    def with_available(self, definitions: Mapping[str, str]) -> ServerInventory:
+        """Overlay available definition names without changing connection state."""
+        if not definitions:
+            return self
+        rows = {s.key: (s.name, s.phase, s.failure) for s in self.servers}
+        for key, name in definitions.items():
+            row = rows.get(key)
+            if row is None:
+                rows[key] = (name, ServerPhase.DETACHED, None)
+            elif row[1] in (ServerPhase.CONFIGURED, ServerPhase.DETACHED):
+                _, phase, failure = row
+                rows[key] = (name, phase, failure)
+        return self._from_rows(rows)
+
+    def resolve(self, target: str, *, selected: bool = False) -> ServerInfo | None:
+        """Resolve a selector, or use an exact key when it comes from a selected row."""
+        key = self._selectors.resolve_optional(target, selected=selected)
+        return next((s for s in self.servers if s.key == key), None)
+
     def label(self, key: str) -> str:
         return self._selectors.label(key)
-
-    def attachment_key(self, target: str) -> str:
-        """An explicit attach may also name a registry entry outside this agent's selection."""
-        return self._selectors.resolve_optional(target) or target
-
-    def connection_key(self, target: str, *, selected: bool = False) -> str | None:
-        key = self._selectors.resolve_optional(target, selected=selected)
-        return next((s.key for s in self.reconnectable if s.key == key), None)
 
     def awaiting_retry(self, target: str) -> bool:
         """Session references may contain a registry key or a historical display name."""
@@ -84,6 +118,16 @@ class ServerInventory:
 
     def failure(self, key: str) -> StartupFailure | None:
         return next((s.failure for s in self.servers if s.key == key), None)
+
+    @property
+    def attached(self) -> tuple[ServerInfo, ...]:
+        return tuple(
+            s for s in self.servers if s.phase in (ServerPhase.ATTACHED, ServerPhase.PROVIDER)
+        )
+
+    @property
+    def failed(self) -> tuple[ServerInfo, ...]:
+        return tuple(s for s in self.servers if s.phase is ServerPhase.FAILED)
 
     @property
     def attachable(self) -> tuple[ServerInfo, ...]:
@@ -161,13 +205,9 @@ class ServerLifecycle:
         detached = _Entry(ServerPhase.DETACHED)
         for key in available:
             entries.setdefault(key, detached)
-        names = {key: display_name(key) for key in entries}
-        selectors = ServerSelectors(names)
-        servers = tuple(
-            ServerInfo(key, names[key], selectors.label(key), entry.phase, entry.failure)
-            for key, entry in entries.items()
+        return ServerInventory._from_rows(
+            {key: (display_name(key), entry.phase, entry.failure) for key, entry in entries.items()}
         )
-        return ServerInventory(servers, selectors)
 
     def set_providers(self, keys: Iterable[str]) -> None:
         providers = dict.fromkeys(keys, _Entry(ServerPhase.PROVIDER))

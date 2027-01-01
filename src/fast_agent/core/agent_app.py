@@ -14,6 +14,12 @@ from fast_agent.core.default_agent import agent_is_default, resolve_default_agen
 from fast_agent.core.exceptions import AgentConfigError, ServerConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.llm.usage_tracking import UsageLedger, UserTurnUsage
+from fast_agent.mcp.runtime import (
+    CallbackMcpRuntime,
+    attached_names,
+    detached_names,
+    resolve_mcp_runtime,
+)
 from fast_agent.ui.display_suppression import display_usage_enabled
 from fast_agent.utils.text import strip_to_none
 
@@ -33,6 +39,12 @@ if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator
     from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+    from fast_agent.mcp.runtime import (
+        McpAttachCallback,
+        McpDetachCallback,
+        McpListCallback,
+        McpRuntime,
+    )
     from fast_agent.plugins.models import PluginPostUserTurnSpec
     from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
     from fast_agent.types import PromptMessageExtended, RequestParams
@@ -128,16 +140,11 @@ class AgentApp:
         detach_agent_tools_callback: Callable[[str, Sequence[str]], Awaitable[list[str]]]
         | None = None,
         dump_agent_callback: Callable[[str], Awaitable[str]] | None = None,
-        attach_mcp_server_callback: Callable[
-            [str, str, "MCPServerSettings | None", "MCPAttachOptions | None"],
-            Awaitable["MCPAttachResult"],
-        ]
-        | None = None,
-        detach_mcp_server_callback: Callable[[str, str], Awaitable["MCPDetachResult"]]
-        | None = None,
-        list_attached_mcp_servers_callback: Callable[[str], Awaitable[list[str]]] | None = None,
-        list_configured_detached_mcp_servers_callback: Callable[[str], Awaitable[list[str]]]
-        | None = None,
+        mcp_runtime: McpRuntime | None = None,
+        attach_mcp_server_callback: McpAttachCallback | None = None,
+        detach_mcp_server_callback: McpDetachCallback | None = None,
+        list_attached_mcp_servers_callback: McpListCallback | None = None,
+        list_configured_detached_mcp_servers_callback: McpListCallback | None = None,
         tool_only_agents: set[str] | None = None,
         card_collision_warnings: list[str] | None = None,
         no_home_mode: bool = False,
@@ -157,6 +164,7 @@ class AgentApp:
             attach_agent_tools_callback: Optional callback for attaching agent tools
             detach_agent_tools_callback: Optional callback for detaching agent tools
             dump_agent_callback: Optional callback for dumping AgentCards
+            mcp_runtime: MCP management backend, mutually exclusive with legacy MCP callbacks
             tool_only_agents: Optional set of agent names that are tool-only (hidden from listings)
             card_collision_warnings: Optional list of warnings from agent card name collisions
         """
@@ -169,11 +177,12 @@ class AgentApp:
         self._attach_agent_tools_callback = attach_agent_tools_callback
         self._detach_agent_tools_callback = detach_agent_tools_callback
         self._dump_agent_callback = dump_agent_callback
-        self._attach_mcp_server_callback = attach_mcp_server_callback
-        self._detach_mcp_server_callback = detach_mcp_server_callback
-        self._list_attached_mcp_servers_callback = list_attached_mcp_servers_callback
-        self._list_configured_detached_mcp_servers_callback = (
-            list_configured_detached_mcp_servers_callback
+        self.mcp_runtime = resolve_mcp_runtime(
+            mcp_runtime,
+            attach=attach_mcp_server_callback,
+            detach=detach_mcp_server_callback,
+            list_attached=list_attached_mcp_servers_callback,
+            list_detached=list_configured_detached_mcp_servers_callback,
         )
         self._tool_only_agents: set[str] = tool_only_agents or set()
         self._card_collision_warnings: list[str] = card_collision_warnings or []
@@ -588,31 +597,19 @@ class AgentApp:
         options: "MCPAttachOptions | None" = None,
     ) -> "MCPAttachResult":
         """Attach an MCP server to a running MCP agent."""
-        callback = _require_callback(
-            self._attach_mcp_server_callback, "Runtime MCP server attachment"
-        )
-        return await callback(agent_name, server_name, server_config, options)
+        return await self.mcp_runtime.attach(agent_name, server_name, server_config, options)
 
     async def detach_mcp_server(self, agent_name: str, server_name: str) -> "MCPDetachResult":
         """Detach an MCP server from a running MCP agent."""
-        callback = _require_callback(
-            self._detach_mcp_server_callback, "Runtime MCP server detachment"
-        )
-        return await callback(agent_name, server_name)
+        return await self.mcp_runtime.detach(agent_name, server_name)
 
     async def list_attached_mcp_servers(self, agent_name: str) -> list[str]:
         """List MCP servers attached to a running MCP agent."""
-        callback = _require_callback(
-            self._list_attached_mcp_servers_callback, "Runtime MCP server listing"
-        )
-        return await callback(agent_name)
+        return await attached_names(self.mcp_runtime, agent_name)
 
     async def list_configured_detached_mcp_servers(self, agent_name: str) -> list[str]:
         """List configured MCP servers that are not currently attached."""
-        callback = _require_callback(
-            self._list_configured_detached_mcp_servers_callback, "Configured MCP server listing"
-        )
-        return await callback(agent_name)
+        return await detached_names(self.mcp_runtime, agent_name)
 
     def set_agents(
         self,
@@ -698,37 +695,40 @@ class AgentApp:
         """Update the callback for dumping agent cards."""
         self._dump_agent_callback = callback
 
-    def set_attach_mcp_server_callback(
-        self,
-        callback: Callable[
-            [str, str, "MCPServerSettings | None", "MCPAttachOptions | None"],
-            Awaitable["MCPAttachResult"],
-        ]
-        | None,
-    ) -> None:
-        """Update callback for attaching MCP servers at runtime."""
-        self._attach_mcp_server_callback = callback
+    def _callback_mcp_runtime(self, *, override_listing: bool = False) -> CallbackMcpRuntime:
+        # Adapt only when a host actually uses a legacy setter. Keep the live
+        # inventory (including retry targets) until the host replaces a listing.
+        runtime = self.mcp_runtime
+        if not isinstance(runtime, CallbackMcpRuntime):
+            runtime = CallbackMcpRuntime(
+                attach_mcp_server_callback=runtime.attach,
+                detach_mcp_server_callback=runtime.detach,
+                list_attached_mcp_servers_callback=partial(attached_names, runtime),
+                list_configured_detached_mcp_servers_callback=partial(detached_names, runtime),
+                inventory_callback=runtime.inventory,
+            )
+            self.mcp_runtime = runtime
+        if override_listing:
+            runtime.inventory_callback = None
+        return runtime
 
-    def set_detach_mcp_server_callback(
-        self,
-        callback: Callable[[str, str], Awaitable["MCPDetachResult"]] | None,
-    ) -> None:
-        """Update callback for detaching MCP servers at runtime."""
-        self._detach_mcp_server_callback = callback
+    def set_attach_mcp_server_callback(self, callback: McpAttachCallback | None) -> None:
+        self._callback_mcp_runtime().attach_mcp_server_callback = callback
 
-    def set_list_attached_mcp_servers_callback(
-        self,
-        callback: Callable[[str], Awaitable[list[str]]] | None,
-    ) -> None:
-        """Update callback for listing attached MCP servers."""
-        self._list_attached_mcp_servers_callback = callback
+    def set_detach_mcp_server_callback(self, callback: McpDetachCallback | None) -> None:
+        self._callback_mcp_runtime().detach_mcp_server_callback = callback
+
+    def set_list_attached_mcp_servers_callback(self, callback: McpListCallback | None) -> None:
+        self._callback_mcp_runtime(
+            override_listing=True
+        ).list_attached_mcp_servers_callback = callback
 
     def set_list_configured_detached_mcp_servers_callback(
-        self,
-        callback: Callable[[str], Awaitable[list[str]]] | None,
+        self, callback: McpListCallback | None
     ) -> None:
-        """Update callback for listing configured detached MCP servers."""
-        self._list_configured_detached_mcp_servers_callback = callback
+        self._callback_mcp_runtime(
+            override_listing=True
+        ).list_configured_detached_mcp_servers_callback = callback
 
     def visible_agent_names(self, *, force_include: str | None = None) -> list[str]:
         names = [name for name in self._agents if name not in self._tool_only_agents]

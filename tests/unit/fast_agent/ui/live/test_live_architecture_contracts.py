@@ -169,6 +169,8 @@ async def test_shared_payload_routes_cover_live_and_interactive_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OUTCOME_ROUTES_BY_PAYLOAD_TYPE dispatches catalog/display/model/mcp commands cleanly."""
+    from types import SimpleNamespace
+
     recorded: list[tuple[str, dict[str, Any]]] = []
 
     def _make_stub_handler(label: str):
@@ -202,7 +204,7 @@ async def test_shared_payload_routes_cover_live_and_interactive_commands(
             ),
         )
 
-    fake_provider = cast("Any", object())
+    fake_provider = cast("Any", SimpleNamespace(mcp_runtime=object()))
     fake_context = CommandContext(
         agent_provider=fake_provider,
         current_agent_name="dev",
@@ -224,6 +226,7 @@ async def test_shared_payload_routes_cover_live_and_interactive_commands(
     assert len(mcp_calls) == 1
     assert mcp_calls[0]["server_name"] == "github"
     assert mcp_calls[0]["agent_name"] == "dev"
+    assert mcp_calls[0]["manager"] is fake_provider.mcp_runtime
 
 
 def test_batched_hc_notices_parse_without_leaking_tags_or_box_borders() -> None:

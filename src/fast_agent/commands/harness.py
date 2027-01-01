@@ -23,7 +23,6 @@ from fast_agent.commands.handlers import skills as skills_handlers
 from fast_agent.commands.handlers import tools as tools_handlers
 from fast_agent.commands.mcp_command_intents import (
     MCP_CACHE_USAGE,
-    is_mcp_server_name_action,
     is_mcp_top_level_action,
     parse_mcp_cache_tokens,
     parse_mcp_no_args_tokens,
@@ -33,9 +32,8 @@ from fast_agent.commands.option_parsing import first_shell_token_end
 from fast_agent.commands.renderers.command_markdown import render_command_outcome_markdown
 from fast_agent.commands.results import CommandMessage, CommandOutcome
 from fast_agent.core.exceptions import AgentConfigError
-from fast_agent.core.instruction_refresh import rebuild_agent_instruction
 from fast_agent.mcp.connect_targets import parse_connect_command_text
-from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
+from fast_agent.mcp.runtime import AgentMcpRuntime
 from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.ui.usage_display import format_usage_markdown
 from fast_agent.utils.action_normalization import is_help_flag
@@ -47,13 +45,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from fast_agent.agents.tool_agent import ToolAgent
-    from fast_agent.config import MCPServerSettings
     from fast_agent.interfaces import AgentProtocol
-    from fast_agent.mcp.mcp_aggregator import (
-        MCPAttachResult,
-        MCPDetachResult,
-        ServerStatus,
-    )
+    from fast_agent.mcp.mcp_aggregator import ServerStatus
 
 _COMMAND_HANDLERS = {
     "prompts": prompt_handlers.handle_list_prompts,
@@ -77,55 +70,6 @@ _COMMAND_NAMES = (
 @runtime_checkable
 class _McpStatusProvider(Protocol):
     async def get_server_status(self) -> dict[str, "ServerStatus"]: ...
-
-
-@dataclass(slots=True)
-class _HarnessMcpRuntimeManager:
-    agent: McpAgentProtocol
-
-    def _validate_agent_name(self, agent_name: str) -> None:
-        if agent_name != self.agent.name:
-            raise AgentConfigError(f"Unknown agent: {agent_name}")
-
-    async def attach_mcp_server(
-        self,
-        agent_name: str,
-        server_name: str,
-        server_config: "MCPServerSettings | None" = None,
-        options: "MCPAttachOptions | None" = None,
-    ) -> "MCPAttachResult":
-        self._validate_agent_name(agent_name)
-        safe_options = replace(
-            options or MCPAttachOptions(),
-            trigger_oauth=False,
-            oauth_event_handler=None,
-            allow_oauth_paste_fallback=False,
-        )
-        result = await self.agent.attach_mcp_server(
-            server_name=server_name,
-            server_config=server_config,
-            options=safe_options,
-        )
-        await rebuild_agent_instruction(self.agent)
-        return result
-
-    async def detach_mcp_server(
-        self,
-        agent_name: str,
-        server_name: str,
-    ) -> "MCPDetachResult":
-        self._validate_agent_name(agent_name)
-        result = await self.agent.detach_mcp_server(server_name)
-        await rebuild_agent_instruction(self.agent)
-        return result
-
-    async def list_attached_mcp_servers(self, agent_name: str) -> list[str]:
-        self._validate_agent_name(agent_name)
-        return self.agent.list_attached_mcp_servers()
-
-    async def list_configured_detached_mcp_servers(self, agent_name: str) -> list[str]:
-        self._validate_agent_name(agent_name)
-        return self.agent.aggregator.list_configured_detached_servers()
 
 
 @dataclass(slots=True)
@@ -271,15 +215,6 @@ def _mcp_usage_text() -> str:
     )
 
 
-def _mcp_manager(agent: ToolAgent) -> _HarnessMcpRuntimeManager:
-    if not isinstance(agent, McpAgentProtocol):
-        raise AgentConfigError(
-            "MCP management is unavailable",
-            f"Agent '{agent.name}' does not support runtime MCP server management.",
-        )
-    return _HarnessMcpRuntimeManager(agent)
-
-
 def _render_outcome(
     outcome: CommandOutcome,
     *,
@@ -347,7 +282,18 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
         )
         return _render_outcome(outcome, heading="mcp cache", io=io)
 
-    manager = _mcp_manager(agent)
+    if not isinstance(agent, McpAgentProtocol):
+        raise AgentConfigError(
+            "MCP management is unavailable",
+            f"Agent '{agent.name}' does not support runtime MCP server management.",
+        )
+
+    def resolve_agent(name: str) -> McpAgentProtocol:
+        if name != agent.name:
+            raise AgentConfigError(f"Unknown agent: {name}")
+        return agent
+
+    manager = AgentMcpRuntime(resolve_agent, interactive=False)
 
     if subcommand == "connect":
         if not remainder:
@@ -359,7 +305,7 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
             request = parse_connect_command_text(remainder)
         except ValueError as exc:
             raise AgentConfigError("Invalid /mcp connect arguments", str(exc)) from exc
-        if request.target.transport == "stdio" and not manager.agent.shell_runtime_enabled:
+        if request.target.transport == "stdio" and not agent.shell_runtime_enabled:
             raise AgentConfigError(
                 "Shell access is required for ad-hoc stdio MCP servers",
                 "Enable shell access with `shell: true` or `-xx`, attach a configured server, "
@@ -403,7 +349,7 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
             manager=manager,
             agent_name=agent.name,
         )
-    elif is_mcp_server_name_action(subcommand):
+    elif subcommand in mcp_runtime_handlers.SERVER_ACTIONS:
         intent = parse_mcp_server_name_tokens(
             tokens,
             usage=f"Usage: /mcp {subcommand} <server_name>",
@@ -413,27 +359,9 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
                 f"Invalid /mcp {subcommand} arguments",
                 intent.error or f"Usage: /mcp {subcommand} <server_name>",
             )
-        if subcommand == "attach":
-            outcome = await mcp_runtime_handlers.handle_mcp_attach(
-                context,
-                manager=manager,
-                agent_name=agent.name,
-                server_name=intent.server_name,
-            )
-        elif subcommand == "disconnect":
-            outcome = await mcp_runtime_handlers.handle_mcp_disconnect(
-                context,
-                manager=manager,
-                agent_name=agent.name,
-                server_name=intent.server_name,
-            )
-        else:
-            outcome = await mcp_runtime_handlers.handle_mcp_reconnect(
-                context,
-                manager=manager,
-                agent_name=agent.name,
-                server_name=intent.server_name,
-            )
+        outcome = await mcp_runtime_handlers.SERVER_ACTIONS[subcommand](
+            context, manager=manager, agent_name=agent.name, server_name=intent.server_name
+        )
     else:
         raise AgentConfigError("Unsupported /mcp command", _mcp_usage_text())
 

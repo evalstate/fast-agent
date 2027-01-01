@@ -907,7 +907,7 @@ async def _handle_live_mcp_status(
                 async def _reconnect(srv: str) -> str | None:
                     rec_out = await mcp_runtime_handlers.handle_mcp_reconnect(
                         context,
-                        manager=prompt_provider,
+                        manager=prompt_provider.mcp_runtime,
                         agent_name=agent_name,
                         server_name=srv,
                         selected=True,
@@ -1137,7 +1137,7 @@ async def _handle_live_mcp_status(
                     )
                     return outcome
     return await mcp_runtime_handlers.handle_mcp_list(
-        context, manager=prompt_provider, agent_name=agent_name
+        context, manager=prompt_provider.mcp_runtime, agent_name=agent_name
     )
 
 
@@ -1201,9 +1201,6 @@ async def _handle_live_mcp_connect(
 
     request = payload.request
     label = request.target.server_name or infer_server_name(request.target)
-    attached_before: set[str] = set()
-    with suppress(Exception):
-        attached_before = set(await prompt_provider.list_attached_mcp_servers(current_agent))
 
     oauth_shown = False
     prev_phase = store.world.phase if store is not None else "idle"
@@ -1231,7 +1228,7 @@ async def _handle_live_mcp_connect(
     try:
         connect_outcome = await mcp_runtime_handlers.handle_mcp_connect(
             context,
-            manager=prompt_provider,
+            manager=prompt_provider.mcp_runtime,
             agent_name=current_agent,
             request=request,
             resolve_configured_name=payload.resolve_configured_name,
@@ -1240,9 +1237,6 @@ async def _handle_live_mcp_connect(
             on_progress=None if resolve_live_oauth_callback_prompt() else _on_progress,
         )
     except asyncio.CancelledError:
-        if label and label not in attached_before:
-            with suppress(Exception, asyncio.CancelledError):
-                await prompt_provider.detach_mcp_server(current_agent, label)
         cancel_out = CommandOutcome()
         cancel_out.add_message("MCP connect cancelled.", channel="warning", right_info="mcp")
         return cancel_out
@@ -1317,12 +1311,7 @@ async def _try_execute_plugin_command(
 
     runtime = PluginRuntimeFacade(
         current_agent_name=getattr(agent_obj, "name", current_agent),
-        attach_mcp_server_callback=prompt_provider.attach_mcp_server,
-        detach_mcp_server_callback=prompt_provider.detach_mcp_server,
-        list_attached_mcp_servers_callback=prompt_provider.list_attached_mcp_servers,
-        list_configured_detached_mcp_servers_callback=(
-            prompt_provider.list_configured_detached_mcp_servers
-        ),
+        mcp_runtime=getattr(prompt_provider, "mcp_runtime", None),
         get_plugin_tools_state_callback=lambda plugin_name: get_plugin_tools_state(
             context, plugin_name=plugin_name
         ),
@@ -3231,7 +3220,7 @@ async def _live_discover(payload: DiscoverCommand, args: _LiveDispatchArgs) -> C
         argument=payload.argument,
         preset_kind=payload.preset_kind,
         authority="human_interactive",
-        manager=provider,
+        manager=getattr(provider, "mcp_runtime", None),
         is_turn_active_fn=args.is_turn_active_fn,
     )
     if (

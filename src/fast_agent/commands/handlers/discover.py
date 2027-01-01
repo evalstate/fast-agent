@@ -31,7 +31,7 @@ from fast_agent.core.exceptions import ConfigFileError
 from fast_agent.discovery.options import normalize_explicit_registry, parse_discover_arguments
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable
     from pathlib import Path
 
     from fast_agent.commands.context import CommandContext
@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         DiscoveredResource,
         ResourceKind,
     )
+    from fast_agent.mcp.runtime import McpRuntime
     from fast_agent.net import CallerAuthority, OutboundNetworkPolicy, PrivateOriginNotice
     from fast_agent.skills.web_artifacts import LoadedWebSkill
     from fast_agent.ui.live.discovery_sheet import DiscoverySheet
@@ -70,26 +71,12 @@ def _markdown(text: str) -> CommandOutcome:
     return outcome
 
 
-def _iter_agents(ctx: CommandContext, manager: Any) -> Iterable[object]:
-    seen: set[int] = set()
-    for provider in (ctx.agent_provider, manager):
-        registered = getattr(provider, "registered_agents", None)
-        if not callable(registered):
-            continue
-        with suppress(Exception):
-            for agent in dict(registered()).values():
-                if id(agent) not in seen:
-                    seen.add(id(agent))
-                    yield agent
-
-
 async def _handle_tools(
     ctx: CommandContext,
     options: DiscoverCommandOptions,
     *,
     settings: Settings,
     authority: CallerAuthority,
-    manager: Any,
 ) -> CommandOutcome:
     from fast_agent.discovery.tools import DISCOVERY_TOOL_NAMES
 
@@ -107,7 +94,7 @@ async def _handle_tools(
         return _error(_INTERACTIVE_ONLY.format(what=f"tools {action}"))
     enabled = action == "on"
     config_path = persist_discovery_tools_enabled(settings, enabled)
-    for agent in _iter_agents(ctx, manager):
+    for agent in ctx.agent_provider.registered_agents().values():
         setter = getattr(agent, "set_discovery_tools_enabled", None)
         if callable(setter):
             maybe = setter(enabled)
@@ -197,7 +184,7 @@ def _build_sheet(
     policy: OutboundNetworkPolicy,
     notice: PrivateOriginNotice | None,
     authority: CallerAuthority,
-    manager: Any,
+    manager: McpRuntime | None,
     attached_servers: frozenset[str],
     is_turn_active_fn: Callable[[], bool] | None,
 ) -> DiscoverySheet:
@@ -345,15 +332,12 @@ def _build_sheet(
     async def _fetch_doc(policy: OutboundNetworkPolicy, resource: DiscoveredResource) -> str:
         return await discovery.fetch_document_preview(resource, policy=policy, max_bytes=65536)
 
-    runtime_manager: Any = manager if manager is not None else ctx.agent_provider
-
     async def _connect(
         policy: OutboundNetworkPolicy,
         resource: DiscoveredResource,
         edited_url: str | None,
         reporter: Any = None,
     ) -> DiscoveryActionOutcome:
-        import asyncio
 
         artifact = resource.artifact
         try:
@@ -376,12 +360,10 @@ def _build_sheet(
                 )
         except Exception as exc:
             return DiscoveryActionOutcome(ok=False, message=f"cannot connect: {exc}")
-        if not callable(getattr(runtime_manager, "attach_mcp_server", None)):
+        if manager is None:
             return DiscoveryActionOutcome(ok=False, message="MCP runtime is unavailable here")
         if is_turn_active_fn and is_turn_active_fn():
             return DiscoveryActionOutcome(ok=False, message="Wait for the active turn to finish.")
-
-        attached_before = await _attached_servers(runtime_manager, agent_name)
 
         async def _on_progress(msg: str) -> None:
             if reporter is None:
@@ -407,22 +389,15 @@ def _build_sheet(
             elif etype in ("callback_received", "wait_end", "oauth_error"):
                 reporter.on_oauth_status(etype)
 
-        try:
-            outcome = await mcp_runtime.handle_mcp_connect_settings(
-                ctx,
-                manager=runtime_manager,
-                agent_name=agent_name,
-                server_name=resolved.server_name,
-                server_config=resolved.settings,
-                on_progress=_on_progress,
-                on_oauth_event=_on_oauth_event,
-            )
-        except asyncio.CancelledError:
-            detach = getattr(runtime_manager, "detach_mcp_server", None)
-            if resolved.server_name not in attached_before and callable(detach):
-                with suppress(Exception, asyncio.CancelledError):
-                    await detach(agent_name, resolved.server_name)
-            raise
+        outcome = await mcp_runtime.handle_mcp_connect_settings(
+            ctx,
+            manager=manager,
+            agent_name=agent_name,
+            server_name=resolved.server_name,
+            server_config=resolved.settings,
+            on_progress=_on_progress,
+            on_oauth_event=_on_oauth_event,
+        )
         ok, message, tools = _outcome_ok(outcome)
         if ok and resolved.warnings:
             message = f"{message} · {resolved.warnings[-1]}" if message else resolved.warnings[-1]
@@ -522,12 +497,14 @@ def _build_sheet(
     )
 
 
-async def _attached_servers(manager: Any, agent_name: str) -> frozenset[str]:
-    lister = getattr(manager, "list_attached_mcp_servers", None)
-    if not callable(lister):
+async def _attached_servers(manager: McpRuntime | None, agent_name: str) -> frozenset[str]:
+    if manager is None:
         return frozenset()
     with suppress(Exception):
-        return frozenset(await lister(agent_name))
+        inventory = await manager.inventory(agent_name)
+        return frozenset(
+            name for server in inventory.attached for name in (server.key, server.name)
+        )
     return frozenset()
 
 
@@ -567,7 +544,7 @@ async def handle_discover_command(
     argument: str | None = None,
     preset_kind: ResourceKind | None = None,
     authority: CallerAuthority = "configured_only",
-    manager: Any = None,
+    manager: McpRuntime | None = None,
     is_turn_active_fn: Callable[[], bool] | None = None,
 ) -> CommandOutcome:
     try:
@@ -589,9 +566,7 @@ async def handle_discover_command(
     settings = ctx.resolve_settings()
     try:
         if options.subcommand == "tools":
-            return await _handle_tools(
-                ctx, options, settings=settings, authority=authority, manager=manager
-            )
+            return await _handle_tools(ctx, options, settings=settings, authority=authority)
         if options.subcommand == "allow":
             return _handle_allow(options, settings=settings, authority=authority)
     except (ConfigFileError, OSError, ValueError) as exc:
@@ -613,7 +588,6 @@ async def handle_discover_command(
             )
         except Exception as exc:
             return _error(f"Discovery blocked: {exc}")
-        runtime_manager: Any = manager if manager is not None else ctx.agent_provider
         sheet = _build_sheet(
             ctx,
             options,
@@ -623,7 +597,7 @@ async def handle_discover_command(
             notice=notice,
             authority=authority,
             manager=manager,
-            attached_servers=await _attached_servers(runtime_manager, agent_name),
+            attached_servers=await _attached_servers(manager, agent_name),
             is_turn_active_fn=is_turn_active_fn,
         )
         result = await run_sheet(sheet)

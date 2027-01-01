@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -201,7 +202,7 @@ async def test_payload_routes_dispatches_discover(monkeypatch: pytest.MonkeyPatc
         outcome = await dispatch_standard_command_payload(
             DiscoverCommand(argument="huggingface.co", preset_kind="mcp"),
             context=ctx,
-            prompt_provider="provider-sentinel",
+            prompt_provider=SimpleNamespace(mcp_runtime="runtime-sentinel"),
             current_agent="main",
         )
         assert outcome is not None
@@ -209,13 +210,13 @@ async def test_payload_routes_dispatches_discover(monkeypatch: pytest.MonkeyPatc
             "agent_name": "main",
             "argument": "huggingface.co",
             "preset_kind": "mcp",
-            "manager": "provider-sentinel",
+            "manager": "runtime-sentinel",
         }
 
         err_outcome = await dispatch_standard_command_payload(
             DiscoverCommand(error="bad discover input"),
             context=ctx,
-            prompt_provider="provider-sentinel",
+            prompt_provider=SimpleNamespace(mcp_runtime="runtime-sentinel"),
             current_agent="main",
         )
         assert err_outcome is not None

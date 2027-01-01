@@ -67,7 +67,7 @@ from fast_agent.acp.server.slash_runtime import ACPServerSlashRuntime, SlashRunt
 from fast_agent.acp.server.unsupported_methods import UnsupportedACPMethods
 from fast_agent.acp.types import ACPContentBlock
 from fast_agent.agents.tool_runner import ToolRunnerHooks
-from fast_agent.config import MCPServerSettings, get_settings
+from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR
 from fast_agent.core.agent_app import AgentCardLoadResult
 from fast_agent.core.agent_instance_factory import CallableAgentInstanceFactory
@@ -76,7 +76,6 @@ from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.fastagent import AgentInstance
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import AgentProtocol, LlmCapableProtocol
-from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
 from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.paths import resolve_home_paths
 from fast_agent.session.session_manager import SessionManager
@@ -537,58 +536,6 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         if self._session_store is None:
             return False
         return await self._session_store.hydrate_session_state_from_persisted_session(session_state)
-
-    async def _attach_mcp_server_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None = None,
-        options: MCPAttachOptions | None = None,
-    ) -> MCPAttachResult:
-        return await self._session_runtime.attach_session_mcp_server(
-            session_state,
-            agent_name=agent_name,
-            server_name=server_name,
-            server_config=server_config,
-            options=options,
-        )
-
-    async def _detach_mcp_server_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        return await self._session_runtime.detach_session_mcp_server(
-            session_state,
-            agent_name=agent_name,
-            server_name=server_name,
-        )
-
-    async def _list_attached_mcp_servers_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-    ) -> list[str]:
-        return await self._session_runtime.list_attached_mcp_servers(
-            session_state,
-            agent_name=agent_name,
-        )
-
-    async def _list_configured_detached_mcp_servers_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-    ) -> list[str]:
-        return await self._session_runtime.list_configured_detached_mcp_servers(
-            session_state,
-            agent_name=agent_name,
-        )
 
     def _create_slash_handler(
         self,

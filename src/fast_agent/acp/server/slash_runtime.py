@@ -4,7 +4,7 @@ import asyncio
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
-from fast_agent.acp.protocols import InstructionContextCapable
+from fast_agent.acp.server.session_runtime import ACPSessionMcpRuntime
 from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.core.logging.logger import get_logger
 
@@ -13,11 +13,9 @@ if TYPE_CHECKING:
 
     from fast_agent.acp.server.live_session_registry import ACPLiveSessionRegistry
     from fast_agent.acp.server.models import ACPSessionState
-    from fast_agent.config import MCPServerSettings
     from fast_agent.core.agent_app import AgentCardLoadResult
     from fast_agent.core.fastagent import AgentInstance
     from fast_agent.interfaces import AgentProtocol
-    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
 
 logger = get_logger(__name__)
 
@@ -49,38 +47,6 @@ class SlashRuntimeHost(Protocol):
         self,
         session_state: ACPSessionState,
     ) -> bool: ...
-
-    async def _attach_mcp_server_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None = None,
-        options: MCPAttachOptions | None = None,
-    ) -> MCPAttachResult: ...
-
-    async def _detach_mcp_server_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult: ...
-
-    async def _list_attached_mcp_servers_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-    ) -> list[str]: ...
-
-    async def _list_configured_detached_mcp_servers_for_session(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-    ) -> list[str]: ...
 
     async def _resolve_instruction_for_session(
         self,
@@ -121,14 +87,7 @@ class ACPServerSlashRuntime:
                 if self._host._detach_agent_tools_callback
                 else None
             ),
-            attach_mcp_server_callback=partial(self._attach_mcp_server, session_state),
-            detach_mcp_server_callback=partial(self._detach_mcp_server, session_state),
-            list_attached_mcp_servers_callback=partial(
-                self._list_attached_mcp_servers, session_state
-            ),
-            list_configured_detached_mcp_servers_callback=partial(
-                self._list_configured_detached_mcp_servers, session_state
-            ),
+            mcp_runtime=ACPSessionMcpRuntime(session_state),
             dump_agent_callback=(
                 partial(self._dump_agent_card) if self._host._dump_agent_card_callback else None
             ),
@@ -163,74 +122,6 @@ class ACPServerSlashRuntime:
         child_names: Sequence[str],
     ) -> tuple[AgentInstance, list[str]]:
         return await self.detach_agent_tools_for_session(session_state, parent_name, child_names)
-
-    async def _attach_mcp_server(
-        self,
-        session_state: ACPSessionState,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None = None,
-        options: MCPAttachOptions | None = None,
-    ) -> MCPAttachResult:
-        result = await self._host._attach_mcp_server_for_session(
-            session_state,
-            agent_name=agent_name,
-            server_name=server_name,
-            server_config=server_config,
-            options=options,
-        )
-        await self._refresh_session_after_mcp_change(session_state, agent_name)
-        return result
-
-    async def _detach_mcp_server(
-        self,
-        session_state: ACPSessionState,
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        result = await self._host._detach_mcp_server_for_session(
-            session_state,
-            agent_name=agent_name,
-            server_name=server_name,
-        )
-        await self._refresh_session_after_mcp_change(session_state, agent_name)
-        return result
-
-    async def _refresh_session_after_mcp_change(
-        self, session_state: ACPSessionState, agent_name: str
-    ) -> None:
-        current_instance = session_state.instance
-        if session_state.slash_handler:
-            session_state.slash_handler.instance = current_instance
-
-        if not session_state.acp_context:
-            return
-
-        resolved_instruction = None
-        agent = current_instance.agents.get(agent_name)
-        if isinstance(agent, InstructionContextCapable):
-            resolved_instruction = agent.instruction
-        await session_state.acp_context.invalidate_instruction_cache(
-            agent_name,
-            resolved_instruction,
-        )
-        await session_state.acp_context.send_available_commands_update()
-
-    async def _list_attached_mcp_servers(
-        self, session_state: ACPSessionState, agent_name: str
-    ) -> list[str]:
-        return await self._host._list_attached_mcp_servers_for_session(
-            session_state,
-            agent_name=agent_name,
-        )
-
-    async def _list_configured_detached_mcp_servers(
-        self, session_state: ACPSessionState, agent_name: str
-    ) -> list[str]:
-        return await self._host._list_configured_detached_mcp_servers_for_session(
-            session_state,
-            agent_name=agent_name,
-        )
 
     async def _dump_agent_card(self, agent_name: str) -> str:
         if not self._host._dump_agent_card_callback:

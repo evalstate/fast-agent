@@ -15,7 +15,6 @@ from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
 from fast_agent.commands.mcp_command_intents import (
     MCP_CACHE_USAGE,
     MCP_TOP_LEVEL_ACTIONS,
-    McpServerNameIntent,
     is_mcp_top_level_action,
     parse_mcp_cache_tokens,
     parse_mcp_no_args_tokens,
@@ -38,8 +37,6 @@ if TYPE_CHECKING:
 
     from fast_agent.acp.command_io import ACPCommandIO
     from fast_agent.acp.slash_commands import SlashCommandHandler
-    from fast_agent.config import MCPServerSettings
-    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
 
     _McpCommandHandler = Callable[..., Awaitable[str]]
 
@@ -57,69 +54,6 @@ class _ConnectProgressMessage:
     oauth_authorization_url: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class _AcpMcpRuntimeManager:
-    handler: "SlashCommandHandler"
-
-    async def attach_mcp_server(
-        self,
-        agent_name: str,
-        server_name: str,
-        server_config: "MCPServerSettings | None" = None,
-        options: "MCPAttachOptions | None" = None,
-    ) -> "MCPAttachResult":
-        callback = self.handler._attach_mcp_server_callback
-        if callback is None:
-            raise RuntimeError("Runtime MCP server attachment is not available.")
-        result = await callback(agent_name, server_name, server_config, options)
-        return cast("MCPAttachResult", result)
-
-    async def detach_mcp_server(
-        self,
-        agent_name: str,
-        server_name: str,
-    ) -> "MCPDetachResult":
-        callback = self.handler._detach_mcp_server_callback
-        if callback is None:
-            raise RuntimeError("Runtime MCP server detachment is not available.")
-        result = await callback(agent_name, server_name)
-        return cast("MCPDetachResult", result)
-
-    async def list_attached_mcp_servers(self, agent_name: str) -> list[str]:
-        callback = self.handler._list_attached_mcp_servers_callback
-        if callback is None:
-            raise RuntimeError("Runtime MCP server listing is not available.")
-        return await callback(agent_name)
-
-    async def list_configured_detached_mcp_servers(self, agent_name: str) -> list[str]:
-        callback = self.handler._list_configured_detached_mcp_servers_callback
-        if callback is None:
-            return []
-        return await callback(agent_name)
-
-
-def _parse_mcp_server_name_argument(
-    tokens: list[str],
-    *,
-    heading: str,
-    subcommand: str,
-) -> McpServerNameIntent:
-    intent = parse_mcp_server_name_tokens(
-        tokens,
-        usage=f"Usage: /mcp {subcommand} <server_name>",
-    )
-    if intent.error:
-        return McpServerNameIntent(server_name=None, error=f"{heading}\n\n{intent.error}")
-    return intent
-
-
-def _parse_mcp_list_arguments(tokens: list[str], *, heading: str) -> str | None:
-    intent = parse_mcp_no_args_tokens(tokens, usage="Usage: /mcp list")
-    if intent.error:
-        return f"{heading}\n\n{intent.error}"
-    return None
-
-
 def _mcp_usage_text(heading: str) -> str:
     return (
         f"{heading}\n\n"
@@ -135,17 +69,6 @@ def _mcp_usage_text(heading: str) -> str:
         "- /mcp disconnect <server_name>\n"
         "- /mcp reconnect <server_name>"
     )
-
-
-async def _refresh_acp_instruction_cache(handler: "SlashCommandHandler") -> None:
-    if not handler._acp_context:
-        return
-    agent = handler._get_current_agent()
-    await handler._acp_context.invalidate_instruction_cache(
-        handler.current_agent_name,
-        agent.instruction if agent else None,
-    )
-    await handler._acp_context.send_available_commands_update()
 
 
 async def _send_connect_tool_update(
@@ -328,17 +251,14 @@ async def _handle_mcp_list_command(
     heading: str,
     ctx,
     io: "ACPCommandIO",
-    manager,
-    tokens: list[str] | None = None,
+    tokens: list[str],
 ) -> str:
-    usage_error = _parse_mcp_list_arguments(tokens or ["list"], heading=heading)
-    if usage_error:
-        return usage_error
-    if handler._list_attached_mcp_servers_callback is None:
-        return "mcp\n\nRuntime MCP server listing is not available."
+    intent = parse_mcp_no_args_tokens(tokens, usage="Usage: /mcp list")
+    if intent.error:
+        return f"{heading}\n\n{intent.error}"
     outcome = await mcp_runtime_handlers.handle_mcp_list(
         ctx,
-        manager=manager,
+        manager=handler._mcp_runtime,
         agent_name=handler.current_agent_name,
     )
     return handler._format_outcome_as_markdown(outcome, heading, io=io)
@@ -350,10 +270,9 @@ async def _handle_mcp_status_command(
     heading: str,
     ctx,
     io: "ACPCommandIO",
-    manager,
     tokens: list[str],
 ) -> str:
-    del ctx, io, manager
+    del ctx, io
     intent = parse_mcp_no_args_tokens(tokens, usage="Usage: /mcp status")
     if intent.error:
         return f"{heading}\n\n{intent.error}"
@@ -370,7 +289,6 @@ async def _handle_mcp_cache_command(
     heading: str,
     ctx,
     io: "ACPCommandIO",
-    manager,
     tokens: list[str],
 ) -> str:
     from fast_agent.commands.handlers.tools import handle_mcp_cache
@@ -383,31 +301,24 @@ async def _handle_mcp_cache_command(
     return handler._format_outcome_as_markdown(outcome, "mcp cache", io=io)
 
 
-async def _handle_mcp_attach_command(
+async def _handle_mcp_server_command(
     handler: "SlashCommandHandler",
     *,
     heading: str,
     ctx,
     io: "ACPCommandIO",
-    manager,
     tokens: list[str],
 ) -> str:
-    if handler._attach_mcp_server_callback is None:
-        return "mcp\n\nRuntime MCP server attachment is not available."
-    intent = _parse_mcp_server_name_argument(
-        tokens,
-        heading=heading,
-        subcommand="attach",
-    )
+    action = strip_casefold(tokens[0])
+    intent = parse_mcp_server_name_tokens(tokens, usage=f"Usage: /mcp {action} <server_name>")
     if intent.error:
-        return intent.error
-    outcome = await mcp_runtime_handlers.handle_mcp_attach(
+        return f"{heading}\n\n{intent.error}"
+    outcome = await mcp_runtime_handlers.SERVER_ACTIONS[action](
         ctx,
-        manager=manager,
+        manager=handler._mcp_runtime,
         agent_name=handler.current_agent_name,
         server_name=cast("str", intent.server_name),
     )
-    await _refresh_acp_instruction_cache(handler)
     return handler._format_outcome_as_markdown(outcome, heading, io=io)
 
 
@@ -418,11 +329,8 @@ async def _handle_mcp_connect_command(
     resolve_configured_name: bool,
     ctx,
     io: "ACPCommandIO",
-    manager,
     remainder: str,
 ) -> str:
-    if handler._attach_mcp_server_callback is None:
-        return "mcp\n\nRuntime MCP server attachment is not available."
     if not remainder:
         return (
             f"{heading}\n\nUsage: /mcp connect <target> [--name <server>] [--auth <token>] "
@@ -472,7 +380,7 @@ async def _handle_mcp_connect_command(
     try:
         outcome = await mcp_runtime_handlers.handle_mcp_connect(
             ctx,
-            manager=manager,
+            manager=handler._mcp_runtime,
             agent_name=handler.current_agent_name,
             request=request,
             resolve_configured_name=resolve_configured_name,
@@ -509,100 +417,6 @@ async def _handle_mcp_connect_command(
         summary=summary,
     )
 
-    if handler._acp_context:
-        agent = handler._get_current_agent()
-        await handler._acp_context.invalidate_instruction_cache(
-            handler.current_agent_name,
-            agent.instruction if agent else None,
-        )
-        await handler._acp_context.send_available_commands_update()
-    return handler._format_outcome_as_markdown(outcome, heading, io=io)
-
-
-async def _handle_mcp_disconnect_command(
-    handler: "SlashCommandHandler",
-    *,
-    heading: str,
-    ctx,
-    io: "ACPCommandIO",
-    manager,
-    tokens: list[str],
-) -> str:
-    if handler._detach_mcp_server_callback is None:
-        return "mcp\n\nRuntime MCP server detachment is not available."
-    intent = _parse_mcp_server_name_argument(
-        tokens,
-        heading=heading,
-        subcommand="disconnect",
-    )
-    if intent.error:
-        return intent.error
-    outcome = await mcp_runtime_handlers.handle_mcp_disconnect(
-        ctx,
-        manager=manager,
-        agent_name=handler.current_agent_name,
-        server_name=cast("str", intent.server_name),
-    )
-    await _refresh_acp_instruction_cache(handler)
-    return handler._format_outcome_as_markdown(outcome, heading, io=io)
-
-
-async def _handle_mcp_reconnect_command(
-    handler: "SlashCommandHandler",
-    *,
-    heading: str,
-    ctx,
-    io: "ACPCommandIO",
-    manager,
-    tokens: list[str],
-) -> str:
-    if handler._attach_mcp_server_callback is None:
-        return "mcp\n\nRuntime MCP server attachment is not available."
-    intent = _parse_mcp_server_name_argument(
-        tokens,
-        heading=heading,
-        subcommand="reconnect",
-    )
-    if intent.error:
-        return intent.error
-    outcome = await mcp_runtime_handlers.handle_mcp_reconnect(
-        ctx,
-        manager=manager,
-        agent_name=handler.current_agent_name,
-        server_name=cast("str", intent.server_name),
-    )
-    await _refresh_acp_instruction_cache(handler)
-    return handler._format_outcome_as_markdown(outcome, heading, io=io)
-
-
-async def _handle_mcp_discover_command(
-    handler: "SlashCommandHandler",
-    *,
-    heading: str,
-    ctx,
-    io: "ACPCommandIO",
-    manager,
-    tokens: list[str],
-    remainder: str | None = None,
-) -> str:
-    from fast_agent.commands.handlers import discover as discover_handlers
-
-    arg_text = remainder if remainder is not None else " ".join(tokens[1:]).strip()
-    outcome = await discover_handlers.handle_discover_command(
-        ctx,
-        agent_name=handler.current_agent_name,
-        argument=arg_text or None,
-        preset_kind="mcp",
-        authority="configured_only",
-        manager=manager,
-    )
-    if outcome.buffer_prefill:
-        outcome.add_message(
-            f"Command produced draft text:\n\n```text\n{outcome.buffer_prefill}\n```",
-            render_markdown=True,
-        )
-    if outcome.requires_refresh and handler._acp_context is not None:
-        await handler._acp_context.send_available_commands_update()
     return handler._format_outcome_as_markdown(outcome, heading, io=io)
 
 
@@ -610,12 +424,9 @@ _MCP_COMMAND_HANDLERS: dict[str, "_McpCommandHandler"] = {
     "list": _handle_mcp_list_command,
     "status": _handle_mcp_status_command,
     "cache": _handle_mcp_cache_command,
-    "attach": _handle_mcp_attach_command,
-    "disconnect": _handle_mcp_disconnect_command,
-    "reconnect": _handle_mcp_reconnect_command,
-    "discover": _handle_mcp_discover_command,
+    **dict.fromkeys(mcp_runtime_handlers.SERVER_ACTIONS, _handle_mcp_server_command),
 }
-if set(_MCP_COMMAND_HANDLERS) | {"connect"} != set(MCP_TOP_LEVEL_ACTIONS):
+if set(_MCP_COMMAND_HANDLERS) | {"connect", "discover"} != set(MCP_TOP_LEVEL_ACTIONS):
     raise RuntimeError("ACP MCP handlers do not match shared MCP actions")
 
 
@@ -628,9 +439,11 @@ async def handle_mcp(handler: "SlashCommandHandler", arguments: str | None = Non
     if is_help_flag(subcmd):
         return _mcp_usage_text(heading)
 
+    if subcmd == "discover":
+        return await handler._handle_discover(remainder or None, mcp_only=True)
+
     ctx = handler._build_command_context()
     io = cast("ACPCommandIO", ctx.io)
-    manager = _AcpMcpRuntimeManager(handler)
 
     if subcmd == "connect":
         return await _handle_mcp_connect_command(
@@ -639,17 +452,6 @@ async def handle_mcp(handler: "SlashCommandHandler", arguments: str | None = Non
             resolve_configured_name=False,
             ctx=ctx,
             io=io,
-            manager=manager,
-            remainder=remainder,
-        )
-    if subcmd == "discover":
-        return await _handle_mcp_discover_command(
-            handler,
-            heading=heading,
-            ctx=ctx,
-            io=io,
-            manager=manager,
-            tokens=["discover"],
             remainder=remainder,
         )
 
@@ -667,7 +469,6 @@ async def handle_mcp(handler: "SlashCommandHandler", arguments: str | None = Non
         heading=heading,
         ctx=ctx,
         io=io,
-        manager=manager,
         tokens=tokens,
     )
 
@@ -680,6 +481,5 @@ async def handle_connect(handler: "SlashCommandHandler", arguments: str | None =
         resolve_configured_name=True,
         ctx=ctx,
         io=cast("ACPCommandIO", ctx.io),
-        manager=_AcpMcpRuntimeManager(handler),
         remainder=(arguments or "").strip(),
     )

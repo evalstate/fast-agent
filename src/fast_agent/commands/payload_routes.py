@@ -283,13 +283,13 @@ def build_route_handler(
             agent_name=agent,
             argument=discover_payload.argument,
             preset_kind=discover_payload.preset_kind,
-            manager=prompt_provider,
+            manager=getattr(prompt_provider, "mcp_runtime", None),
         )
 
     if route.kind == "mcp_list":
         return partial(
             route.handler,
-            manager=prompt_provider,
+            manager=prompt_provider.mcp_runtime,
             agent_name=agent,
         )
 
@@ -307,7 +307,7 @@ def build_route_handler(
 
         return partial(
             route.handler,
-            manager=prompt_provider,
+            manager=prompt_provider.mcp_runtime,
             agent_name=agent,
             server_name=cast("str", server_payload.server_name),
         )

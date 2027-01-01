@@ -25,6 +25,7 @@ from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
 from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
 from fast_agent.tools.function_tool_loader import build_default_function_tool
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -48,7 +49,6 @@ class _SimulatedMcpAgent(McpAgent):
             ),
             context=Context(config=Settings()),
         )
-        self.attached_servers: list[str] = []
         self.last_server_config: MCPServerSettings | None = None
         self.last_options: MCPAttachOptions | None = None
 
@@ -63,10 +63,10 @@ class _SimulatedMcpAgent(McpAgent):
             raise RuntimeError("simulated connection failure")
         self.last_server_config = server_config
         self.last_options = options
-        already_attached = server_name in self.attached_servers
+        already_attached = server_name in self.aggregator.attached_server_keys
         force_reconnect = options is not None and options.force_reconnect
         if not already_attached:
-            self.attached_servers.append(server_name)
+            seed_attachment(self.aggregator, server_name, server_config)
         return MCPAttachResult(
             server_name=server_name,
             transport="stdio",
@@ -78,18 +78,15 @@ class _SimulatedMcpAgent(McpAgent):
         )
 
     async def detach_mcp_server(self, server_name: str) -> MCPDetachResult:
-        detached = server_name in self.attached_servers
+        detached = server_name in self.aggregator.attached_server_keys
         if detached:
-            self.attached_servers.remove(server_name)
+            self.aggregator._servers.detach(server_name)
         return MCPDetachResult(
             server_name=server_name,
             detached=detached,
             tools_removed=[f"{server_name}.echo"] if detached else [],
             prompts_removed=[],
         )
-
-    def list_attached_mcp_servers(self) -> list[str]:
-        return list(self.attached_servers)
 
 
 class _SkillsCatalogAggregator:
@@ -274,7 +271,7 @@ async def test_harness_tools_manage_mcp_servers() -> None:
     assert connected_text is not None
     assert "demo connected" in connected_text
     assert "1 tool" in connected_text
-    assert agent.attached_servers == ["demo"]
+    assert agent.list_attached_mcp_servers() == ["demo"]
     assert agent.last_server_config is not None
     assert agent.last_options is not None
     assert agent.last_options.trigger_oauth is False
@@ -321,7 +318,7 @@ async def test_harness_tools_manage_mcp_servers() -> None:
     assert not disconnected.is_error
     assert disconnected_text is not None
     assert "Disconnected MCP server 'demo'" in disconnected_text
-    assert agent.attached_servers == []
+    assert agent.list_attached_mcp_servers() == []
 
 
 @pytest.mark.asyncio
@@ -428,7 +425,7 @@ async def test_harness_mcp_connect_protects_host_execution_and_credentials() -> 
         assert stdio.is_error
         assert stdio_text is not None
         assert "Shell access is required" in stdio_text
-        assert agent.attached_servers == []
+        assert agent.list_attached_mcp_servers() == []
 
     auth = await agent.call_tool(
         SLASH_COMMAND_TOOL_NAME,
@@ -438,7 +435,7 @@ async def test_harness_mcp_connect_protects_host_execution_and_credentials() -> 
     assert auth.is_error
     assert auth_text is not None
     assert "Environment-backed MCP auth is unavailable" in auth_text
-    assert agent.attached_servers == []
+    assert agent.list_attached_mcp_servers() == []
 
 
 @pytest.mark.asyncio

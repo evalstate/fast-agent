@@ -486,6 +486,33 @@ def test_uvx_crash_allows_interactive_retry_but_fails_one_shot(
         assert _wait_dead(env.pids()) == []
 
 
+def test_configured_server_can_be_detached_attached_and_reconnected(tmp_path: Path) -> None:
+    with _PtyEnv(tmp_path, "barrier") as env:
+        (env.ctl / "release").touch()
+        env.wait_for("delayed connected")
+        master = env.master
+        assert master is not None
+
+        def command(text: str, expected: str) -> None:
+            os.write(master, (text + "\r").encode())
+            env.wait_for(expected)
+
+        command("/mcp disconnect delayed", "Disconnected MCP server 'delayed'")
+        command("/mcp reconnect delayed", "is configured but not attached")
+        command("/mcp attach delayed", "delayed attached")
+        command('***CALL_TOOL delayed__ping {"msg":"attached"}', "PONG:attached")
+        command("/mcp reconnect delayed", "delayed reconnected")
+        command('***CALL_TOOL delayed__ping {"msg":"reconnected"}', "PONG:reconnected")
+
+        calls = [e for e in env.events() if e["event"] == "tools_call"]
+        assert [call["args"]["msg"] for call in calls] == ["attached", "reconnected"]
+        assert calls[0]["pid"] != calls[1]["pid"]
+        env.assert_one_screen()
+        os.write(master, b"\x04")
+        assert env.wait_exit() == 0
+        assert _wait_dead(env.pids()) == []
+
+
 def test_failed_cli_target_can_be_dismissed_and_replaced(tmp_path: Path) -> None:
     env = _PtyEnv(tmp_path, "barrier")
     env.servers = ["--stdio", str(tmp_path / "missing")]

@@ -7,6 +7,7 @@ from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.agents.agent_types import AgentType
 from fast_agent.commands.context import StaticAgentProvider
 from fast_agent.core.fastagent import AgentInstance
+from fast_agent.mcp.server_lifecycle import ServerInventory
 from fast_agent.ui.live.command_io import (
     LiveCommandIO,
     LiveSlashOutcome,
@@ -93,8 +94,10 @@ class CommandSurfaceProvider(StaticAgentProvider):
         no_home_mode: bool = False,
     ) -> None:
         super().__init__(agents)
-        self._attached_mcp_servers = list(attached_mcp_servers or [])
-        self._detached_mcp_servers = list(detached_mcp_servers or ["docs"])
+        self.mcp_runtime = self
+        self._inventory = ServerInventory.from_names(
+            attached_mcp_servers or (), detached_mcp_servers or ("docs",)
+        )
         self._no_home_mode = no_home_mode
         self.missing_shell_cwd_policy_override = None
 
@@ -130,35 +133,8 @@ class CommandSurfaceProvider(StaticAgentProvider):
         del namespace, agent_name
         return {}
 
-    async def attach_mcp_server(
-        self,
-        agent_name: str,
-        server_name: str,
-        server_config: object | None = None,
-        options: object | None = None,
-    ) -> object:
-        del agent_name, server_config, options
-        if server_name not in self._attached_mcp_servers:
-            self._attached_mcp_servers.append(server_name)
-        if server_name in self._detached_mcp_servers:
-            self._detached_mcp_servers.remove(server_name)
-        return object()
-
-    async def detach_mcp_server(self, agent_name: str, server_name: str) -> object:
-        del agent_name
-        if server_name in self._attached_mcp_servers:
-            self._attached_mcp_servers.remove(server_name)
-        if server_name not in self._detached_mcp_servers:
-            self._detached_mcp_servers.append(server_name)
-        return object()
-
-    async def list_attached_mcp_servers(self, agent_name: str) -> list[str]:
-        del agent_name
-        return list(self._attached_mcp_servers)
-
-    async def list_configured_detached_mcp_servers(self, agent_name: str) -> list[str]:
-        del agent_name
-        return list(self._detached_mcp_servers)
+    async def inventory(self, agent_name: str) -> ServerInventory:
+        return self._inventory
 
 
 async def dispatch_live_command(

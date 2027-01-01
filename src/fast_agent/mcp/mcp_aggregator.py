@@ -16,6 +16,7 @@ from typing import (
     TypeVar,
     cast,
 )
+from weakref import WeakValueDictionary
 
 import anyio
 import httpx2
@@ -627,6 +628,9 @@ class MCPAggregator(ContextDependent):
         )
 
         self._servers = ServerLifecycle(server_names)
+        # A shared startup definition remains selectable only while the registry
+        # owns that exact registration. Never pin credentials or follow a reused key.
+        self._shared_startup: WeakValueDictionary[str, MCPServerSettings] = WeakValueDictionary()
         self.connection_persistence = connection_persistence
         self.agent_name = name
         self.config = config  # Agent-specific callback configuration.
@@ -2068,6 +2072,8 @@ class MCPAggregator(ContextDependent):
 
         registry = self._require_server_registry()
         runtime = registry.get_server_origin(server_name) == "runtime"
+        if runtime and server_name in self._servers.configured_keys:
+            self._shared_startup[server_name] = registry.registry[server_name]
         self._servers.detach(server_name, forget=runtime)
         if phase is ServerPhase.ATTACHED:
             self._clear_server_indexes(server_name)
@@ -2098,10 +2104,22 @@ class MCPAggregator(ContextDependent):
     def provider_server_keys(self) -> tuple[str, ...]:
         return self._servers.keys(ServerPhase.PROVIDER)
 
+    def is_unselected_runtime_server(self, key: str) -> bool:
+        """An ad-hoc definition in the shared registry isn't global configuration."""
+        registry = self.context.server_registry if self.context else None
+        return (
+            registry is not None
+            and registry.get_server_origin(key) == "runtime"
+            and self._servers.phase(key) is ServerPhase.DETACHED
+            and self._shared_startup.get(key) is not registry.registry[key]
+        )
+
     def mcp_server_inventory(self) -> ServerInventory:
         registry = self.context.server_registry if self.context else None
+        keys = registry.registry if registry is not None else ()
         return self._servers.inventory(
-            self.server_display_name, available=registry.registry if registry is not None else ()
+            self.server_display_name,
+            available=(key for key in keys if not self.is_unselected_runtime_server(key)),
         )
 
     def list_attached_servers(self) -> list[str]:

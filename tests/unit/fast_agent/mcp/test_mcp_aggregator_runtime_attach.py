@@ -291,7 +291,8 @@ async def test_failure_cannot_be_reopened_by_probes_or_background_operations() -
     with pytest.raises(ValueError, match="explicit reconnect"):
         await agg.run_on_server("key", operation, operation_type="tools/list", replay_safe=True)
     assert attempts == ["key"]
-    assert agg.mcp_server_inventory().connection_key("alias") == "key"
+    inventory = agg.mcp_server_inventory()
+    assert inventory.resolve("alias") in inventory.reconnectable
     await agg.close()
 
 
@@ -404,8 +405,8 @@ async def test_cancelled_retry_keeps_the_selected_alias_and_its_diagnostic() -> 
         failure = initial.failure("card_docs")
         assert failure is not None
         with pytest.raises(ValueError, match="Ambiguous"):
-            initial.connection_key("docs")
-        assert initial.connection_key("docs [card_docs]") == "card_docs"
+            initial.resolve("docs")
+        assert initial.resolve("docs [card_docs]") == initial.failed[0]
         assert set(agg.cached_server_status()) == {"docs [docs]", "docs [card_docs]"}
         assert not registry.get_attachment_owners("card_docs")
         agg.errors["card_docs"] = asyncio.CancelledError()
@@ -440,7 +441,8 @@ async def test_cancelled_reconnect_does_not_resurrect_a_dead_attachment() -> Non
             )
         assert not agg.list_attached_servers()
         assert not (await agg.list_tools()).tools
-        assert agg.mcp_server_inventory().connection_key("extra") == "extra"
+        inventory = agg.mcp_server_inventory()
+        assert inventory.resolve("extra") in inventory.reconnectable
         assert not context.server_registry.get_attachment_owners("extra")
         agg.errors.clear()
         await agg.attach_server(server_name="extra")
@@ -541,6 +543,73 @@ def test_list_configured_detached_servers_includes_registry_entries() -> None:
     assert aggregator.list_configured_detached_servers() == ["beta"]
 
 
+def test_inventory_does_not_offer_another_agents_runtime_servers_as_configuration() -> None:
+    context = _build_context({"docs": MCPServerSettings(name="docs", command="echo")})
+    registry = context.server_registry
+    assert registry is not None
+    registry.register_runtime("client", MCPServerSettings(name="docs", command="echo"), owner="one")
+    first = MCPAggregator(server_names=["client"], context=context)
+    second = MCPAggregator(server_names=[], context=context)
+
+    assert first.list_configured_detached_servers() == ["docs [client]", "docs [docs]"]
+    assert second.list_configured_detached_servers() == ["docs"]
+
+
+@pytest.mark.asyncio
+async def test_command_runtime_cannot_adopt_a_peer_definition_by_name() -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.mcp.runtime import AgentMcpRuntime
+
+    context = _build_context({})
+    registry = context.server_registry
+    assert registry is not None
+    registry.register_runtime(
+        "client", MCPServerSettings(name="client", command="echo"), owner="one"
+    )
+    agent = McpAgent(AgentConfig("second"), context=context)
+    runtime = AgentMcpRuntime(lambda _: agent)
+
+    with pytest.raises(ValueError, match="not found"):
+        await runtime.attach("second", "client")
+    assert registry.get_runtime_owners("client") == {"one"}
+
+
+@pytest.mark.asyncio
+async def test_shared_startup_definition_can_be_reattached_only_by_its_selected_agents() -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.mcp.runtime import AgentMcpRuntime
+
+    context = _build_context({})
+    registry = context.server_registry
+    assert registry is not None
+    config = MCPServerSettings(name="shared", command="echo")
+    registry.register_runtime("shared", config, owner="cli-startup")
+    agents = {
+        name: McpAgent(AgentConfig(name), context=context) for name in ("one", "two", "other")
+    }
+    for name in ("one", "two"):
+        agent = agents[name]
+        agent._aggregator = _RecordingAggregator(
+            server_names=["shared"], connection_persistence=False, context=context
+        )
+        await agent.aggregator.load_servers()
+    runtime = AgentMcpRuntime(agents.__getitem__)
+    assert (await runtime.detach("one", "shared")).detached
+    assert (await runtime.inventory("one")).resolve("shared") is not None
+    assert (await runtime.attach("one", "shared")).attached
+    assert (await runtime.inventory("other")).resolve("shared") is None
+    with pytest.raises(ValueError, match="not found"):
+        await runtime.attach("other", "shared")
+
+    await runtime.detach("one", "shared")
+    await runtime.detach("two", "shared")
+    assert (await runtime.inventory("one")).resolve("shared") is None
+    registry.register_runtime("shared", config, owner="unrelated")
+    assert (await runtime.inventory("one")).resolve("shared") is None
+
+
 def test_detached_definition_label_round_trips_without_shadowing_an_active_server() -> None:
     context = _build_context(
         {
@@ -554,11 +623,10 @@ def test_detached_definition_label_round_trips_without_shadowing_an_active_serve
     seed_attachment(aggregator, "card_docs")
     inventory = aggregator.mcp_server_inventory()
     assert aggregator.list_configured_detached_servers() == ["docs [docs]"]
-    assert inventory.attachment_key("docs [docs]") == "docs"
-    assert inventory.connection_key("docs [docs]") is None
-    assert inventory.connection_key("docs [card_docs]") == "card_docs"
+    assert inventory.resolve("docs [docs]") in inventory.attachable
+    assert inventory.resolve("docs [card_docs]") in inventory.reconnectable
     with pytest.raises(ValueError, match="Ambiguous"):
-        inventory.attachment_key("docs")
+        inventory.resolve("docs")
 
 
 def test_supplemental_attached_servers_are_not_reported_as_detached() -> None:

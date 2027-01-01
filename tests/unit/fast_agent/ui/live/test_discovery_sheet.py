@@ -30,6 +30,7 @@ from fast_agent.discovery.models import (
     ProbeStartedEvent,
     SnapshotUpdatedEvent,
 )
+from fast_agent.mcp.runtime import CallbackMcpRuntime
 from fast_agent.ui.live import discovery_sheet
 from fast_agent.ui.live.discovery_sheet import (
     DiscoveryActionOutcome,
@@ -1176,7 +1177,7 @@ async def test_discover_handler_oauth_paste_only_delivers_expected_callback(tmp_
         agent_name="main",
         argument=f"{SITE} Hugging",
         authority="human_interactive",
-        manager=SimpleNamespace(attach_mcp_server=lambda: None),
+        manager=CallbackMcpRuntime(),
     )
     sheet = io.sheets[0]
     assert isinstance(sheet, DiscoverySheet)

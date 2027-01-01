@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import Mock
 
 import pytest
 from rich.text import Text
@@ -26,6 +27,8 @@ from fast_agent.mcp.definition_tags import (
     ServerToolCacheState,
     ToolCacheRefreshResult,
 )
+from fast_agent.mcp.runtime import McpRuntime
+from fast_agent.mcp.server_lifecycle import ServerInventory
 from fast_agent.ui.prompt.parser import parse_special_input
 
 if TYPE_CHECKING:
@@ -206,30 +209,6 @@ class _DummyIO(NonInteractiveCommandIOBase):
         del message
 
 
-class _StubMcpManager:
-    def __init__(self, attached: list[str], agent: _StubAgent) -> None:
-        self._attached = attached
-        self._agent_obj = agent
-
-    def _agent(self, agent_name: str) -> _StubAgent:
-        del agent_name
-        return self._agent_obj
-
-    async def attach_mcp_server(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    async def detach_mcp_server(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
-
-    async def list_attached_mcp_servers(self, agent_name: str) -> list[str]:
-        del agent_name
-        return list(self._attached)
-
-    async def list_configured_detached_mcp_servers(self, agent_name: str) -> list[str]:
-        del agent_name
-        return []
-
-
 @pytest.mark.asyncio
 async def test_handle_list_tools_cache_actions_and_mcp_list_hint() -> None:
     state = ServerToolCacheState(
@@ -259,7 +238,8 @@ async def test_handle_list_tools_cache_actions_and_mcp_list_hint() -> None:
     )
     assert "github: refreshed (3 tools)" in str(refresh_outcome.messages[0].text)
 
-    manager = _StubMcpManager(["github"], agent)
+    manager = Mock(spec=McpRuntime)
+    manager.inventory.return_value = ServerInventory.from_names(attached=["github"])
     mcp_outcome = await handle_mcp_list(ctx, manager=manager, agent_name="main")
     texts = [str(m.text) for m in mcp_outcome.messages]
     assert any("Use /tools cache to inspect or refresh tool list caches." in t for t in texts)

@@ -72,13 +72,94 @@ if TYPE_CHECKING:
 
     from fast_agent.acp.server.live_session_registry import ACPLiveSessionRegistry
     from fast_agent.config import MCPServerSettings
-    from fast_agent.core.agent_app import AgentApp
     from fast_agent.core.agent_instance_factory import AgentInstanceFactory
     from fast_agent.core.fastagent import AgentInstance
     from fast_agent.core.instruction_refresh import ConfiguredMcpInstructionCapable
     from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
+    from fast_agent.mcp.server_lifecycle import ServerInventory
 
 logger = get_logger(__name__)
+
+
+def _effective_session_mcp_servers(
+    session: ACPSessionState, agent_name: str
+) -> dict[str, SessionMCPServerState]:
+    effective = session.session_mcp_servers.copy()
+    for key, override in session.agent_mcp_servers.get(agent_name, {}).items():
+        inherited = effective.get(key)
+        effective[key] = (
+            replace(override, server_config=inherited.server_config)
+            if override.server_config is None and inherited is not None
+            else override
+        )
+    return effective
+
+
+class ACPSessionMcpRuntime:
+    """Keep session definitions and reload intent; the live agent owns attachment state."""
+
+    def __init__(self, session: ACPSessionState) -> None:
+        self._session = session
+
+    async def inventory(self, agent_name: str) -> ServerInventory:
+        base = await self._session.instance.app.mcp_runtime.inventory(agent_name)
+        return base.with_available(
+            {
+                key: config.name or key
+                for key, state in _effective_session_mcp_servers(self._session, agent_name).items()
+                if (config := state.server_config) is not None
+            }
+        )
+
+    async def attach(
+        self,
+        agent_name: str,
+        server_key: str,
+        config: MCPServerSettings | None = None,
+        options: MCPAttachOptions | None = None,
+    ) -> MCPAttachResult:
+        existing = _effective_session_mcp_servers(self._session, agent_name).get(server_key)
+        if config is None and existing is not None:
+            config = existing.server_config
+        if existing and existing.attached and existing.server_config != config:
+            options = replace(options or MCPAttachOptions(), force_reconnect=True)
+        result = await self._session.instance.app.mcp_runtime.attach(
+            agent_name, server_key, deepcopy(config), options
+        )
+        if result.attached:
+            await self._remember(agent_name, server_key, config, attached=True)
+        return result
+
+    async def detach(self, agent_name: str, server_key: str) -> MCPDetachResult:
+        existing = _effective_session_mcp_servers(self._session, agent_name).get(server_key)
+        result = await self._session.instance.app.mcp_runtime.detach(agent_name, server_key)
+        if result.detached:
+            await self._remember(
+                agent_name, server_key, existing.server_config if existing else None, attached=False
+            )
+        return result
+
+    async def _remember(
+        self,
+        agent_name: str,
+        server_key: str,
+        config: MCPServerSettings | None,
+        *,
+        attached: bool,
+    ) -> None:
+        session = self._session
+        session.agent_mcp_servers.setdefault(agent_name, {})[server_key] = SessionMCPServerState(
+            server_name=server_key,
+            server_config=deepcopy(config),
+            attached=attached,
+        )
+        if session.acp_context is not None:
+            agent = session.instance.agents.get(agent_name)
+            instruction = (
+                agent.instruction if isinstance(agent, InstructionContextCapable) else None
+            )
+            await session.acp_context.invalidate_instruction_cache(agent_name, instruction)
+            await session.acp_context.send_available_commands_update()
 
 
 @dataclass(slots=True)
@@ -193,39 +274,6 @@ class ACPServerSessionRuntime:
             for server in mcp_servers
         }
 
-    @staticmethod
-    def _resolve_server_config(
-        server_config: MCPServerSettings | None,
-        inherited_state: SessionMCPServerState | None = None,
-    ) -> MCPServerSettings | None:
-        if server_config is not None:
-            return deepcopy(server_config)
-        if inherited_state and inherited_state.server_config is not None:
-            return deepcopy(inherited_state.server_config)
-        return None
-
-    @staticmethod
-    def _effective_session_mcp_servers_for_agent(
-        session_state: ACPSessionState,
-        agent_name: str,
-    ) -> dict[str, SessionMCPServerState]:
-        effective = {
-            server_name: replace(server_state)
-            for server_name, server_state in session_state.session_mcp_servers.items()
-        }
-        for server_name, server_state in session_state.agent_mcp_servers.get(
-            agent_name, {}
-        ).items():
-            effective[server_name] = SessionMCPServerState(
-                server_name=server_name,
-                server_config=ACPServerSessionRuntime._resolve_server_config(
-                    server_state.server_config,
-                    effective.get(server_name),
-                ),
-                attached=server_state.attached,
-            )
-        return effective
-
     def _diff_requested_session_mcp_servers(
         self,
         session_state: ACPSessionState,
@@ -261,22 +309,6 @@ class ACPServerSessionRuntime:
         return removed_servers, reconnect_servers
 
     @staticmethod
-    def _set_agent_overlay_state(
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None,
-        attached: bool,
-    ) -> None:
-        agent_overlay = session_state.agent_mcp_servers.setdefault(agent_name, {})
-        agent_overlay[server_name] = SessionMCPServerState(
-            server_name=server_name,
-            server_config=deepcopy(server_config),
-            attached=attached,
-        )
-
-    @staticmethod
     def _mcp_capable_agents(
         instance: AgentInstance,
     ) -> list[tuple[str, McpAgentProtocol]]:
@@ -285,39 +317,6 @@ class ACPServerSessionRuntime:
             for agent_name, agent in instance.agents.items()
             if isinstance(agent, McpAgentProtocol)
         ]
-
-    @staticmethod
-    def _require_runtime_mcp_manager(
-        instance: AgentInstance,
-    ) -> AgentApp:
-        return instance.app
-
-    async def _attach_server_to_agent(
-        self,
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None,
-        options: MCPAttachOptions | None = None,
-    ) -> MCPAttachResult:
-        manager = self._require_runtime_mcp_manager(instance)
-        return await manager.attach_mcp_server(
-            agent_name,
-            server_name,
-            server_config=server_config,
-            options=options,
-        )
-
-    async def _detach_server_from_agent(
-        self,
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        manager = self._require_runtime_mcp_manager(instance)
-        return await manager.detach_mcp_server(agent_name, server_name)
 
     async def _apply_session_mcp_overlay(
         self,
@@ -334,17 +333,12 @@ class ACPServerSessionRuntime:
                 )
             return
 
+        runtime = instance.app.mcp_runtime
         for agent_name, _agent in mcp_agents:
-            effective_states = self._effective_session_mcp_servers_for_agent(
-                session_state, agent_name
-            )
+            effective_states = _effective_session_mcp_servers(session_state, agent_name)
             for server_state in effective_states.values():
                 if not server_state.attached:
-                    await self._detach_server_from_agent(
-                        instance,
-                        agent_name=agent_name,
-                        server_name=server_state.server_name,
-                    )
+                    await runtime.detach(agent_name, server_state.server_name)
                     continue
 
                 attach_options = None
@@ -352,13 +346,12 @@ class ACPServerSessionRuntime:
                     force_reconnect_targets
                     and (agent_name, server_state.server_name) in force_reconnect_targets
                 ):
-                    attach_options = replace(MCPAttachOptions(), force_reconnect=True)
-                result = await self._attach_server_to_agent(
-                    instance,
-                    agent_name=agent_name,
-                    server_name=server_state.server_name,
-                    server_config=deepcopy(server_state.server_config),
-                    options=attach_options,
+                    attach_options = MCPAttachOptions(force_reconnect=True)
+                result = await runtime.attach(
+                    agent_name,
+                    server_state.server_name,
+                    deepcopy(server_state.server_config),
+                    attach_options,
                 )
                 logger.info(
                     "ACP session MCP server attached",
@@ -370,108 +363,6 @@ class ACPServerSessionRuntime:
                     tools_total=result.tools_total,
                     prompts_total=result.prompts_total,
                 )
-
-    async def attach_session_mcp_server(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None = None,
-        options: MCPAttachOptions | None = None,
-    ) -> MCPAttachResult:
-        instance = session_state.instance
-        existing_state = self._effective_session_mcp_servers_for_agent(
-            session_state, agent_name
-        ).get(server_name)
-        effective_config = self._resolve_server_config(
-            server_config,
-            existing_state,
-        )
-        attach_options = options
-        if (
-            existing_state is not None
-            and existing_state.attached
-            and existing_state.server_config != effective_config
-        ):
-            attach_options = replace(options or MCPAttachOptions(), force_reconnect=True)
-        result = await self._attach_server_to_agent(
-            instance,
-            agent_name=agent_name,
-            server_name=server_name,
-            server_config=effective_config,
-            options=attach_options,
-        )
-        logger.info(
-            "ACP session MCP server attached",
-            name="acp_session_mcp_server_attached",
-            agent_name=agent_name,
-            server_name=server_name,
-            transport=result.transport,
-            already_attached=result.already_attached,
-            tools_total=result.tools_total,
-            prompts_total=result.prompts_total,
-        )
-        self._set_agent_overlay_state(
-            session_state,
-            agent_name=agent_name,
-            server_name=server_name,
-            server_config=effective_config,
-            attached=True,
-        )
-        return result
-
-    async def detach_session_mcp_server(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        instance = session_state.instance
-        existing_state = self._effective_session_mcp_servers_for_agent(
-            session_state, agent_name
-        ).get(server_name)
-        result = await self._detach_server_from_agent(
-            instance,
-            agent_name=agent_name,
-            server_name=server_name,
-        )
-        self._set_agent_overlay_state(
-            session_state,
-            agent_name=agent_name,
-            server_name=server_name,
-            server_config=self._resolve_server_config(None, existing_state),
-            attached=False,
-        )
-        return result
-
-    async def list_attached_mcp_servers(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-    ) -> list[str]:
-        manager = self._require_runtime_mcp_manager(session_state.instance)
-        return await manager.list_attached_mcp_servers(agent_name)
-
-    async def list_configured_detached_mcp_servers(
-        self,
-        session_state: ACPSessionState,
-        *,
-        agent_name: str,
-    ) -> list[str]:
-        manager = self._require_runtime_mcp_manager(session_state.instance)
-        configured = set(await manager.list_configured_detached_mcp_servers(agent_name))
-        configured.update(
-            server_name
-            for server_name, server_state in self._effective_session_mcp_servers_for_agent(
-                session_state,
-                agent_name,
-            ).items()
-            if not server_state.attached and server_state.server_config is not None
-        )
-        return sorted(configured)
 
     def build_session_modes(
         self, instance: AgentInstance, session_state: ACPSessionState | None = None
@@ -1190,11 +1081,7 @@ class ACPServerSessionRuntime:
                 session_state = initialization.session_state
                 instance = initialization.instance
                 for agent_name, server_name in initialization.removed_session_mcp_servers:
-                    await self._detach_server_from_agent(
-                        instance,
-                        agent_name=agent_name,
-                        server_name=server_name,
-                    )
+                    await instance.app.mcp_runtime.detach(agent_name, server_name)
                 await self._apply_session_mcp_overlay(
                     session_state,
                     instance,

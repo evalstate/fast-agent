@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from fast_agent.agents.agent_types import AgentConfig, AgentType
+from fast_agent.agents.mcp_agent import McpAgent
+from fast_agent.config import Settings
 from fast_agent.core.agent_app import AgentApp, AgentRefreshResult
 from fast_agent.core.fastagent import (
     AgentInstance,
@@ -19,7 +21,7 @@ from fast_agent.core.fastagent import (
     RunSettings,
 )
 from fast_agent.core.server_runtime import ServerRuntimeContext, run_mcp_server
-from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
+from fast_agent.mcp.mcp_aggregator import MCPAttachResult
 from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
 from fast_agent.tools.execution_environment import (
     ShellExecution,
@@ -29,12 +31,15 @@ from fast_agent.tools.execution_environment import (
     ShellExecutionResult,
     ShellRuntimeInfo,
 )
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fast_agent.config import MCPServerSettings
     from fast_agent.core.fastagent import RuntimeCallbacks
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol, LLMFactoryProtocol
+    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
     from fast_agent.mcp.server.harness_app_server import HarnessMCPAppRuntimeOptions
 
 
@@ -407,127 +412,36 @@ async def test_refresh_finalizes_partial_rebuild_before_session_hydration(
 
 
 @pytest.mark.asyncio
-async def test_runtime_callback_instances_inherit_mcp_runtime_callbacks(
+async def test_runtime_instance_mcp_management_is_isolated_from_primary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    config = Settings()
+    monkeypatch.setattr(FastAgent, "_load_instance_settings", lambda self: config)
+    monkeypatch.setattr("fast_agent.core.managed_runtime.config.get_settings", lambda: config)
     fast = FastAgent("TestAgent", parse_cli_args=False)
-    agent = cast("AgentProtocol", _Agent("main"))
-    wrapper = AgentApp({"main": agent})
-    state = ManagedRunState(
-        runtime=RunRuntime(
-            model_factory_func=_unused_model_factory,
-            global_prompt_context=None,
-            is_acp_server_mode=True,
-            no_home_mode=False,
-            managed_instances=[],
-            instance_lock=asyncio.Lock(),
-            shell_environment=_FakeShellEnvironment(),
-        ),
-        primary_instance=AgentInstance(wrapper, {"main": agent}),
-        wrapper=wrapper,
-        active_agents={"main": agent},
-    )
-    settings = RunSettings(
-        quiet_mode=True,
-        cli_model_override=None,
-        no_home_mode=False,
-        server_mode=True,
-        transport="acp",
-        is_acp_server_mode=True,
-        reload_enabled=False,
-    )
+    runtime = _run_runtime()
+    primary_agent = McpAgent(AgentConfig("main", servers=["primary-docs"]))
+    session_agent = McpAgent(AgentConfig("main", servers=["session-docs"]))
+    agents = iter((primary_agent, session_agent))
 
-    created_instance = AgentInstance(AgentApp({"main": agent}), {"main": agent})
-
-    async def fake_instantiate(runtime: RunRuntime) -> AgentInstance:
-        del runtime
-        return created_instance
-
-    attach_calls: list[tuple[str, str]] = []
+    async def fake_create_agents(*args: object, **kwargs: object) -> dict[str, AgentProtocol]:
+        return {"main": next(agents)}
 
     async def fake_attach(
-        active_agents: dict[str, object],
-        agent_name: str,
+        *,
         server_name: str,
-        server_config=None,
-        options=None,
+        server_config: MCPServerSettings | None = None,
+        options: MCPAttachOptions | None = None,
     ) -> MCPAttachResult:
-        del active_agents, server_config, options
-        attach_calls.append((agent_name, server_name))
-        return MCPAttachResult(
-            server_name=server_name,
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=[],
-            prompts_added=[],
-            warnings=[],
-        )
+        seed_attachment(session_agent.aggregator, server_name, server_config)
+        return MCPAttachResult(server_name, "stdio", True, False, [], [], [])
 
-    async def fake_detach(
-        active_agents: dict[str, object],
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        del active_agents, agent_name
-        return MCPDetachResult(
-            server_name=server_name,
-            detached=True,
-            tools_removed=[],
-            prompts_removed=[],
-        )
-
-    async def fake_list_attached(active_agents: dict[str, object], agent_name: str) -> list[str]:
-        del active_agents, agent_name
-        return ["demo"]
-
-    async def fake_list_configured(active_agents: dict[str, object], agent_name: str) -> list[str]:
-        del active_agents, agent_name
-        return ["docs"]
-
-    monkeypatch.setattr(fast, "_instantiate_agent_instance", fake_instantiate)
-    monkeypatch.setattr(fast, "_attach_mcp_server_and_refresh", fake_attach)
-    monkeypatch.setattr(fast, "_detach_mcp_server_and_refresh", fake_detach)
-    monkeypatch.setattr(fast, "_list_attached_mcp_servers", fake_list_attached)
     monkeypatch.setattr(
-        fast,
-        "_list_configured_detached_mcp_servers",
-        fake_list_configured,
+        "fast_agent.core.managed_runtime.create_agents_in_dependency_order", fake_create_agents
     )
-
-    callbacks = fast._build_runtime_callbacks(state, settings)
-    instance = await callbacks.create_instance()
-
-    assert await instance.app.list_attached_mcp_servers("main") == ["demo"]
-    assert await instance.app.list_configured_detached_mcp_servers("main") == ["docs"]
-    attach_result = await instance.app.attach_mcp_server("main", "runtime-demo")
-
-    assert attach_result.server_name == "runtime-demo"
-    assert attach_calls == [("main", "runtime-demo")]
-
-
-@pytest.mark.asyncio
-async def test_runtime_mcp_callbacks_bind_to_instance_agents_not_primary_state(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fast = FastAgent("TestAgent", parse_cli_args=False)
-    primary_agent = cast("AgentProtocol", _Agent("primary"))
-    session_agent = cast("AgentProtocol", _Agent("session"))
-    wrapper = AgentApp({"main": primary_agent})
-    state = ManagedRunState(
-        runtime=RunRuntime(
-            model_factory_func=_unused_model_factory,
-            global_prompt_context=None,
-            is_acp_server_mode=True,
-            no_home_mode=False,
-            managed_instances=[],
-            instance_lock=asyncio.Lock(),
-            shell_environment=_FakeShellEnvironment(),
-        ),
-        primary_instance=AgentInstance(wrapper, {"main": primary_agent}),
-        wrapper=wrapper,
-        active_agents={"main": primary_agent},
-    )
+    monkeypatch.setattr(session_agent, "attach_mcp_server", fake_attach)
+    primary = await fast._instantiate_agent_instance(runtime)
+    state = ManagedRunState(runtime, primary, primary.app, primary.agents)
     settings = RunSettings(
         quiet_mode=True,
         cli_model_override=None,
@@ -538,42 +452,13 @@ async def test_runtime_mcp_callbacks_bind_to_instance_agents_not_primary_state(
         reload_enabled=False,
     )
 
-    created_instance = AgentInstance(AgentApp({"main": session_agent}), {"main": session_agent})
+    instance = await fast._build_runtime_callbacks(state, settings).create_instance()
 
-    async def fake_instantiate(runtime: RunRuntime) -> AgentInstance:
-        del runtime
-        return created_instance
-
-    async def fake_attach(
-        active_agents: dict[str, object],
-        agent_name: str,
-        server_name: str,
-        server_config=None,
-        options=None,
-    ) -> MCPAttachResult:
-        del server_config, options
-        assert active_agents is not state.active_agents
-        assert active_agents["main"] is session_agent
-        assert active_agents["main"] is not primary_agent
-        assert agent_name == "main"
-        return MCPAttachResult(
-            server_name=server_name,
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=[],
-            prompts_added=[],
-            warnings=[],
-        )
-
-    monkeypatch.setattr(fast, "_instantiate_agent_instance", fake_instantiate)
-    monkeypatch.setattr(fast, "_attach_mcp_server_and_refresh", fake_attach)
-
-    callbacks = fast._build_runtime_callbacks(state, settings)
-    instance = await callbacks.create_instance()
-    result = await instance.app.attach_mcp_server("main", "runtime-demo")
-
-    assert result.server_name == "runtime-demo"
+    assert await primary.app.list_configured_detached_mcp_servers("main") == ["primary-docs"]
+    assert await instance.app.list_configured_detached_mcp_servers("main") == ["session-docs"]
+    assert (await instance.app.attach_mcp_server("main", "runtime-demo")).attached
+    assert await instance.app.list_attached_mcp_servers("main") == ["runtime-demo"]
+    assert await primary.app.list_attached_mcp_servers("main") == []
 
 
 @pytest.mark.asyncio
