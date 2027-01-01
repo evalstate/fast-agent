@@ -229,7 +229,7 @@ def _terminal_output_byte_limit(arguments: dict[str, Any], default_limit: int) -
         or output_byte_limit <= 0
     ):
         return default_limit
-    return output_byte_limit
+    return min(output_byte_limit, default_limit)
 
 
 class ACPTerminalRuntime:
