@@ -12,17 +12,18 @@ from pathlib import Path
 from typing import Any, Never, cast
 
 from acp import (
-    Agent as ACPAgent,
-)
-from acp import (
-    Client as ACPClient,
-)
-from acp import (
+    PROTOCOL_VERSION,
     InitializeResponse,
     NewSessionResponse,
     PromptResponse,
     SetSessionModeResponse,
     run_agent,
+)
+from acp import (
+    Agent as ACPAgent,
+)
+from acp import (
+    Client as ACPClient,
 )
 from acp.exceptions import RequestError
 from acp.schema import (
@@ -267,9 +268,6 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
         Negotiates protocol version and advertises capabilities.
         """
         try:
-            # Store protocol version
-            self._protocol_version = protocol_version
-
             # Store client info
             if client_info:
                 self._client_info = {
@@ -368,7 +366,8 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             ]
 
             response = InitializeResponse(
-                protocol_version=protocol_version,  # Echo back the client's version
+                # We implement a single ACP version, even when the client requests a newer one.
+                protocol_version=PROTOCOL_VERSION,
                 agent_capabilities=agent_capabilities,
                 agent_info=agent_info,
                 auth_methods=auth_methods,
@@ -380,6 +379,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                 protocol_version=response.protocol_version,
             )
 
+            self._protocol_version = response.protocol_version
             self._initialized = True
             return response
         except Exception as e:
