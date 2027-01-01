@@ -160,12 +160,18 @@ async def test_history_webclear_missing_agent_reports_missing_agent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_history_load_resolves_relative_file_from_session_cwd(
+@pytest.mark.parametrize("filename", ["saved.jsonl", "~/saved.jsonl"])
+async def test_history_load_resolves_session_and_home_paths(
+    filename: str,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     captured: list[str | None] = []
-    history_file = tmp_path / "saved.jsonl"
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    history_file = (home if filename.startswith("~") else tmp_path) / "saved.jsonl"
     history_file.write_text("[]")
 
     async def fake_load(_ctx: object, **kwargs: object) -> CommandOutcome:
@@ -177,7 +183,7 @@ async def test_history_load_resolves_relative_file_from_session_cwd(
     monkeypatch.setattr(history_slash_handlers.history_handlers, "handle_history_load", fake_load)
 
     handler = cast("SlashCommandHandler", _HistoryLoadHandler(session_cwd=tmp_path))
-    output = await history_slash_handlers.handle_load(handler, "saved.jsonl")
+    output = await history_slash_handlers.handle_load(handler, filename)
 
     assert output == "loaded"
     assert captured == [str(history_file)]
