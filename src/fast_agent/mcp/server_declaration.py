@@ -128,6 +128,20 @@ class MCPServerDeclaration(BaseModel):
             source.pop("name", None)
         return _redact_mapping(source) if redact else source
 
+    def server_input(self, *, source_path: str) -> dict[str, Any]:
+        """Expand shorthand while retaining the original declaration for source views."""
+        source = self.source_view(redact=False, include_name=True)
+        target = source.pop("target", None)
+        if target is None:
+            return source
+
+        from fast_agent.mcp.connect_targets import normalize_connect_config_target
+
+        parsed = normalize_connect_config_target(
+            target=target, server_name=self.name, source_path=f"{source_path}.target"
+        )
+        return parsed.target.server_fields() | source
+
     def materialize(
         self,
         *,
@@ -135,30 +149,10 @@ class MCPServerDeclaration(BaseModel):
         defaults: dict[str, Any] | None = None,
     ) -> "MCPServerSettings":
         from fast_agent.config import MCPServerSettings
-        from fast_agent.mcp.connect_targets import resolve_target_entry
 
-        source = self.model_dump(mode="python", exclude_none=True, exclude_unset=True)
-        source_fields = set(source)
-        target = source.pop("target", None)
-        name = self.name
-        if target is not None:
-            resolved = resolve_target_entry(
-                target=target,
-                default_name=name,
-                overrides=source,
-                source_path=f"{source_path}.target",
-            )
-            settings = resolved.settings
-        else:
-            settings = MCPServerSettings.model_validate(source)
-
-        if defaults:
-            updates = {
-                field: value for field, value in defaults.items() if field not in source_fields
-            }
-            if updates:
-                settings = settings.model_copy(update=updates)
-        return settings
+        return MCPServerSettings.model_validate(
+            (defaults or {}) | self.server_input(source_path=source_path)
+        )
 
 
 def effective_server_view(settings: Any, *, redact: bool = True) -> dict[str, Any]:

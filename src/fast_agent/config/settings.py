@@ -18,7 +18,7 @@ from fast_agent.tools.environment_config import EnvironmentSpec
 from ._validation import _normalize_provider_section_aliases
 from .discovery import DiscoverySettings
 from .logging import LoggerSettings, OpenTelemetrySettings, TUISettings
-from .mcp import MCPSettings, _migrate_legacy_mcp_settings_values
+from .mcp import MCPServerSettings, MCPSettings, _migrate_legacy_mcp_settings_values
 from .providers import (
     AnthropicSettings,
     AzureSettings,
@@ -426,13 +426,17 @@ class Settings(BaseSettings):
         if isinstance(generic, GenericSettings) and generic.image_policy_only:
             values["generic"] = generic.model_dump(exclude_unset=True)
         raw_mcp = values.get("mcp")
-        source_declarations = (
-            dict(raw_mcp.server_declarations) if isinstance(raw_mcp, MCPSettings) else None
-        )
         if isinstance(raw_mcp, MCPSettings):
-            migrated_values = _migrate_legacy_mcp_settings_values(values)
-            if isinstance(migrated_values, dict):
-                values = migrated_values
+            values = _migrate_legacy_mcp_settings_values(values)
+        elif isinstance(raw_mcp, dict) and isinstance(servers := raw_mcp.get("servers"), dict):
+            # Preserve omission of transport and inherited defaults on typed entries.
+            typed = {
+                key: server._settings_input(key)
+                for key, server in servers.items()
+                if isinstance(server, MCPServerSettings)
+            }
+            if typed:
+                values["mcp"] = {**raw_mcp, "servers": servers | typed}
         raw_logger = values.get("logger")
         nested_model_path_explicit = (
             "path" in raw_logger.model_fields_set
@@ -440,8 +444,8 @@ class Settings(BaseSettings):
             else None
         )
         super().__init__(**values)
-        if self.mcp is not None and source_declarations is not None:
-            self.mcp.server_declarations = source_declarations
+        if self.mcp is not None and isinstance(raw_mcp, MCPSettings):
+            self.mcp.server_declarations.update(raw_mcp.server_declarations)
         self._logger_path_explicit = (
             nested_model_path_explicit
             if nested_model_path_explicit is not None

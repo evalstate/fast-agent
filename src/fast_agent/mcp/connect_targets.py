@@ -7,13 +7,13 @@ import os
 import re
 import shutil
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import mslex
 
 from fast_agent.cli.commands.url_parser import generate_server_name as generate_url_server_name
-from fast_agent.cli.commands.url_parser import parse_server_url, parse_server_urls
+from fast_agent.cli.commands.url_parser import parse_server_url, split_url_list
 from fast_agent.commands.option_parsing import matches_option_token, read_option_token_value
 from fast_agent.utils.commandline import (
     CommandLineSyntax,
@@ -114,6 +114,21 @@ class NormalizedMcpTarget:
     args: tuple[str, ...]
     server_name: str | None
     input_url: str | None = None
+
+    def server_fields(self) -> dict[str, Any]:
+        """Expand a parsed target without constructing or validating a server yet."""
+        if self.mode == "url":
+            if not self.url:
+                raise ValueError("Connection target is required")
+            return {"name": infer_server_name(self), "transport": self.transport, "url": self.url}
+        if not self.command:
+            raise ValueError("Connection target is required")
+        return {
+            "name": infer_server_name(self),
+            "transport": "stdio",
+            "command": self.command,
+            "args": list(self.args),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,7 +505,7 @@ def _normalize_target_tokens(
     if mode == "url":
         if len(tokens) != 1:
             raise ValueError("URL connect targets do not accept extra arguments")
-        if len(parse_server_urls(tokens[0])) != 1:
+        if len(split_url_list(tokens[0])) != 1:
             raise ValueError("Singular MCP connect targets do not support multiple URLs")
         _generated_name, transport, parsed_url = parse_server_url(tokens[0])
         return NormalizedMcpTarget(
@@ -964,52 +979,12 @@ def build_server_config_from_target(
         if isinstance(target, str)
         else target
     )
-    effective_target = (
-        normalized_target
-        if server_name is None or normalized_target.server_name == server_name
-        else NormalizedMcpTarget(
-            mode=normalized_target.mode,
-            transport=normalized_target.transport,
-            url=normalized_target.url,
-            command=normalized_target.command,
-            args=normalized_target.args,
-            server_name=server_name,
-            input_url=normalized_target.input_url,
-        )
-    )
-
-    resolved_name = infer_server_name(effective_target)
-    payload: dict[str, Any] = {"name": resolved_name}
-
-    if effective_target.mode == "url":
-        url_value = effective_target.url
-        if not url_value:
-            raise ValueError("Connection target is required")
-        management = None
-        if overrides is not None:
-            raw_management = overrides.get("management")
-            if isinstance(raw_management, str):
-                management = strip_casefold(raw_management)
-        _generated_name, transport, parsed_url = parse_server_url(url_value)
-        payload.update(
-            {
-                "transport": transport,
-                "url": url_value if management == "provider" else parsed_url,
-            }
-        )
-        if auth_token is not None:
-            payload["access_token"] = auth_token
-    else:
-        if not effective_target.command:
-            raise ValueError("Connection target is required")
-        payload.update(
-            {
-                "transport": "stdio",
-                "command": effective_target.command,
-                "args": list(effective_target.args),
-            }
-        )
-
+    if server_name is not None and normalized_target.server_name != server_name:
+        normalized_target = replace(normalized_target, server_name=server_name)
+    payload = normalized_target.server_fields()
+    resolved_name = payload["name"]
+    if auth_token is not None and normalized_target.mode == "url":
+        payload["access_token"] = auth_token
     if overrides:
         payload.update(_normalized_config_overrides(overrides))
 
@@ -1026,22 +1001,9 @@ def resolve_target_entry(
     source_path: str,
 ) -> BuiltMcpServerConfig:
     normalized = normalize_connect_config_target(
-        target=target,
-        server_name=default_name,
-        transport=cast("str | None", overrides.get("transport")),
-        url=cast("str | None", overrides.get("url")),
-        command=cast("str | None", overrides.get("command")),
-        args=cast("Sequence[str] | None", overrides.get("args")),
-        headers=cast("Mapping[str, str] | None", overrides.get("headers")),
-        auth=cast("Mapping[str, Any] | None", overrides.get("auth")),
-        reconnect_on_disconnect=cast("bool | None", overrides.get("reconnect_on_disconnect")),
-        source_path=source_path,
+        target=target, server_name=default_name, source_path=source_path
     )
-    return build_server_config_from_target(
-        normalized.target,
-        auth_token=None,
-        overrides=dict(overrides),
-    )
+    return build_server_config_from_target(normalized.target, overrides=overrides)
 
 
 __all__ = [
