@@ -1,4 +1,5 @@
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -14,6 +15,7 @@ from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
 from fast_agent.tools.codex_web_search import SEARCH_SESSION_META, search_session_id
 from fast_agent.tools.web_search import SearchCommands, SearchResponse, WebSearchError
 
@@ -61,6 +63,20 @@ async def test_dynamic_availability_without_shell() -> None:
     # Without `lite=on`, Lite-capable models use hosted search instead of `web_run`.
     agent._llm = CodexResponsesLLM(model="gpt-6-astra", web_search=True)
     assert "web_run" not in {tool.name for tool in (await agent.list_tools()).tools}
+
+
+@pytest.mark.asyncio
+async def test_web_search_uses_only_its_own_permission_prompt() -> None:
+    agent = agent_with(SearchSimulator())
+    handler = AsyncMock()
+    handler.check_permission.return_value = ToolPermissionResult.allow()
+    agent.aggregator.set_permission_handler(handler)
+
+    result = await agent.call_tool("web_run", {"search_query": [{"q": "example"}]})
+
+    assert not result.is_error
+    handler.check_permission.assert_awaited_once()
+    assert handler.check_permission.await_args.kwargs["server_name"] == "web"
 
 
 @pytest.mark.asyncio

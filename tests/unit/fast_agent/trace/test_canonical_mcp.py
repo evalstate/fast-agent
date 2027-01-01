@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -23,9 +22,10 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.unit, pytest.mark.asyncio]
 
 
-@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("remote_allowed", [True, False])
+@pytest.mark.parametrize("local_allowed", [True, False])
 async def test_mcp_alias_requires_permitted_remote_dispatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allowed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remote_allowed: bool, local_allowed: bool
 ) -> None:
     def svc__shell() -> str:
         return "local"
@@ -33,28 +33,29 @@ async def test_mcp_alias_requires_permitted_remote_dispatch(
     def search_tools() -> str:
         return "not discovery"
 
+    async def check_permission(*, server_name: str, **_: object) -> ToolPermissionResult:
+        permissions = {"svc": remote_allowed, "local": local_allowed}
+        return ToolPermissionResult(allowed=permissions[server_name])
+
     agent = _agent(McpAgent, svc__shell, search_tools)
     assert isinstance(agent, McpAgent)
     _discover(agent._aggregator, "svc", ["exec_sandbox"])
     calls = _record_server_calls(agent._aggregator, monkeypatch)
-    monkeypatch.setattr(
-        agent._aggregator._permission_handler,
-        "check_permission",
-        AsyncMock(return_value=ToolPermissionResult(allowed=allowed)),
-    )
+    monkeypatch.setattr(agent.aggregator.permission_handler, "check_permission", check_permission)
     request = _request(remote="exec_sandbox", local="svc__shell", search="search_tools")
     output = tmp_path / "alias.atif.jsonl"
     async with _turn(agent, request, output):
         result = await agent.run_tools(request)
 
     assert result.tool_results
-    assert result.tool_results["remote"].is_error is not allowed
-    assert not any(result.tool_results[cid].is_error for cid in ("local", "search"))
-    assert calls == ([("svc", "exec_sandbox")] if allowed else [])
+    assert result.tool_results["remote"].is_error is not remote_allowed
+    for cid in ("local", "search"):
+        assert result.tool_results[cid].is_error is not local_allowed
+    assert calls == ([("svc", "exec_sandbox")] if remote_allowed else [])
     rows = [json.loads(line) for line in output.read_bytes().splitlines()]
     [actions] = [r["step"]["actions"] for r in rows if r["type"] == "step"]
     labels = {a["name"]: a["canonical"] for a in actions if "canonical" in a}
-    if allowed:
+    if remote_allowed:
         assert labels == {
             "exec_sandbox": {
                 "type": "mcp_tool",

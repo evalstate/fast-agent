@@ -25,8 +25,10 @@ from mcp_types import (
     METHOD_NOT_FOUND,
     BlobResourceContents,
     EmbeddedResource,
+    EmptyResult,
     JSONRPCRequest,
     JSONRPCResponse,
+    PingRequest,
     PromptReference,
     ServerCapabilities,
     TextContent,
@@ -505,8 +507,13 @@ def _operations() -> list[object]:
 
 @pytest.mark.asyncio
 async def test_legacy_ping_bypasses_deprecated_client_wrapper() -> None:
+    calls: list[tuple[object, object, float | None]] = []
+
     class FakeSession:
-        async def send_ping(self):
+        async def send_request(
+            self, request: object, result_type: object, *, request_read_timeout_seconds=None
+        ):
+            calls.append((request, result_type, request_read_timeout_seconds))
             return "pong"
 
     class FakeClient:
@@ -525,10 +532,15 @@ async def test_legacy_ping_bypasses_deprecated_client_wrapper() -> None:
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        result = await connection.ping()
+        result = await connection.ping(read_timeout_seconds=0.5)
 
     assert result == "pong"
     assert caught == []
+    assert len(calls) == 1
+    request, result_type, timeout = calls[0]
+    assert isinstance(request, PingRequest)
+    assert result_type is EmptyResult
+    assert timeout == 0.5
 
 
 @pytest.mark.asyncio
@@ -1439,3 +1451,34 @@ async def test_annotated_poll_keeps_sdk_read_timeout() -> None:
         await connection.list_events()
         with anyio.fail_after(3), pytest.raises(RequestTimeoutError):
             await connection.poll_events("incident.created", {"region": "us-west1"})
+
+
+@pytest.mark.asyncio
+async def test_ping_forwards_read_timeout_through_sdk() -> None:
+    class StalledPingServer(LegacyOnlyStreamableHTTPSimulator):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ping_requested = Event()
+
+        async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+            if request.method == "POST":
+                payload = json.loads(request.content)
+                assert isinstance(payload, dict)
+                if payload.get("method") == "ping":
+                    self.ping_requested.set()
+                    await sleep_forever()
+                if payload.get("method") == "notifications/cancelled":
+                    return httpx2.Response(202)
+            return await super().__call__(request)
+
+    simulator = StalledPingServer()
+    callbacks = MCPClientCallbackRuntime(server_name="test-server", server_config=None)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(simulator)) as http_client:
+        transport = streamable_http_client("https://example.test/mcp", http_client=http_client)
+        async with MCPClientConnection(
+            transport, callbacks, protocol_mode="legacy", cache=False
+        ) as connection:
+            with anyio.fail_after(3), pytest.raises(RequestTimeoutError):
+                await connection.ping(read_timeout_seconds=0.05)
+
+    assert simulator.ping_requested.is_set()
