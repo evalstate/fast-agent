@@ -260,8 +260,7 @@ async def test_stream_execution_contract(outcome: str):
         assert stream._entered and stream._exited
         assert iterator_closed.is_set()
         if outcome == "api_error":
-            assert any(
-                call.args == ("Streaming APIError during Anthropic completion",)
-                and call.kwargs.get("exc_info") is failure
-                for call in log_error.call_args_list
-            )
+            log_error.assert_called()
+            for call in log_error.call_args_list:
+                assert call.args == ("Streaming APIError during Anthropic completion",)
+                assert call.kwargs == {"data": {"error_type": "APIError", "status": None}}
