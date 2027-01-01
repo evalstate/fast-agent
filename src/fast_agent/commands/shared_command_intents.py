@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -534,6 +535,14 @@ def parse_session_command_intent(remainder: str) -> SessionCommandIntent:
     stripped = strip_to_none(remainder)
     if stripped is None:
         return SessionCommandIntent(action="help")
+
+    action, title = split_action_arguments(stripped)
+    subcmd = normalize_action_token(action)
+    if subcmd in {"title", "new", "pin", "fork"} and "'" in title:
+        # Only treat apostrophes between word characters as literal title text.
+        unquoted = re.sub(r"(?<=\w)'(?=\w)", "", title)
+        if "'" not in unquoted and '"' not in title and "\\" not in title:
+            return _parse_session_subcommand_intent(subcmd=subcmd, argument=title)
 
     try:
         tokens = split_commandline(stripped, syntax="posix")
