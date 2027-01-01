@@ -1043,7 +1043,11 @@ async def test_cache_controls_preserve_registry_identity(
         await agent.detach_mcp_server(other_key)
         with pytest.raises(ValueError, match="not attached"):
             await clear.effect()
-        remaining = (await agent.get_local_server_status())["docs"]
+        # The detached definition still shares the inventory's namespace.
+        statuses = await agent.get_local_server_status()
+        assert list(statuses) == ["docs [internal]"]
+        remaining = statuses["docs [internal]"]
+        assert remaining.server_key == "internal"
         assert remaining.tool_cache and remaining.tool_cache.persisted
 
 
