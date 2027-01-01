@@ -181,8 +181,8 @@ class TranscriptTurnReconciler:
         page: TranscriptPage,
         *,
         first_turn_model_label: str | None,
-    ) -> bool:
-        """Mount missing rows. Return whether a cold page still needs its older prefix."""
+    ) -> TranscriptTurnContainer | None:
+        """Mount missing rows. Return the tail to paint before backfilling a cold page."""
         self._page = page
         disclosure = page.disclosure
         pending: list[TranscriptTurnContainer] = []
@@ -240,4 +240,6 @@ class TranscriptTurnReconciler:
                 self._sealed_synced_turn_ids.add(turn.turn_id)
             else:
                 self._sealed_synced_turn_ids.discard(turn.turn_id)
-        return len(turns) < len(page.turns)
+        if len(turns) < len(page.turns):
+            return self._containers[turns[-1].turn_id]
+        return None

@@ -1755,12 +1755,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             else:
                 existing_notice.refresh_from_item(notice, disclosure=self.disclosure)
 
-        if self._turn_reconciler.sync_turns(
+        tail = self._turn_reconciler.sync_turns(
             scroll,
             page,
             first_turn_model_label=self.store.world.model,
-        ):
-            self.call_after_refresh(self._flush_store_sync)
+        )
+        if tail is not None:
+            # The app can refresh while the new turn is still mounting its children.
+            # Queue on the turn itself so its answer gets a frame before backfill.
+            tail.call_after_refresh(self._flush_store_sync)
 
         if self._sticky_bottom:
             scroll.anchor()
