@@ -49,6 +49,7 @@ from fast_agent.skills.provenance import (
     write_installed_skill_source,
 )
 from fast_agent.skills.registry import SkillManifest, format_skills_for_prompt
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -179,8 +180,7 @@ async def test_mcp_skills_delivery_lifecycle_cache_refresh_retract_and_compactio
 
     try:
         agent.aggregator.initialized = True
-        agent.aggregator.server_names = ["hf"]
-        agent.aggregator._attached_server_names = ["hf"]
+        seed_attachment(agent.aggregator, "hf")
         agent.aggregator._capabilities_cache = {"hf": _skills_caps(directory_read=True)}
         agent.aggregator._mcp_skill_registries = dict(current_registries)
         agent.aggregator._scan_mcp_skill_registry = fake_scan  # type: ignore[method-assign]
@@ -242,8 +242,7 @@ async def test_mcp_skills_delivery_lifecycle_cache_refresh_retract_and_compactio
         assert 'name="spaces"' in turn4_blocks[0].text
 
         # Disconnect last skills server -> emits one retraction block, then stays silent
-        agent.aggregator.server_names = []
-        agent.aggregator._attached_server_names = []
+        agent.aggregator._servers.detach("hf")
         agent.aggregator._capabilities_cache = {}
         agent.aggregator._mcp_skill_registries = {}
         agent.aggregator.mcp_skills.clear_server("hf")
@@ -428,8 +427,8 @@ async def test_zero_tool_skill_only_server_in_ptc_tool_sources_roster(
     agent._llm = llm
     try:
         agent.aggregator.initialized = True
-        agent.aggregator.server_names = ["skills_only", "big"]
-        agent.aggregator._attached_server_names = ["skills_only", "big"]
+        seed_attachment(agent.aggregator, "skills_only")
+        seed_attachment(agent.aggregator, "big")
         agent.aggregator._capabilities_cache = {
             "skills_only": _skills_caps(),
             "big": ServerCapabilities(),
@@ -491,8 +490,7 @@ async def test_clear_resets_active_mcp_skill_windows() -> None:
     )
     try:
         agent.aggregator.initialized = True
-        agent.aggregator.server_names = ["alpha"]
-        agent.aggregator._attached_server_names = ["alpha"]
+        seed_attachment(agent.aggregator, "alpha")
         agent.aggregator._capabilities_cache = {"alpha": _skills_caps()}
         agent.aggregator._mcp_skill_registries = {
             "alpha": McpSkillRegistry(

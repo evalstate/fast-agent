@@ -2334,7 +2334,7 @@ def render_inspector_lines(
             for srv in world.mcp_servers.values():
                 if srv.state in ("connected", "on-demand"):
                     glyph, s_style = g.done_dot, muted
-                elif srv.state in ("disconnected", "auth_expired"):
+                elif srv.unavailable:
                     glyph, s_style = g.fail, fail
                 else:
                     glyph, s_style = g.running, warn

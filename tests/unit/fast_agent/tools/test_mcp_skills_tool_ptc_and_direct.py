@@ -41,6 +41,7 @@ from fast_agent.mcp.skills_extension import (
 )
 from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
+from tests.support.mcp_lifecycle import seed_attachment
 
 pytest.importorskip("pydantic_monty")
 
@@ -142,8 +143,8 @@ def _wire_fake_skill_servers(
 ) -> None:
     """Attach fake skill servers directly onto an MCPAggregator without network I/O."""
     aggregator.initialized = True
-    aggregator.server_names = list(servers.keys())
-    aggregator._attached_server_names = list(servers.keys())
+    for name, cfg in servers.items():
+        seed_attachment(aggregator, name, cfg.get("config"))
     aggregator._capabilities_cache = {
         name: cfg["caps"] for name, cfg in servers.items() if cfg.get("caps") is not None
     }
@@ -537,13 +538,11 @@ async def test_policy_knobs_agent_server_and_static_only() -> None:
         context=Context(config=server_off_settings, ptc_enabled=False),
     )
     try:
-        agent_srv_off.aggregator._attachment_configs["srv"] = MCPServerSettings(
-            name="srv", skills=False
-        )
         _wire_fake_skill_servers(
             agent_srv_off.aggregator,
             servers={
                 "srv": {
+                    "config": MCPServerSettings(name="srv", skills=False),
                     "caps": _skills_caps(),
                     "registry": registry,
                     "entries": all_entries,
@@ -566,13 +565,11 @@ async def test_policy_knobs_agent_server_and_static_only() -> None:
         ),
     )
     try:
-        agent_static.aggregator._attachment_configs["srv"] = MCPServerSettings(
-            name="srv", skills="static_only"
-        )
         _wire_fake_skill_servers(
             agent_static.aggregator,
             servers={
                 "srv": {
+                    "config": MCPServerSettings(name="srv", skills="static_only"),
                     "caps": _skills_caps(),
                     "registry": registry,
                     "entries": all_entries,

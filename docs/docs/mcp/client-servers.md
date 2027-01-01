@@ -41,16 +41,57 @@ fast-agent \
 
 `--mcp-protocol` applies to every startup `--url`, `--npx`, `--uvx`, and
 `--stdio` target. One `--auth` value applies to every startup URL. Startup
-targets are all validated before connection; malformed or failed targets stop
-startup. During the compatibility window, a URL missing `/mcp` or `/sse` is
+targets are validated before connection. Malformed targets stop startup.
+During the compatibility window, a URL missing `/mcp` or `/sse` is
 shown with its resolved `/mcp` URL and a deprecation notice.
 
-Connection failures use the same structured report at startup, in the terminal,
-and over ACP. The report names the server, failure stage, redacted target,
-details, and next action. URL user information, query values, fragments, and
-common credential fields are redacted. If explicit bearer credentials are
-rejected, fast-agent tells you to replace them; it does not silently switch to
-OAuth.
+Stdio servers (`--uvx`, `--npx`, `--stdio` and configured local commands)
+get **15 seconds per server** to launch and complete the MCP handshake.
+After five seconds the live status bar shows each slow server’s elapsed time
+and current activity. Download, installation and build labels come from
+recognised launcher output. If the launcher is silent, the bar shows the
+MCP request awaiting a response instead. Activity does not reset the timeout.
+
+![Two local test servers downloading dependencies and waiting for MCP discovery in parallel.](pics/stdio-startup-parallel.png)
+
+For a longer cold start, launch fast-agent without that server and connect
+from the prompt, putting `--timeout` **before** the target:
+
+```text
+/mcp connect --timeout 30 uvx croncierge
+```
+
+The top-level CLI `--timeout` limits one-shot runs, not MCP startup.
+
+## If a server fails to start
+
+In an interactive terminal, fast-agent shows a warning and opens the prompt
+with the servers that connected. Even if none connect, you can still chat.
+A failed server contributes no tools until it connects.
+
+![The MCP inspector shows one connected server and one failed launch.](pics/stdio-startup-list.png)
+
+1. Open `/mcp` and select the failed server. Press **Enter** to inspect the
+   error, including up to 12 recent lines of stderr for stdio servers.
+2. Fix the cause and press **r** to retry just that server. You can also
+   run `/mcp reconnect <name>` at the prompt.
+3. On success, the server’s tools become available in the same session.
+   If the retry fails, the inspector shows the new error. Opening or
+   refreshing the inspector does not retry the launch.
+
+To dismiss a failure instead, press **d** or run `/mcp disconnect <name>`.
+This leaves configured servers available for `/mcp attach`. For a runtime
+server, disconnect releases its name so you can reconnect with a corrected
+target, unless another agent still uses the same definition.
+
+Non-interactive runs, including `--message` and server mode, still report
+the failure and exit with a nonzero status.
+
+## Authentication and diagnostics
+
+Connection diagnostics redact URL user information, query values, fragments,
+and common credential fields. If explicit bearer credentials are rejected,
+fast-agent tells you to replace them; it does not silently switch to OAuth.
 
 A Streamable HTTP server may allow anonymous discovery and challenge only
 protected operations. In automatic mode, fast-agent can sign in when an
@@ -64,6 +105,8 @@ When supported, fast-agent shows a device code and an approval link for
 the same request. Otherwise, it opens a browser sign-in prompt with a
 loopback callback. See [Sign in during a tool call](mcp-oauth.md#sign-in-during-a-tool-call)
 for screenshots and how to choose the callback flow.
+
+## Server configuration
 
 MCP Servers are configured in the `fast-agent.yaml` file. Secrets can be kept in `fast-agent.secrets.yaml`, which follows the same format (**fast-agent** merges the contents of the two files).
 
@@ -194,8 +237,8 @@ not accept this setting.
 - `/mcp attach <name>` attaches the named configured registry entry.
 - `/mcp connect <target>` connects an ad-hoc target.
 - `/connect <name|target>` attaches a configured name or connects an ad-hoc target.
-- `/mcp disconnect <name>` detaches a server.
-- `/mcp reconnect <name>` reconnects the attached server using its existing target.
+- `/mcp disconnect <name>` detaches a server or dismisses a failed connection.
+- `/mcp reconnect <name>` reconnects an attached server or retries a failed connection.
 
 For cache actions, omit `[server]` to target all attached servers. The same
 actions remain available under `/tools cache`. If a name matches multiple

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import locale
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -87,3 +88,27 @@ def format_english_list(items: Sequence[str]) -> str:
     if len(items) == 1:
         return items[0]
     return f"{', '.join(items[:-1])}, and {items[-1]}"
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
+
+
+def strip_ansi(value: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", value)
+
+
+def sanitize_display_text(value: str, *, preserve_newlines: bool = True, tab_size: int = 4) -> str:
+    """Strip untrusted ANSI escapes, CR, C0, DEL, and C1 controls at payload boundaries."""
+    if not value:
+        return ""
+    cleaned = strip_ansi(value.replace("\r\n", "\n").replace("\r", "\n"))
+    if tab_size > 0 and "\t" in cleaned:
+        cleaned = cleaned.expandtabs(tab_size)
+    out: list[str] = []
+    for ch in cleaned:
+        code = ord(ch)
+        if ch == "\n":
+            out.append("\n" if preserve_newlines else " ")
+        elif code >= 0x20 and code != 0x7F and not (0x80 <= code <= 0x9F):
+            out.append(ch)
+    return "".join(out)

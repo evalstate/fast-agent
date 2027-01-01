@@ -9,6 +9,7 @@ from mcp_types import ServerCapabilities
 from fast_agent.context import Context
 from fast_agent.mcp.events_extension import EventHeaderMap, ListEventsResult, PollEventsResult
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
+from tests.support.mcp_lifecycle import seed_attachment
 
 
 class _BaseAggregator(MCPAggregator):
@@ -353,8 +354,7 @@ async def test_declared_events_pass_once_every_and_origin_and_aggregator_wake_he
         connection_persistence=False,
         context=Context(),
     )
-    aggregator._attached_server_names.append("demo")
-    aggregator._attachment_configs["demo"] = MCPServerSettings(
+    config = MCPServerSettings(
         name="demo",
         command="echo",
         events=[
@@ -367,6 +367,7 @@ async def test_declared_events_pass_once_every_and_origin_and_aggregator_wake_he
             )
         ],
     )
+    seed_attachment(aggregator, "demo", config)
     try:
         await aggregator.start_configured_events()
         [sub] = aggregator.events.subscriptions()
@@ -537,12 +538,12 @@ async def test_start_configured_events_survives_runtime_error_without_breaking_t
         connection_persistence=False,
         context=Context(),
     )
-    aggregator._attached_server_names = ["offline"]
-    aggregator._attachment_configs["offline"] = MCPServerSettings(
+    config = MCPServerSettings(
         name="offline",
         command="echo",
         events=[MCPEventSubscriptionSettings(name="job.status_changed")],
     )
+    seed_attachment(aggregator, "offline", config)
 
     await aggregator.start_configured_events()
     assert aggregator._configured_events_started is True
@@ -607,8 +608,7 @@ async def test_start_configured_events_preserves_restored_overrides_and_complete
         connection_persistence=False,
         context=Context(),
     )
-    aggregator._attached_server_names = ["jobs"]
-    aggregator._attachment_configs["jobs"] = MCPServerSettings(
+    config = MCPServerSettings(
         name="jobs",
         command="echo",
         events=[
@@ -616,6 +616,7 @@ async def test_start_configured_events_preserves_restored_overrides_and_complete
             MCPEventSubscriptionSettings(name="job.done", once=True),
         ],
     )
+    seed_attachment(aggregator, "jobs", config)
 
     try:
         # Simulate cold --resume hydrating persisted subscriptions before start_configured_events().
@@ -650,11 +651,16 @@ async def test_start_configured_events_preserves_restored_overrides_and_complete
 
 
 @pytest.mark.asyncio
-async def test_rollback_server_attachment_clear_existing_unsubscribes_events() -> None:
+async def test_failed_forced_reconnect_unsubscribes_events() -> None:
+    from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.events_extension import EventDescriptor
+    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
     from fast_agent.mcp_server_registry import ServerRegistry
 
     class _SubscribedAggregator(_BaseAggregator):
+        async def _discover_server_attachment(self, server_name: str, **kwargs: Any) -> Any:
+            raise RuntimeError("discovery failed")
+
         async def list_events(
             self, server_name: str, cursor: str | None = None
         ) -> ListEventsResult:
@@ -676,22 +682,25 @@ async def test_rollback_server_attachment_clear_existing_unsubscribes_events() -
             del server_name, name, arguments, cursor, max_age_ms, max_events
             return PollEventsResult(events=[], cursor="c1", next_poll_ms=60_000)
 
+    registry = ServerRegistry()
+    registry.register_central("jobs", MCPServerSettings(name="jobs", command="echo"))
     aggregator = _SubscribedAggregator(
         server_names=["jobs"],
         connection_persistence=False,
-        context=Context(server_registry=ServerRegistry()),
+        context=Context(server_registry=registry),
     )
-    aggregator._attached_server_names = ["jobs"]
+    seed_attachment(aggregator, "jobs")
 
     try:
         await aggregator.events.subscribe("jobs", "job.status_changed")
         assert len(aggregator.events.subscriptions()) == 1
         assert aggregator.events.cached_descriptors("jobs") is not None
 
-        await aggregator._rollback_server_attachment(
-            "jobs",
-            clear_existing=True,
-        )
+        with pytest.raises(RuntimeError, match="discovery failed"):
+            await aggregator.attach_server(
+                server_name="jobs",
+                options=MCPAttachOptions(force_reconnect=True),
+            )
 
         assert aggregator.events.subscriptions() == []
         assert aggregator.events.cached_descriptors("jobs") is None

@@ -910,7 +910,7 @@ async def _handle_live_mcp_status(
                         manager=prompt_provider,
                         agent_name=agent_name,
                         server_name=srv,
-                        attached_keys=getattr(agg, "attached_server_keys", None),
+                        selected=True,
                     )
                     for m in rec_out.messages:
                         txt = m.plain_text().strip()
@@ -1062,6 +1062,7 @@ async def _handle_live_mcp_status(
                     statuses,
                     refresh_status=read_status,
                     reconnect_server=_reconnect,
+                    read_startups=(lambda: store.world.stdio_startups) if store else None,
                     cache_action=_cache_action if agg is not None else None,
                     read_context=getattr(agent_obj, "cached_mcp_tool_context", None),
                     read_tools=_read_tools if has_surfaces else None,

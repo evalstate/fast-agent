@@ -104,8 +104,12 @@ class ServerInitializationError(FastAgentError):
         details: str = "",
         *,
         server_name: str | None = None,
+        stdio_stderr: str = "",
     ) -> None:
         self.server_name = server_name
+        self.stdio_stderr = stdio_stderr
+        if stdio_stderr:
+            details = f"{details}\n\n{stdio_stderr}" if details else stdio_stderr
         super().__init__(message, details)
 
 

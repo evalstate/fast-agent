@@ -30,6 +30,7 @@ async def evaluate_app_integrations_for_server(
     aggregator: "MCPAggregator",
     server_name: str,
     *,
+    tools: list["NamespacedTool"] | None = None,
     cache_mode: CacheMode = "use",
     log: Any = None,
 ) -> tuple[str, AppServerConfig]:
@@ -40,7 +41,7 @@ async def evaluate_app_integrations_for_server(
         aggregator,
         server_name,
         config,
-        aggregator._staged_discovery_tools.get(server_name),
+        tools,
         log=active_logger,
     )
 

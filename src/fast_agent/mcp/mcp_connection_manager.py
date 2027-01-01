@@ -295,6 +295,8 @@ class ServerConnection:
         text = line.strip()
         if text:
             self._stdio_stderr_lines.append(text)
+            if not self.is_initialized() and self._callback_runtime.stdio_startup is not None:
+                self._callback_runtime.stdio_startup.record_stderr(text)
 
     def recent_stdio_stderr_lines(self) -> tuple[str, ...]:
         return tuple(self._stdio_stderr_lines)
@@ -404,9 +406,7 @@ async def _watch_transport_closed(
         return
     logger.warning(f"{server_conn.server_name}: MCP server transport closed")
     server_conn._error_occurred = True
-    server_conn._error_message = _append_stdio_stderr_details(
-        server_conn, "Transport closed: the MCP server connection ended."
-    )
+    server_conn._error_message = "Transport closed: the MCP server connection ended."
     server_conn.request_shutdown()
 
 
@@ -442,19 +442,12 @@ def _format_stdio_startup_error(server_conn: ServerConnection, exc: OSError) -> 
     return "\n".join(lines)
 
 
-def _append_stdio_stderr_details(server_conn: ServerConnection, details: str) -> str:
-    if server_conn.server_config.transport != "stdio":
-        return details
-
+def _stdio_stderr_details(server_conn: ServerConnection) -> str:
     stderr_lines = server_conn.recent_stdio_stderr_lines()
     if not stderr_lines:
-        return details
-
+        return ""
     stderr_block = "\n".join(f"  {line}" for line in stderr_lines)
-    suffix = f"Recent stderr from stdio server:\n{stderr_block}"
-    if not details:
-        return suffix
-    return f"{details}\n\n{suffix}"
+    return f"Recent stderr from stdio server:\n{stderr_block}"
 
 
 def _is_stdio_startup_error(server_conn: ServerConnection, error_text: str) -> bool:
@@ -511,6 +504,10 @@ async def _run_server_lifecycle(server_conn: ServerConnection) -> None:
             ):
                 raise
         finally:
+            # The transport has now drained stderr, including a partial final line.
+            if server_conn.is_initialized() and server_conn._error_message:
+                if stderr := _stdio_stderr_details(server_conn):
+                    server_conn._error_message = f"{server_conn._error_message}\n\n{stderr}"
             server_conn.client = None
 
     except HTTPStatusError as http_exc:
@@ -1270,11 +1267,15 @@ class MCPConnectionManager(ContextDependent):
                     f"MCP Server: '{server_name}': {timeout_action} timed out after "
                     f"{startup_timeout_seconds:.1f}s (non-OAuth startup budget)"
                 ),
-                _append_stdio_stderr_details(
-                    server_conn,
-                    "Try increasing --timeout or verify server/network startup.",
+                (
+                    f"No MCP handshake completed within {startup_timeout_seconds:.1f}s. "
+                    "To change the limit, run `/mcp connect --timeout <seconds> <target>` "
+                    "from the fast-agent prompt."
+                    if server_conn.server_config.transport == "stdio"
+                    else "Try increasing --timeout or verify server/network startup."
                 ),
                 server_name=server_name,
+                stdio_stderr=_stdio_stderr_details(server_conn),
             ) from exc
 
         return server_conn
@@ -1457,8 +1458,9 @@ class MCPConnectionManager(ContextDependent):
         if _is_stdio_startup_error(server_conn, formatted_error):
             raise ServerInitializationError(
                 f"MCP Server: '{server_name}': Failed to start stdio server.",
-                _append_stdio_stderr_details(server_conn, formatted_error),
+                formatted_error,
                 server_name=server_name,
+                stdio_stderr=_stdio_stderr_details(server_conn),
             ) from server_conn._lifecycle_error
 
         origin = self.server_registry.get_server_origin(server_name)
@@ -1468,8 +1470,9 @@ class MCPConnectionManager(ContextDependent):
         }.get(origin, "")
         raise ServerInitializationError(
             f"MCP Server: '{server_name}': Failed to initialize - see details.{remediation}",
-            _append_stdio_stderr_details(server_conn, formatted_error),
+            formatted_error,
             server_name=server_name,
+            stdio_stderr=_stdio_stderr_details(server_conn),
         ) from server_conn._lifecycle_error
 
     @staticmethod
@@ -1602,14 +1605,16 @@ class MCPConnectionManager(ContextDependent):
             if _is_stdio_startup_error(server_conn, formatted_error):
                 raise ServerInitializationError(
                     f"MCP Server: '{server_name}': Failed to start stdio server during reconnect.",
-                    _append_stdio_stderr_details(server_conn, formatted_error),
+                    formatted_error,
                     server_name=server_name,
+                    stdio_stderr=_stdio_stderr_details(server_conn),
                 ) from server_conn._lifecycle_error
 
             raise ServerInitializationError(
                 f"MCP Server: '{server_name}': Failed to reconnect - see details.",
-                _append_stdio_stderr_details(server_conn, formatted_error),
+                formatted_error,
                 server_name=server_name,
+                stdio_stderr=_stdio_stderr_details(server_conn),
             ) from server_conn._lifecycle_error
 
         logger.info(f"{server_name}: Reconnection successful")

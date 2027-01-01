@@ -1006,6 +1006,11 @@ class StreamSession(ScrollbackTerminal):
             turn=self.store.active_turn,
             tick=self.renderer._spinner_tick,
             active_elicitation=self.store.active_elicitation,
+            can_interrupt_stdio=(
+                self._active_turn_task is not None
+                and not self._active_turn_task.done()
+                and not self._help_open
+            ),
             multiline=is_mlt,
             disclosure=self.renderer.disclosure,
             toast=self._active_toast(),
@@ -2850,7 +2855,11 @@ class StreamSession(ScrollbackTerminal):
                             self._redraw()
                         elif self._frame_scheduler.is_dirty:
                             self._frame_scheduler.flush_if_dirty()
-                        elif self._is_turn_running() or self.store.world.phase != "idle":
+                        elif (
+                            self._is_turn_running()
+                            or self.store.world.phase != "idle"
+                            or self.store.world.stdio_startups
+                        ):
                             self._redraw(force=False)
                     continue
 

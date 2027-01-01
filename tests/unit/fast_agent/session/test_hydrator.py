@@ -666,7 +666,11 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
                         use_history=True,
                         max_iterations=7,
                     ),
-                    attachment_refs=[SessionAttachmentRef(ref="mcp_server:filesystem")],
+                    attachment_refs=[
+                        SessionAttachmentRef(ref="mcp_server:filesystem"),
+                        SessionAttachmentRef(ref="mcp_server:broken"),
+                        SessionAttachmentRef(ref="mcp_server:internal"),
+                    ],
                 )
             },
         ),
@@ -681,6 +685,12 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
         instruction="Runtime foo prompt",
         attached_servers=["already-attached"],
     )
+    from tests.support.mcp_lifecycle import inventory_with_failure
+
+    inventory = inventory_with_failure(
+        attached="already-attached", failed="internal", name="broken"
+    )
+    monkeypatch.setattr(runtime_foo, "mcp_server_inventory", lambda: inventory, raising=False)
     runtime_foo.usage_accumulator.turns.extend([_TurnRecord("stale-usage")])
 
     from fast_agent.mcp.prompts.prompt_load import load_prompt

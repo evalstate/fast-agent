@@ -41,6 +41,7 @@ from fast_agent.session.session_manager import SessionManager
 from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 from fast_agent.types import RequestParams
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Mapping
@@ -565,7 +566,8 @@ async def test_unavailable_sources_use_display_names_and_skip_filtered_servers(
         [*harness.tools, *_tools("hf", 2)],
         keys={"github": "gh"},
     )
-    agent._aggregator.server_names = ["gh", "hf", "slack"]
+    for name in ("gh", "hf", "slack"):
+        seed_attachment(agent._aggregator, name)
     agent.config.tools = {"hf": ["none_match"]}
 
     await harness.send()

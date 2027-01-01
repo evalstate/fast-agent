@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from fast_agent.utils.commandline import join_commandline
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
@@ -37,8 +38,8 @@ MCP_TOP_LEVEL_ACTION_DESCRIPTIONS: dict[str, str] = {
     "cache": "Inspect or manage MCP tool catalog caches",
     "attach": "Attach a configured MCP server",
     "connect": "Connect an ad-hoc MCP target",
-    "disconnect": "Disconnect an attached MCP server",
-    "reconnect": "Reconnect an attached MCP server",
+    "disconnect": "Disconnect an MCP server or dismiss a failed connection",
+    "reconnect": "Reconnect an MCP server or retry a failed connection",
     "discover": "Discover remote MCP servers from websites and ARD registries",
 }
 
@@ -91,6 +92,11 @@ class McpServerNameIntent:
 @dataclass(frozen=True, slots=True)
 class McpNoArgsIntent:
     error: str | None
+
+
+def mcp_server_command(action: McpServerNameAction, server_name: str) -> str:
+    """Round-trip a display label through the slash-command parser as one argument."""
+    return join_commandline(["/mcp", action, server_name], syntax="posix")
 
 
 def is_mcp_top_level_action(action: str) -> bool:

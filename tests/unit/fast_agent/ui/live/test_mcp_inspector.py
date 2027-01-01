@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from fast_agent.mcp.aggregator_status import ServerStatus, ToolCacheSnapshot
 from fast_agent.mcp.app_integrations.models import AppServerConfig
 from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
+from fast_agent.mcp.server_lifecycle import StartupFailure
 from fast_agent.mcp.skills_extension import SKILLS_EXTENSION
 from fast_agent.mcp.tasks_manager import TaskServerSnapshot
 from fast_agent.mcp.transport_tracking import (
@@ -1003,6 +1005,161 @@ def _cached_server(name: str) -> ServerStatus:
         server_name=name,
         tool_cache=ToolCacheSnapshot.from_state(ServerToolCacheState(server_name=name)),
     )
+
+
+@pytest.mark.asyncio
+async def test_startup_failure_inspects_and_copies_stderr_without_fetching() -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
+    summary = "Error initializing server"
+    trace = 'stderr:\nTraceback:\n  File "boot.py", line 1\n    run()\n\n'
+    details = f"{summary}\n{trace}" + "界" * 50 + "\n" + "more\n" * 20 + "missing dependency"
+    failed = _cached_server("Demo").model_copy(
+        update={
+            "server_key": "demo-key",
+            "is_connected": False,
+            "error_message": summary,
+            "startup_failure": StartupFailure.from_error(ConnectionError(details)),
+            "tools_count": 2,
+            "mcp_events_enabled": True,
+        }
+    )
+    copied: list[str] = []
+
+    def copy(text: str, label: str) -> tuple[bool, str]:
+        copied.append(text)
+        return True, label
+
+    unexpected = AsyncMock(side_effect=AssertionError("inspection must stay local"))
+    sheet = McpServerSheet(
+        {"Demo": failed, "off": ServerStatus(server_name="off", is_connected=False)},
+        reconnect_server=unexpected,
+        read_context=unexpected,
+        read_tools=unexpected,
+        load_events=unexpected,
+        copy_fn=copy,
+    )
+    listing = sheet.frame()
+    assert listing.summary == "0/2 connected · 1 failed · 1 offline"
+    assert listing.rows[0].meta == f"failed · {summary}"
+    assert "r retry" in format_hints_plain(listing.hints)
+
+    await sheet.open_cache()
+    step = sheet.handle(KeyEvent("enter"))
+    assert step and not step.effect
+    frame = sheet.frame(cols=48)
+    assert [tab.key for tab in frame.tabs] == ["connection", "activity"]
+    assert "r retry" in format_hints_plain(frame.hints)
+    assert "d dismiss" in format_hints_plain(frame.hints)
+    assert frame.detail
+    lines = [line.plain for line in frame.detail.lines]
+    assert all(cell_len(line) <= 45 for line in lines)
+    text = "\n".join(lines)
+    assert trace in text and text.count(summary) == 1
+    assert text.count("界") == 50
+    sheet.handle(KeyEvent("end"))
+    visible = layout_frame(sheet.frame(cols=48), 48, max_rows=16, glyphs=UNICODE_GLYPHS)
+    assert any("missing dependency" in line.plain for line, _ in visible)
+    sheet.handle(KeyEvent("ctrl_y"))
+    assert trace in copied[0] and copied[0].count(summary) == 1
+    unexpected.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_reconnect_replaces_healthy_inspector_row_with_failure(
+    error: type[BaseException],
+) -> None:
+    label = "docs [docs]"
+    initial = ServerStatus(server_name=label, server_key="docs", is_connected=True)
+    failed = ServerStatus(
+        server_name=label,
+        server_key="docs",
+        is_connected=False,
+        startup_failure=StartupFailure.from_error(ConnectionError("went offline")),
+    )
+
+    async def reconnect(key: str) -> str:
+        assert key == "docs"
+        raise error("went offline")
+
+    async def refresh() -> dict[str, ServerStatus]:
+        return {label: failed}
+
+    sheet = McpServerSheet({label: initial}, reconnect_server=reconnect, refresh_status=refresh)
+    step = sheet.handle(TextEvent("r"))
+    assert step and step.effect
+    with pytest.raises(error, match="went offline"):
+        await step.effect()
+    assert "1 failed" in sheet.frame().summary
+    disconnect = sheet.handle(TextEvent("d"))
+    assert disconnect and disconnect.result == "/mcp disconnect 'docs [docs]'"
+
+    for letter, action in (("d", "disconnect"), ("r", "reconnect")):
+        fallback = McpServerSheet({label: initial}).handle(TextEvent(letter))
+        assert fallback and fallback.result == f"/mcp {action} 'docs [docs]'"
+
+
+@pytest.mark.asyncio
+async def test_manual_startup_retry_refreshes_diagnostics_then_recovers_by_key() -> None:
+    from fast_agent.ui.sheet_hints import format_hints_plain
+
+    attempts: list[str] = []
+    failed = ServerStatus(
+        server_name="Demo",
+        server_key="demo-key",
+        is_connected=False,
+        error_message="Launch failed",
+        startup_failure=StartupFailure.from_error(
+            ConnectionError("Launch failed\nstderr: first failure")
+        ),
+    )
+
+    async def reconnect(key: str) -> str:
+        attempts.append(key)
+        if len(attempts) == 1:
+            raise RuntimeError("still failed")
+        return "connected"
+
+    async def refresh() -> dict[str, ServerStatus]:
+        if len(attempts) == 1:
+            return {
+                "Demo": failed.model_copy(
+                    update={
+                        "startup_failure": StartupFailure.from_error(
+                            ConnectionError("Launch failed\nstderr: retry")
+                        )
+                    }
+                )
+            }
+        return {
+            "other": ServerStatus(server_name="other"),
+            "Ready": ServerStatus(server_name="Ready", server_key="demo-key", is_connected=True),
+        }
+
+    sheet = McpServerSheet({"Demo": failed}, reconnect_server=reconnect, refresh_status=refresh)
+    sheet.handle(KeyEvent("enter"))
+    sheet.handle(KeyEvent("end"))
+    retry = sheet.handle(TextEvent("r"))
+    assert retry and retry.effect
+    with pytest.raises(RuntimeError, match="still failed"):
+        await retry.effect()
+    frame = sheet.frame()
+    assert frame.detail and frame.detail.scroll == 0
+    text = "\n".join(line.plain for line in frame.detail.lines)
+    assert "Launch failed" in text and "stderr: retry" in text and "first failure" not in text
+
+    sheet.handle(KeyEvent("escape"))
+    retry = sheet.handle(TextEvent("r"))
+    assert retry and retry.effect
+    await retry.effect()
+    assert attempts == ["demo-key", "demo-key"]
+    frame = sheet.frame()
+    assert frame.rows[frame.cursor].label == "Ready"
+    assert "failed" not in frame.summary
+    assert "r reconnect" in format_hints_plain(frame.hints)
 
 
 @pytest.mark.asyncio

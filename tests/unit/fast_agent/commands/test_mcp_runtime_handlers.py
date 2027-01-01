@@ -94,6 +94,7 @@ class _Manager:
         always_404: bool = False,
     ) -> None:
         self.attached = ["local"]
+        self.failed: list[str] = []
         self.last_config = None
         self.last_options = None
         self.url_attempts: list[str] = []
@@ -154,6 +155,11 @@ class _Manager:
 
     async def detach_mcp_server(self, agent_name, server_name):
         del agent_name
+        if server_name in self.failed:
+            self.failed.remove(server_name)
+            return MCPDetachResult(
+                server_name=server_name, detached=True, tools_removed=[], prompts_removed=[]
+            )
         if server_name in self.attached:
             self.attached.remove(server_name)
             return MCPDetachResult(
@@ -374,6 +380,69 @@ async def test_handle_mcp_reconnect_attached_server() -> None:
     assert manager.last_options is not None
     assert manager.last_options.force_reconnect is True
     assert manager.last_config is None
+
+
+@pytest.mark.asyncio
+async def test_reconnect_and_list_share_identity_across_healthy_and_failed_servers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from tests.support.mcp_lifecycle import inventory_with_failure
+
+    inventory = inventory_with_failure(attached="docs", failed="card_docs", name="docs")
+    agent = SimpleNamespace(mcp_server_inventory=lambda: inventory)
+    ctx = _ctx()
+    monkeypatch.setattr(ctx.agent_provider, "_agent", lambda _: agent)
+    manager = _Manager()
+    manager.attached = ["docs"]
+    listing = await mcp_runtime.handle_mcp_list(
+        ctx, manager=_as_manager(manager), agent_name="main"
+    )
+    assert "Attached MCP servers: docs [docs]" in _outcome_text(listing)
+    assert "Failed MCP connections: docs [card_docs]" in _outcome_text(listing)
+
+    async def disconnect(target: str) -> str:
+        result = await mcp_runtime.handle_mcp_disconnect(
+            ctx, manager=_as_manager(manager), agent_name="main", server_name=target
+        )
+        return _outcome_text(result)
+
+    assert "Ambiguous" in await disconnect("docs")
+    manager.failed = ["card_docs"]
+    assert "Dismissed" in await disconnect("docs [card_docs]")
+    assert not manager.failed
+    assert manager.attached == ["docs"]
+    await mcp_runtime.handle_mcp_attach(
+        ctx, manager=_as_manager(manager), agent_name="main", server_name="docs [card_docs]"
+    )
+    assert manager.attached.pop() == "card_docs"
+    assert "Disconnected" in await disconnect("docs [docs]")
+    assert not manager.attached
+    manager.attached = ["docs"]
+
+    async def reconnect(target: str, *, selected: bool = False) -> str:
+        result = await mcp_runtime.handle_mcp_reconnect(
+            ctx,
+            manager=_as_manager(manager),
+            agent_name="main",
+            server_name=target,
+            selected=selected,
+        )
+        return _outcome_text(result)
+
+    ambiguous = await reconnect("docs")
+    assert "Ambiguous" in ambiguous and '"docs [card_docs]"' in ambiguous
+    assert manager.last_options is None
+    assert "docs [card_docs] reconnected" in await reconnect("docs [card_docs]")
+    assert manager.attached[-1] == "card_docs"
+    assert "docs [docs] reconnected" in await reconnect("docs", selected=True)
+    assert manager.attached[-1] == "docs"
+
+    # A stale inspector row must not resolve to another server's alias.
+    inventory = inventory_with_failure(attached="other", failed="card_docs", name="docs")
+    await reconnect("docs", selected=True)
+    assert manager.attached == ["docs", "card_docs", "docs"]
 
 
 @pytest.mark.asyncio
@@ -938,6 +1007,25 @@ async def test_handle_mcp_connect_non_oauth_timeout_does_not_add_oauth_guidance(
     assert "Failed to connect MCP server" in message_text
     assert "fast-agent auth mcp login" not in message_text
     assert "OAuth could not be completed in this connection mode" not in message_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("uvx croncierge", 15),
+        ("npx demo", 15),
+        ("python server.py", 15),
+        ("--timeout 10 uvx croncierge", 10),
+    ],
+)
+async def test_stdio_connect_default_and_explicit_timeout(command: str, expected: int) -> None:
+    manager = _Manager()
+    await mcp_runtime.handle_mcp_connect(
+        _ctx(), manager=_as_manager(manager), agent_name="main", request=_request(command)
+    )
+    assert manager.last_options is not None
+    assert manager.last_options.startup_timeout_seconds == expected
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from mcp.client import CacheMode
 from mcp.shared.exceptions import MCPError as McpError
 from mcp_types import (
     CallToolResult,
@@ -20,7 +19,6 @@ from mcp_types import (
 
 from fast_agent.config import MCPServerAuthSettings, MCPServerSettings
 from fast_agent.context import Context
-from fast_agent.mcp.app_integrations import AppServerConfig
 from fast_agent.mcp.auth.context import request_bearer_token
 from fast_agent.mcp.mcp_aggregator import (
     METHOD_NOT_FOUND_ERROR_CODE,
@@ -29,6 +27,7 @@ from fast_agent.mcp.mcp_aggregator import (
     _is_capability_probe_error,
 )
 from fast_agent.mcp_server_registry import ServerRegistry
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
@@ -609,7 +608,7 @@ async def test_detach_server_clears_capabilities_cache(monkeypatch) -> None:
     assert caps is expected_caps
 
     # Simulate that the server was attached (normally done by load_servers)
-    aggregator._attached_server_names.append("alpha")
+    seed_attachment(aggregator, "alpha")
     await aggregator.detach_server("alpha")
 
     assert aggregator._capabilities_cache.get("alpha") is None
@@ -687,15 +686,6 @@ async def test_attach_server_force_reconnect_refreshes_capabilities_cache(
                 return SimpleNamespace(prompts=prompts)
             raise AssertionError(f"Unexpected MCP method: {detail_label}")
 
-        async def _evaluate_app_integrations_for_server(
-            self,
-            server_name: str,
-            *,
-            cache_mode: CacheMode = "use",
-        ) -> tuple[str, AppServerConfig]:
-            del cache_mode
-            return server_name, AppServerConfig(server_name=server_name)
-
     aggregator = _ReconnectAwareAggregator(
         server_names=["alpha"],
         connection_persistence=False,
@@ -705,7 +695,7 @@ async def test_attach_server_force_reconnect_refreshes_capabilities_cache(
     first_caps = await aggregator.get_capabilities("alpha")
     assert first_caps is capability_generations[0]
 
-    aggregator._attached_server_names.append("alpha")
+    seed_attachment(aggregator, "alpha")
     result = await aggregator.attach_server(
         server_name="alpha",
         options=MCPAttachOptions(force_reconnect=True),

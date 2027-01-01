@@ -24,6 +24,7 @@ from fast_agent.session import (
     capture_session_snapshot,
     load_session_snapshot,
 )
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -222,13 +223,13 @@ def test_mcp_agent_exposes_attached_server_configs_from_aggregator() -> None:
         AgentConfig("worker", skills=[]),
         context=Context(config=Settings(), server_registry=registry),
     )
-    agent.aggregator._attached_server_names.append("jobs")
-    agent.aggregator._attached_server_names.append("adhoc-sse")
-    agent.aggregator._attachment_configs["adhoc-sse"] = MCPServerSettings(
+    seed_attachment(agent.aggregator, "jobs")
+    adhoc_config = MCPServerSettings(
         name="adhoc-sse",
         transport="sse",
         url="https://mcp.example.com/sse",
     )
+    seed_attachment(agent.aggregator, "adhoc-sse", adhoc_config)
 
     configs = agent.list_attached_mcp_server_configs()
     assert set(configs) == {"jobs", "adhoc-sse"}

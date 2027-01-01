@@ -31,6 +31,12 @@ class ServerSelectors:
         return self._labels.get(key, key)
 
     def resolve(self, target: str, *, selected: bool = False) -> str:
+        key = self.resolve_optional(target, selected=selected)
+        if key is None:
+            raise ValueError(f"MCP server '{target}' is not attached to the local tool cache.")
+        return key
+
+    def resolve_optional(self, target: str, *, selected: bool = False) -> str | None:
         # A row selected before a detach must not become someone else's alias.
         matches = [target] if selected else self._matches.get(target, [])
         if len(matches) > 1:
@@ -39,6 +45,4 @@ class ServerSelectors:
             )
             if choices:
                 raise ValueError(f"Ambiguous MCP server '{target}'. Use {choices}.")
-        if not matches or matches[0] not in self._eligible:
-            raise ValueError(f"MCP server '{target}' is not attached to the local tool cache.")
-        return matches[0]
+        return matches[0] if matches and matches[0] in self._eligible else None

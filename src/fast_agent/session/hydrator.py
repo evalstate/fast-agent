@@ -17,6 +17,7 @@ from fast_agent.mcp.prompts.prompt_load import (
     load_transcript_into_agent,
     rehydrate_usage_from_history,
 )
+from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.ptc.catalog import PtcBindings
 
 from .snapshot import (
@@ -735,8 +736,10 @@ class SessionHydrator:
 
         persisted_http_servers = {entry.name: entry for entry in agent_snapshot.http_mcp_servers}
         attached = set(agent.list_attached_mcp_servers())
+        # Do not spend a second startup budget on a target awaiting manual retry.
+        inventory = server_inventory_for(agent)
         for server_name in server_names:
-            if server_name in attached:
+            if server_name in attached or (inventory and inventory.awaiting_retry(server_name)):
                 continue
             fallback_config = self._validated_persisted_http_server_config(
                 persisted_http_servers.get(server_name)

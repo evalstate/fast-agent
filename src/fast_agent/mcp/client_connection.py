@@ -104,7 +104,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
     from types import TracebackType
 
-    from mcp.client import MCPMessage
+    from mcp.client import ClientMiddleware, MCPMessage
     from mcp.client.session import ClientSession
     from mcp.shared.dispatcher import CallOptions, ProgressFnT
     from mcp.shared.message import SessionMessage
@@ -270,6 +270,9 @@ class MCPClientConnection:
                 return None
             return message
 
+        middleware: list[ClientMiddleware] = [NotificationFilter(route_notification)]
+        if callbacks.stdio_startup is not None:
+            middleware.append(callbacks.stdio_startup.observe_request)
         client_type = _ForcedModernClient if protocol_mode == "modern" else _FastAgentMcpClient
         self.client: Client = client_type(
             _signal_end_of_stream(transport, self._transport_closed),
@@ -283,7 +286,7 @@ class MCPClientConnection:
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
             extensions=[self._event_streams, self._tasks_extension, SkillsClientExtension()],
-            middleware=[NotificationFilter(route_notification)],
+            middleware=middleware,
         )
 
     async def __aenter__(self) -> MCPClientConnection:

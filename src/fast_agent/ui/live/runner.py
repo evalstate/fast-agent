@@ -21,6 +21,8 @@ from fast_agent.human_input.tool_review_prompt import use_tool_review_prompt
 from fast_agent.integrations.herdr_lifecycle import release_agent
 from fast_agent.llm.response_telemetry import observe_requests
 from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
+from fast_agent.mcp.server_lifecycle import server_inventory_for
+from fast_agent.mcp.stdio_startup import observe_stdio_startups
 from fast_agent.mcp.tasks_context import use_interactive_task_detach
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.types.view_mode import DEFAULT_VIEW_MODE
@@ -103,6 +105,16 @@ def _plain_notice(text: str) -> str:
 
 
 def _add_agent_startup_notices(reducer: ActivityReducer, agent: Any, *, active: bool) -> None:
+    inventory = server_inventory_for(agent)
+    for server in inventory.servers if inventory else ():
+        if server.failure is None:
+            continue
+        prefix = "" if active else f"{agent.name}: "
+        reducer.add_notice(
+            "warning",
+            f"{prefix}MCP server '{server.label}' failed to start: "
+            f"{server.failure.summary} · /mcp for details and retry",
+        )
     warnings = getattr(agent, "warnings", ())
     if isinstance(warnings, (list, tuple)):
         for warning in warnings:
@@ -708,6 +720,7 @@ async def run_live_interactive(
             prepare_live_terminal(settings)
         else:
             startup.stop_capture()
+        stack.enter_context(observe_stdio_startups(reducer.update_stdio_startup))
         stack.enter_context(use_tty_control_stream(output))
         stack.enter_context(
             capture_console_for_live(

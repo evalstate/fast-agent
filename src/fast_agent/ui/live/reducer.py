@@ -71,17 +71,17 @@ from fast_agent.ui.live.model import (
 )
 from fast_agent.ui.live.queue_state import is_editable_queued_input, pop_queued_delivery
 from fast_agent.ui.live.styles import (
-    _ANSI_ESCAPE_RE,
-    sanitize_display_text,
     sanitize_rich_text_ansi16,
 )
 from fast_agent.utils.links import normalize_link_target, parse_link_uri
+from fast_agent.utils.text import sanitize_display_text, strip_ansi
 
 if TYPE_CHECKING:
     from rich.text import Text
 
     from fast_agent.event_progress import ProgressEvent
     from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator
+    from fast_agent.mcp.stdio_startup import StdioStartupProgress
     from fast_agent.ptc.transcript import ChildSnapshot
     from fast_agent.session.subagent_runs import HcChildLedgerSnapshot
     from fast_agent.ui.terminal_images import ImageArtifact
@@ -583,12 +583,12 @@ class _SandboxCodeStreamDecoder:
         match = _INCOMPLETE_ANSI_RE.search(buf)
         if match is None:
             self.ansi_tail = ""
-            stripped = _ANSI_ESCAPE_RE.sub("", buf)
+            stripped = strip_ansi(buf)
             clean, self.col = _sanitize_no_ansi(stripped, self.col)
             if clean:
                 self.committed += clean
         else:
-            prefix = _ANSI_ESCAPE_RE.sub("", buf[: match.start()])
+            prefix = strip_ansi(buf[: match.start()])
             self.ansi_tail = buf[match.start() :]
             if prefix:
                 clean, self.col = _sanitize_no_ansi(prefix, self.col)
@@ -671,7 +671,7 @@ class _SandboxCodeStreamDecoder:
                         self._decode_json_string_chunk(rem)
 
         if self.ansi_tail:
-            preview, _ = _sanitize_no_ansi(_ANSI_ESCAPE_RE.sub("", self.ansi_tail), self.col)
+            preview, _ = _sanitize_no_ansi(strip_ansi(self.ansi_tail), self.col)
             return self.committed + preview
         return self.committed
 
@@ -1178,6 +1178,17 @@ class ActivityReducer:
         self._file_touched_listeners: list[Callable[[str], None]] = []
         self._file_mutated_listeners: list[Callable[[str], None]] = []
 
+    def update_stdio_startup(self, event: StdioStartupProgress) -> None:
+        """Preserve launch order across parallel handshakes, including same-name retries."""
+        world = self.store.world
+        pending = {s.attempt_id: s for s in world.stdio_startups}
+        if event.finished:
+            pending.pop(event.attempt_id, None)
+        else:
+            pending[event.attempt_id] = event
+        world.stdio_startups = tuple(pending.values())
+        self.store.notify()
+
     def add_file_touched_listener(self, listener: Callable[[str], None]) -> None:
         if listener not in self._file_touched_listeners:
             self._file_touched_listeners.append(listener)
@@ -1613,11 +1624,16 @@ class ActivityReducer:
         message: str | Text,
         *,
         target_turn: TurnRecord | None = None,
+        compact_message: str | None = None,
     ) -> LifecycleNoticeItem:
         """Append a lifecycle notice, coalescing identical consecutive notices."""
+        if compact_message is not None:
+            compact_message = sanitize_display_text(compact_message)
         if isinstance(message, str):
             rich_text = None
-            clean_msg = sanitize_display_text(message, preserve_newlines=False)
+            clean_msg = sanitize_display_text(
+                message, preserve_newlines=compact_message is not None
+            )
         else:
             rich_text = sanitize_rich_text_ansi16(message)
             clean_msg = rich_text.plain
@@ -1636,6 +1652,7 @@ class ActivityReducer:
                 isinstance(tail, LifecycleNoticeItem)
                 and tail.kind == kind
                 and tail.message == clean_msg
+                and tail.compact_message == compact_message
                 and tail.rich_text == rich_text
             ):
                 tail.count += 1
@@ -1650,6 +1667,7 @@ class ActivityReducer:
             turn_id=target_turn.turn_id if target_turn is not None else None,
             kind=kind,
             message=clean_msg,
+            compact_message=compact_message,
             rich_text=rich_text,
             count=1,
         )
@@ -4262,21 +4280,7 @@ class ActivityReducer:
         aggregator = getattr(agent, "aggregator", None)
         read_status = getattr(aggregator, "cached_server_status", None)
         servers = {
-            name: MCPServerHealth(
-                server_name=name,
-                state=(
-                    "on-demand"
-                    if status.is_connected is None
-                    else "connected"
-                    if status.is_connected
-                    else "disconnected"
-                ),
-                transport=status.transport,
-                tool_count=status.tools_count,
-                tool_call_count=status.tool_call_count,
-                operation_count=status.operation_count,
-                error_message=status.error_message,
-            )
+            name: MCPServerHealth.from_status(name, status)
             for name, status in (read_status().items() if callable(read_status) else ())
         }
         if (enabled, keys, servers) == (

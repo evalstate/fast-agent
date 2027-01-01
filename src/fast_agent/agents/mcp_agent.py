@@ -191,6 +191,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
+    from fast_agent.mcp.server_lifecycle import ServerInventory
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
@@ -243,8 +244,6 @@ class McpAgent(ABC, ToolAgent):
         configured_servers = _effective_configured_servers(self.config, context)
         managed_mcp = self._managed_mcp_setup(configured_servers, context)
         self._provider_managed_mcp_state = managed_mcp.provider_state
-        self._configured_server_names = tuple(configured_servers)
-        self._provider_managed_server_keys = tuple(managed_mcp.provider_managed_servers)
 
         # Create aggregator with composition
         self._aggregator = MCPAggregator(
@@ -257,11 +256,7 @@ class McpAgent(ABC, ToolAgent):
             agent_sampling_target_resolver=self._active_sampling_target,
         )
         self._aggregator.display = self.display
-        self._provider_managed_server_names = tuple(
-            self._aggregator.server_display_name(name)
-            for name in self._provider_managed_server_keys
-        )
-        self._aggregator.set_supplemental_attached_servers(self._provider_managed_server_keys)
+        self._aggregator.set_supplemental_attached_servers(managed_mcp.provider_managed_servers)
 
         # Store the original template - resolved instruction set after build()
         self._instruction_template = self.config.instruction
@@ -523,7 +518,7 @@ class McpAgent(ABC, ToolAgent):
         server_settings_by_name = mcp.servers if mcp else {}
         auto_sampling = mcp.client.auto_sampling if mcp else True
 
-        for server_name in self._provider_managed_server_keys:
+        for server_name in self._aggregator.provider_server_keys:
             if server_name in status_map:
                 continue
             server_cfg = server_settings_by_name.get(server_name)
@@ -548,9 +543,10 @@ class McpAgent(ABC, ToolAgent):
                 ),
             )
 
-        for key, status in status_map.items():
-            status.server_name = self._aggregator.server_display_name(key)
-        return visible_server_status(status_map)
+        return visible_server_status(status_map, self.mcp_server_inventory())
+
+    def mcp_server_inventory(self) -> ServerInventory:
+        return self._aggregator.mcp_server_inventory()
 
     async def attach_mcp_server(
         self,
@@ -581,21 +577,14 @@ class McpAgent(ABC, ToolAgent):
         return await self._aggregator.detach_server(server_name)
 
     def list_attached_mcp_servers(self) -> list[str]:
-        return unique_preserving_order(self._aggregator.list_attached_servers())
+        return self._aggregator.list_attached_servers()
 
     def list_attached_mcp_server_configs(self) -> dict[str, MCPServerSettings]:
         return self._aggregator.attached_server_configs()
 
     async def list_servers(self) -> list[str]:
-        return unique_preserving_order(
-            [
-                *(
-                    self._aggregator.server_display_name(name)
-                    for name in self._aggregator.server_names
-                ),
-                *self._provider_managed_server_names,
-            ]
-        )
+        keys = (*self._aggregator.server_names, *self._aggregator.provider_server_keys)
+        return unique_preserving_order(self._aggregator.server_display_name(key) for key in keys)
 
     @property
     def aggregator(self) -> MCPAggregator:
@@ -645,10 +634,12 @@ class McpAgent(ABC, ToolAgent):
         mcp_clone = cast("McpAgent", clone)
         # Tool invocations can share names and context, but not search references.
         mcp_clone._codex_web_search.detached = True
-        attached = set(mcp_clone.list_attached_mcp_servers())
-        for server_name in self.list_attached_mcp_servers():
-            if server_name not in attached:
-                await mcp_clone.attach_mcp_server(server_name=server_name)
+        # Never replay a display alias as a registry key, or automatically retry
+        # a server that already failed during the clone's own initialization.
+        existing = {s.key for s in mcp_clone.mcp_server_inventory().reconnectable}
+        for key in self._aggregator.attached_server_keys:
+            if key not in existing:
+                await mcp_clone.attach_mcp_server(server_name=key)
         if self._discovery_tools_override is not None:
             mcp_clone.set_discovery_tools_enabled(self._discovery_tools_override)
         mcp_clone.set_plugin_tools(

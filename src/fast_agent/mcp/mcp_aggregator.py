@@ -17,9 +17,12 @@ from typing import (
     cast,
 )
 
+import anyio
+import httpx2
 from mcp import GetPromptResult, ReadResourceResult
 from mcp.client import CacheMode
 from mcp.client.caching import MAX_TTL_MS
+from mcp.client.oauth import OAuthError
 from mcp.client.subscriptions import ServerEvent, ToolsListChanged
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
@@ -40,7 +43,7 @@ from pydantic import BaseModel, ConfigDict
 from fast_agent import trace as agent_trace
 from fast_agent.config import MCPServerSettings
 from fast_agent.context_dependent import ContextDependent
-from fast_agent.core.exceptions import ServerSessionTerminatedError
+from fast_agent.core.exceptions import ServerInitializationError, ServerSessionTerminatedError
 from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.logging.progress_payloads import build_progress_payload
@@ -132,12 +135,19 @@ from fast_agent.mcp.mcp_connection_manager import (
 from fast_agent.mcp.oauth_client import suppress_interactive_oauth
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.server_declaration import DEFAULT_ZERO_TTL_POLICY
+from fast_agent.mcp.server_lifecycle import (
+    ServerInventory,
+    ServerLifecycle,
+    ServerPhase,
+    StartupFailure,
+)
 from fast_agent.mcp.server_selectors import ServerSelectors
 from fast_agent.mcp.skills_extension import (
     GetSkillResult,
     ListSkillsResult,
     ReadResourceDirectoryResult,
 )
+from fast_agent.mcp.stdio_startup import STDIO_STARTUP_TIMEOUT_SECONDS, track_stdio_startup
 from fast_agent.mcp.tasks_extension import (
     CancelTaskResult,
     GetTaskResult,
@@ -168,7 +178,6 @@ from fast_agent.skills.mcp_registry import (
 )
 from fast_agent.skills.mcp_runtime import McpSkillRuntimeManager
 from fast_agent.tools.tool_sources import FAST_AGENT_TOOL_SOURCE_META
-from fast_agent.ui.startup_screen import startup_screen_pending
 from fast_agent.ui.tool_call_ids import format_tool_call_id
 from fast_agent.utils.collections import unique_preserve_order
 from fast_agent.utils.env import env_flag
@@ -474,7 +483,7 @@ def _without_runtime_ownership(meta: dict[str, Any] | None) -> dict[str, Any] | 
 
 @dataclass(frozen=True, slots=True)
 class MCPAttachOptions:
-    startup_timeout_seconds: float = 10.0
+    startup_timeout_seconds: float | None = None  # Default depends on the resolved transport.
     trigger_oauth: bool | None = None
     force_reconnect: bool = False
     reconnect_on_disconnect: bool | None = None
@@ -551,9 +560,6 @@ class MCPAggregator(ContextDependent):
     connection_persistence: bool = False
     """Whether to retain an attached local client runtime for the server."""
 
-    server_names: list[str]
-    """A list of server names to connect to."""
-
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
 
     def _bind_or_assert_owner_loop(self, operation: str) -> None:
@@ -584,8 +590,12 @@ class MCPAggregator(ContextDependent):
         # Initialize the display component
         self.display = ConsoleDisplay(config=self.context.config)
 
-        await self.load_servers()
-
+        try:
+            await self.load_servers()
+        except BaseException:
+            # A failed __aenter__ does not receive __aexit__.
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
@@ -616,17 +626,13 @@ class MCPAggregator(ContextDependent):
             **kwargs,
         )
 
-        self._configured_server_names = list(server_names)
-        self.server_names = list(server_names)
-        self._attached_server_names: list[str] = []
-        self._supplemental_attached_server_names: list[str] = []
+        self._servers = ServerLifecycle(server_names)
         self.connection_persistence = connection_persistence
         self.agent_name = name
         self.config = config  # Agent-specific callback configuration.
         self._agent_sampling_target_resolver = agent_sampling_target_resolver
         self._persistent_connection_manager: MCPConnectionManager | None = None
         self._owns_connection_manager = False
-        self._startup_connections: dict[str, asyncio.Task[MCPClientCallbackRuntime]] = {}
         self._lifecycle_lock = Lock()
         self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
@@ -673,8 +679,6 @@ class MCPAggregator(ContextDependent):
             "mcp_request_tools", default=MappingProxyType({})
         )
         self._definition_cache_store: DefinitionCacheStore | None = None
-        self._server_attachment_ids: dict[str, int] = {}
-        self._next_attachment_id: int = 0
         self._tool_map_lock = Lock()
 
         # Cache for prompt objects, maps server_name -> list of prompt objects
@@ -703,13 +707,10 @@ class MCPAggregator(ContextDependent):
         # Cache for capabilities discovered by on-demand clients.
         self._capabilities_cache: dict[str, ServerCapabilities] = {}
         self._capabilities_cache_lock = Lock()
-        self._attachment_configs: dict[str, MCPServerSettings] = {}
         # Serialize each server's cache operations from decision through disk commit.
         # Take at most one attachment lock, before _refresh_lock and _tool_map_lock.
         self._attachment_locks: dict[str, Lock] = {}
-        self._staged_discovery_tools: dict[str, list[NamespacedTool]] = {}
         self._attachment_owner = f"aggregator:{id(self)}"
-        self._runtime_definition_owner = self._attachment_owner
 
     @property
     def tool_execution_handler(self) -> ToolExecutionHandler:
@@ -835,7 +836,6 @@ class MCPAggregator(ContextDependent):
                 logger.error(f"Error during connection manager cleanup: {e}")
             finally:
                 await self._release_owned_runtime_definitions(disconnect=False)
-                self._attachment_configs.clear()
                 await self._clear_runtime_indexes()
 
     @classmethod
@@ -903,18 +903,21 @@ class MCPAggregator(ContextDependent):
         ).model
 
     def _server_config(self, server_name: str) -> MCPServerSettings | None:
-        return self._attachment_configs.get(
-            server_name
-        ) or self._require_server_registry().get_server_config(server_name)
+        config = self._servers.config(server_name)
+        if config is not None:
+            return config
+        if self.context is not None and self.context.server_registry is not None:
+            return self.context.server_registry.get_server_config(server_name)
+        return None
 
     def _attachment_client_kwargs(self, server_name: str) -> dict[str, Any]:
-        config = self._attachment_configs.get(server_name)
+        config = self._servers.config(server_name)
         if config is None:
             return {}
         return {"server_config": config, "publish_capabilities": False}
 
     def _attachment_manager_kwargs(self, server_name: str) -> dict[str, Any]:
-        config = self._attachment_configs.get(server_name)
+        config = self._servers.config(server_name)
         return {"server_config": config} if config is not None else {}
 
     async def load_servers(self, *, force_connect: bool = False) -> None:
@@ -925,24 +928,28 @@ class MCPAggregator(ContextDependent):
         Set force_connect=True to override load_on_start guards (e.g., when a user issues /connect).
         """
         self._bind_or_assert_owner_loop("load_servers")
-        if self.initialized and not force_connect:
-            logger.debug("MCPAggregator already initialized.")
-            return
-
-        tasks = self._tasks if force_connect else None
-        if tasks is None:
-            await self._load_configured_servers(force_connect=force_connect)
-            return
-        # A bulk reconnect bypasses per-server identity checks, so pause polling until reconciled.
-        await tasks.stop_watchers()
-        try:
-            await self._load_configured_servers(force_connect=force_connect)
-        finally:
-            await self._reconcile_tasks_after_reload(tasks)
+        async with self._lifecycle_lock:
+            if self.initialized and not force_connect:
+                return
+            if self._closed:
+                raise RuntimeError("MCP aggregator is closed")
+            # A bulk reconnect bypasses per-server identity checks. Pause polling
+            # until it is safe to resume the surviving tasks.
+            tasks = self._tasks if force_connect else None
+            if tasks is not None:
+                await tasks.stop_watchers()
+            try:
+                await self._load_configured_servers(force_connect=force_connect)
+            finally:
+                if tasks is not None:
+                    await self._reconcile_tasks_after_reload(tasks)
+        if self._configured_events_started:
+            for key in self.attached_server_keys:
+                await self._subscribe_configured_events(key)
 
     async def _reconcile_tasks_after_reload(self, tasks: McpTaskManager) -> None:
         """Expire tasks whose server is gone or changed identity, then resume the rest."""
-        attached = set(self._attached_server_names)
+        attached = set(self.attached_server_keys)
         stale = {
             entry.server_name
             for entry in tasks.entries()
@@ -956,20 +963,19 @@ class MCPAggregator(ContextDependent):
             await tasks.stop_for_server(server_name)
         await tasks.start_configured()
 
-    def _start_local_connections(self) -> None:
-        """Overlap stdio handshakes, never registry commits or interactive OAuth."""
+    def _start_local_connections(self) -> dict[str, asyncio.Task[MCPClientCallbackRuntime]]:
+        """Speculative handshakes only: discovery and publication remain ordered."""
         if not self._owns_connection_manager:
-            return
-        settings = self._require_context().config
-        if not (startup_screen_pending() or (settings and settings._parallel_stdio_startup)):
-            return
-        local = {}
-        for name in self._configured_server_names:
-            config = self._server_config(name)
-            if config is not None and config.load_on_start and config.transport == "stdio":
-                local[name] = config
+            return {}
+        local = {
+            key: config
+            for key in self._servers.configured_keys
+            if (config := self._server_config(key)) is not None
+            and config.load_on_start
+            and config.transport == "stdio"
+        }
         if len(local) < 2:
-            return
+            return {}
 
         slots = asyncio.Semaphore(4)
 
@@ -977,83 +983,83 @@ class MCPAggregator(ContextDependent):
             async with slots:
                 return await self._connect_persistent_server(name, config, MCPAttachOptions())
 
-        for name, config in local.items():
-            self._startup_connections[name] = asyncio.create_task(connect(name, config))
+        for key, config in local.items():
+            local[key] = self._servers.begin(key, config)
+        return {key: asyncio.create_task(connect(key, config)) for key, config in local.items()}
 
-    async def _discard_startup_connections(self) -> None:
-        # Tasks not yet adopted by attach_server are outside its rollback path.
-        pending = self._startup_connections
-        self._startup_connections = {}
+    async def _discard_startup_connections(
+        self, pending: dict[str, asyncio.Task[MCPClientCallbackRuntime]]
+    ) -> None:
+        # Tasks not adopted by an attachment (including newly deferred servers).
         for task in pending.values():
             task.cancel()
-        await asyncio.gather(*pending.values(), return_exceptions=True)
-        manager = self._require_connection_manager()
-        for name in pending:
-            with suppress_shutdown_error("mcp.startup_disconnect"):
-                await manager.disconnect_server(name)
+        try:
+            await asyncio.gather(*pending.values(), return_exceptions=True)
+        finally:
+            # A second cancellation during the drain must not skip these
+            # transports: they do not yet have registry attachment owners.
+            manager = self._require_connection_manager()
+            for name in pending:
+                self._servers.abort(name)
+                with suppress_shutdown_error("mcp.startup_disconnect"):
+                    await manager.disconnect_server(name)
 
     async def _load_configured_servers(self, *, force_connect: bool) -> None:
+        self.initialized = False
         await self._reset_runtime_indexes()
-
-        skipped_servers: list[str] = []
-        attached_results: list[MCPAttachResult] = []
-
-        servers_to_load = list(self._configured_server_names)
-
-        try:
-            if not force_connect and len(servers_to_load) > 1:
-                self._start_local_connections()
-            for server_name in servers_to_load:
-                # Check if server should be loaded on start
-                server_registry = self.context.server_registry if self.context else None
-                if server_registry is not None:
-                    server_config = server_registry.get_server_config(server_name)
-                    if server_config and not server_config.load_on_start and not force_connect:
-                        logger.debug(f"Skipping server '{server_name}' - load_on_start=False")
-                        skipped_servers.append(server_name)
-                        continue
-
-                attached_results.append(
-                    await self.attach_server(
-                        server_name=server_name,
-                        options=MCPAttachOptions(),
-                    )
-                )
-            # The registry can defer a server while earlier attachments await
-            # discovery. Reap any handshake that wasn't adopted by attach_server.
-            if self._startup_connections:
-                await self._discard_startup_connections()
-        except BaseException:
-            if self._startup_connections:
-                await self._discard_startup_connections()
-            for result in reversed(attached_results):
-                with suppress_shutdown_error("mcp.startup_detach"):
-                    await self.detach_server(result.server_name)
-            registry = self._require_server_registry()
-            for server_name in servers_to_load:
-                if "cli-startup" in registry.get_runtime_owners(server_name):
-                    registry.remove_runtime(server_name, owner="cli-startup")
-            raise
-
-        if skipped_servers:
-            logger.debug(
-                "Deferred MCP servers due to load_on_start=False",
-                data={
-                    "agent_name": self.agent_name,
-                    "servers": skipped_servers,
-                },
-            )
-
-        if not attached_results:
+        keys = self._servers.configured_keys
+        if not keys:
             self.initialized = True
             return
-
-        self._display_startup_state()
-
+        registry = self._require_server_registry()
+        try:
+            # Pin definitions independently of transport lifetime, including lazy
+            # ones. A reload or a failed launch must not lose the retry target.
+            for key in keys:
+                self._claim_runtime_definition(registry, key)
+            await self._attach_configured_servers(keys, force_connect=force_connect)
+            if self.attached_server_keys:
+                self._display_startup_state()
+        except BaseException:
+            # Roll back the batch by canonical key, never an attach result's display name.
+            await self._release_owned_runtime_definitions(
+                disconnect=True, preserve_configured=force_connect
+            )
+            await self._clear_runtime_indexes(for_reload=force_connect)
+            for key in keys:
+                if "cli-startup" in registry.get_runtime_owners(key):
+                    registry.remove_runtime(key, owner="cli-startup")
+            raise
         self.initialized = True
-        if self._configured_events_started:
-            for server_name in list(self._attached_server_names):
-                await self._subscribe_configured_events(server_name)
+
+    async def _attach_configured_servers(
+        self, keys: tuple[str, ...], *, force_connect: bool
+    ) -> None:
+        settings = self._require_context().config
+        mode = settings._mcp_startup_mode if settings else "strict"
+        registry = self._require_server_registry()
+        pending = self._start_local_connections() if not force_connect and mode != "strict" else {}
+        try:
+            for key in keys:
+                # The registry may have replaced a definition while an earlier
+                # server was attaching. Never adopt a handshake for an old target.
+                config = registry.get_server_config(key)
+                if key in pending and config != self._servers.config(key):
+                    await self._discard_startup_connections({key: pending.pop(key)})
+                if config and not config.load_on_start and not force_connect:
+                    logger.debug(f"Skipping server '{key}' - load_on_start=False")
+                    continue
+                async with self._attachment_locks.setdefault(key, Lock()):
+                    await self._attach_server_locked(
+                        server_name=key,
+                        server_config=None,
+                        options=None,
+                        pending=pending,
+                        tolerate_failure=mode == "interactive",
+                    )
+        finally:
+            if pending:
+                await self._discard_startup_connections(pending)
 
     async def start_configured_events(self) -> None:
         """Start the event subscriptions server settings declare.
@@ -1064,13 +1070,13 @@ class MCPAggregator(ContextDependent):
         async with self._configured_events_lock:
             if self._configured_events_started:
                 return
-            for server_name in list(self._attached_server_names):
+            for server_name in self.attached_server_keys:
                 await self._subscribe_configured_events(server_name)
             self._configured_events_started = True
 
     async def _subscribe_configured_events(self, server_name: str) -> None:
         """Start the event subscriptions a server's settings declare."""
-        config = self._attachment_configs.get(server_name)
+        config = self._servers.config(server_name)
         if config is None or not config.events:
             return
         for declared in config.events:
@@ -1094,17 +1100,15 @@ class MCPAggregator(ContextDependent):
                 )
 
     async def _reset_runtime_indexes(self) -> None:
-        async with self._lifecycle_lock:
-            await self._release_owned_runtime_definitions(disconnect=True)
-            self._attachment_configs.clear()
-            await self._clear_runtime_indexes()
+        # The definition is the input to a reload, not an index to discard.
+        await self._release_owned_runtime_definitions(disconnect=True, preserve_configured=True)
+        await self._clear_runtime_indexes(for_reload=True)
 
-    async def _clear_runtime_indexes(self) -> None:
+    async def _clear_runtime_indexes(self, *, for_reload: bool = False) -> None:
         async with self._tool_map_lock:
             self._namespaced_tool_map.clear()
             self._server_to_tool_map.clear()
             self._server_cache_states.clear()
-            self._server_attachment_ids.clear()
 
         async with self._prompt_cache_lock:
             self._prompt_cache.clear()
@@ -1117,29 +1121,29 @@ class MCPAggregator(ContextDependent):
         self._app_integration_configs.clear()
         self._mcp_skill_registries.clear()
         self._mcp_skills.clear_all()
-        self._attached_server_names = []
+        self._servers.reset(for_reload=for_reload)
 
-    async def _release_owned_runtime_definitions(self, *, disconnect: bool) -> None:
+    def _release_attachment(self, registry: ServerRegistryProtocol, key: str) -> None:
+        # Capabilities are shared by all users of the registry definition.
+        if registry.release_attachment(key, owner=self._attachment_owner):
+            registry.clear_server_capabilities(key)
+
+    async def _release_owned_runtime_definitions(
+        self, *, disconnect: bool, preserve_configured: bool = False
+    ) -> None:
         registry = self.context.server_registry if self.context else None
         if registry is None:
             return
-        server_names = set(registry.registry)
-        server_names.update(self._attached_server_names)
-        server_names.update(self._attachment_configs)
-        for server_name in server_names:
-            attachment_owned = self._attachment_owner in registry.get_attachment_owners(server_name)
-            if attachment_owned:
-                registry.release_attachment(
-                    server_name,
-                    owner=self._attachment_owner,
-                )
-            if self._runtime_definition_owner in registry.get_runtime_owners(server_name):
-                registry.remove_runtime(
-                    server_name,
-                    owner=self._runtime_definition_owner,
-                )
-            if attachment_owned and disconnect and self._persistent_connection_manager is not None:
-                await self._persistent_connection_manager.disconnect_server(server_name)
+        keep = set(self._servers.configured_keys) if preserve_configured else set()
+        for key in self._servers.keys():
+            owned = self._attachment_owner in registry.get_attachment_owners(key)
+            if owned:
+                self._release_attachment(registry, key)
+            if key not in keep and self._attachment_owner in registry.get_runtime_owners(key):
+                registry.remove_runtime(key, owner=self._attachment_owner)
+            if owned and disconnect and self._persistent_connection_manager is not None:
+                with suppress_shutdown_error("mcp.release_disconnect"):
+                    await self._persistent_connection_manager.disconnect_server(key)
 
     def _get_definition_cache_store(self) -> DefinitionCacheStore | None:
         if self._definition_cache_store is not None:
@@ -1150,14 +1154,6 @@ class MCPAggregator(ContextDependent):
         store = DefinitionCacheStore.from_settings(settings)
         self._definition_cache_store = store
         return store
-
-    def _get_server_config_for_cache(self, server_name: str) -> MCPServerSettings | None:
-        config = self._attachment_configs.get(server_name)
-        if config is not None:
-            return config
-        if self.context is not None and self.context.server_registry is not None:
-            return self.context.server_registry.get_server_config(server_name)
-        return None
 
     def _get_persistent_client(self, server_name: str) -> MCPClientConnection | None:
         manager = self._persistent_connection_manager
@@ -1198,7 +1194,7 @@ class MCPAggregator(ContextDependent):
             oauth_active_map = getattr(manager, "_server_oauth_active", None)
             if isinstance(oauth_active_map, Mapping) and server_name in oauth_active_map:
                 return bool(oauth_active_map[server_name])
-        config = self._get_server_config_for_cache(server_name)
+        config = self._server_config(server_name)
         if config is None:
             return None
         return bool(config.auth is not None and config.auth.oauth)
@@ -1207,7 +1203,7 @@ class MCPAggregator(ContextDependent):
         self, server_name: str
     ) -> tuple[DefinitionCacheStore, str] | None:
         """Resolve the active cache partition without creating a directory or salt."""
-        config = self._get_server_config_for_cache(server_name)
+        config = self._server_config(server_name)
         if config is None or not config.definition_cache:
             return None
         settings = self.context.config if self.context is not None else None
@@ -1314,7 +1310,7 @@ class MCPAggregator(ContextDependent):
                 self._delete_persisted_tools(server_name)
             return
 
-        config = self._get_server_config_for_cache(server_name)
+        config = self._server_config(server_name)
         store = self._get_definition_cache_store()
         if config is None or store is None:
             return
@@ -1355,7 +1351,7 @@ class MCPAggregator(ContextDependent):
         return {
             name: view
             for name, view in scoped.items()
-            if view.attachment_id == self._server_attachment_ids.get(name)
+            if view.attachment_id == self._servers.attachment_id(name)
             and view.principal == principal
         }
 
@@ -1387,9 +1383,12 @@ class MCPAggregator(ContextDependent):
             bearer = request_bearer_token.get()
             if state.request_scoped and bearer:
                 # Copy on write: simultaneous requests may share a parent context.
+                attachment_id = self._servers.attachment_id(server_name)
+                if attachment_id is None:
+                    raise RuntimeError(f"No attachment for request-scoped server '{server_name}'")
                 view = _RequestTools(
                     hashlib.sha256(bearer.encode()).digest(),
-                    self._server_attachment_ids[server_name],
+                    attachment_id,
                     tools,
                     apps,
                     state,
@@ -1430,7 +1429,7 @@ class MCPAggregator(ContextDependent):
             if tag is not None:
                 tool_tags[tool.name] = tag
 
-        config = self._get_server_config_for_cache(server_name)
+        config = self._server_config(server_name)
         bypass = config is not None and not config.definition_cache
         mode: ServerToolCacheMode = existing.mode if existing else ("bypass" if bypass else "ttl")
         return ServerToolCacheState(
@@ -1567,16 +1566,19 @@ class MCPAggregator(ContextDependent):
         options: MCPAttachOptions | None = None,
     ) -> MCPAttachResult:
         self._bind_or_assert_owner_loop("attach_server")
-        server_name = self._resolve_server_key(server_name)
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("MCP aggregator is closed")
+            # An explicit definition or exact registry key always beats a display alias.
+            if server_config is None and self._server_config(server_name) is None:
+                server_name = self._resolve_server_key(server_name)
             async with self._attachment_locks.setdefault(server_name, Lock()):
                 result = await self._attach_server_locked(
                     server_name=server_name,
                     server_config=server_config,
                     options=options,
                 )
+                assert result is not None  # Manual attachment never tolerates failures.
         if self._events is not None:
             self._events.clear_descriptor_cache(server_name)
         # load_servers subscribes for the servers it attaches once it has finished.
@@ -1590,20 +1592,19 @@ class MCPAggregator(ContextDependent):
         server_name: str,
         server_config: MCPServerSettings | None,
         options: MCPAttachOptions | None,
-    ) -> MCPAttachResult:
+        pending: dict[str, asyncio.Task[MCPClientCallbackRuntime]] | None = None,
+        tolerate_failure: bool = False,
+    ) -> MCPAttachResult | None:
         attach_options = options or MCPAttachOptions()
         server_registry = self._require_server_registry()
 
         resolved_config = self._resolve_attach_server_config(
-            server_name,
-            server_config,
-            attach_options,
-            server_registry,
+            server_name, server_config, server_registry
         )
         existing_tool_names = self._attached_tool_names(server_name)
         existing_prompt_names = self._attached_prompt_names(server_name)
 
-        already_attached = server_name in self._attached_server_names
+        already_attached = self._servers.is_attached(server_name)
         if already_attached and not attach_options.force_reconnect:
             return self._already_attached_result(
                 server_name,
@@ -1612,73 +1613,103 @@ class MCPAggregator(ContextDependent):
                 existing_prompt_names,
             )
 
-        previous_identity = (
-            self.server_identity(server_name)
-            if already_attached and attach_options.force_reconnect
-            else None
-        )
-        self._attachment_configs[server_name] = resolved_config
-        if (
-            already_attached
-            and attach_options.force_reconnect
-            and previous_identity is not None
-            and self.server_identity(server_name) != previous_identity
-            and self._tasks is not None
-        ):
-            await self._tasks.stop_for_server(server_name)
-        server_registry.register_attachment(
-            server_name,
-            owner=self._attachment_owner,
-        )
-        callback_runtime: MCPClientCallbackRuntime | None = None
-        try:
-            await self._clear_capabilities_for_forced_reconnect(server_name, attach_options)
-            if self.connection_persistence:
-                startup = self._startup_connections.pop(server_name, None)
-                if startup is not None:
-                    callback_runtime = await startup
-                else:
-                    callback_runtime = await self._connect_persistent_server(
-                        server_name,
-                        resolved_config,
-                        attach_options,
-                    )
-            discovery = await self._discover_server_attachment(
+        previous_identity = self.server_identity(server_name) if already_attached else None
+        owned_definition = self._attachment_owner in server_registry.get_runtime_owners(server_name)
+        if not pending or server_name not in pending:
+            resolved_config = self._servers.begin(
                 server_name,
-                allow_disk_hydration=not attach_options.force_reconnect,
+                resolved_config,
+                reconnect_override=attach_options.reconnect_on_disconnect,
+            )
+        failure: StartupFailure | None = None
+        try:
+            if not owned_definition:
+                self._claim_runtime_definition(server_registry, server_name)
+            if already_attached:
+                # A reconnect invalidates the old catalog and all prepared calls immediately.
+                self._clear_server_indexes(server_name)
+                if (
+                    self._tasks is not None
+                    and self.server_identity(server_name) != previous_identity
+                ):
+                    await self._tasks.stop_for_server(server_name)
+
+            server_registry.register_attachment(server_name, owner=self._attachment_owner)
+            callback_runtime: MCPClientCallbackRuntime | None = None
+            try:
+                if self.connection_persistence:
+                    if pending and server_name in pending:
+                        # Transfer ownership only as we start awaiting the handshake.
+                        callback_runtime = await pending.pop(server_name)
+                    else:
+                        callback_runtime = await self._connect_persistent_server(
+                            server_name, resolved_config, attach_options
+                        )
+                discovery = await self._discover_server_attachment(
+                    server_name, allow_disk_hydration=not attach_options.force_reconnect
+                )
+            except (
+                ServerInitializationError,
+                ServerSessionTerminatedError,
+                MCPError,
+                OAuthError,
+                anyio.EndOfStream,
+                anyio.ClosedResourceError,
+                anyio.BrokenResourceError,
+                httpx2.HTTPError,
+                OSError,
+            ) as exc:
+                # Only server I/O can produce a retryable target. Never classify
+                # cancellation, configuration or publication errors as offline.
+                if tolerate_failure or self._servers.previous_phase(server_name).can_reconnect:
+                    failure = StartupFailure.from_error(exc)
+                raise
+
+            result = self._attached_result(
+                server_name=server_name,
+                resolved_config=resolved_config,
+                already_attached=already_attached,
+                existing_tool_names=existing_tool_names,
+                existing_prompt_names=existing_prompt_names,
+                discovery=discovery,
             )
             await self._commit_server_attachment(
                 server_name,
                 discovery,
                 runtime_config=server_config,
+                callback_runtime=callback_runtime,
             )
-            if callback_runtime is not None:
-                callback_runtime.mark_subscription_ready()
-        except BaseException:
-            self._attachment_configs.pop(server_name, None)
-            await self._rollback_server_attachment(
-                server_name,
-                clear_existing=already_attached and attach_options.force_reconnect,
-            )
-            if "cli-startup" in server_registry.get_runtime_owners(server_name):
-                server_registry.remove_runtime(server_name, owner="cli-startup")
+        except BaseException as exc:
+            # Unpublish synchronously, even for a first attachment that failed
+            # partway through commit. No observer can see a half-built catalog.
+            self._clear_server_indexes(server_name)
+            self._release_attachment(server_registry, server_name)
+            if pending and server_name in pending:
+                # The batch still owns this attempt. It must stop the task before
+                # aborting CONNECTING and disconnecting the underlying transport.
+                raise
+            if failure is not None:
+                self._servers.fail(server_name, failure)
+            else:
+                self._servers.abort(server_name, cancelled=isinstance(exc, asyncio.CancelledError))
+                if not owned_definition or self._servers.phase(server_name) is ServerPhase.DETACHED:
+                    server_registry.remove_runtime(server_name, owner=self._attachment_owner)
+            if self._persistent_connection_manager is not None:
+                with suppress_shutdown_error("mcp.rollback_disconnect"):
+                    await self._persistent_connection_manager.disconnect_server(server_name)
+            if already_attached:
+                await self._stop_server_background_work(server_name)
+            if failure is not None and tolerate_failure:
+                return None
             raise
 
         self._log_server_initialized()
-        return await self._attached_result(
-            server_name=server_name,
-            resolved_config=resolved_config,
-            already_attached=already_attached,
-            existing_tool_names=existing_tool_names,
-            existing_prompt_names=existing_prompt_names,
-            app_integration_config=discovery.app_integration_config,
-        )
+        return result
 
     def _resolve_attach_server_config(
         self,
         server_name: str,
         server_config: MCPServerSettings | None,
-        attach_options: MCPAttachOptions,
         server_registry: ServerRegistryProtocol,
     ) -> MCPServerSettings:
         if server_config is not None:
@@ -1698,13 +1729,7 @@ class MCPAggregator(ContextDependent):
             resolved_config = server_registry.get_server_config(server_name)
         if resolved_config is None:
             raise ValueError(f"Server '{server_name}' not found in registry")
-
-        if attach_options.reconnect_on_disconnect is None:
-            return resolved_config
-
-        return resolved_config.model_copy(
-            update={"reconnect_on_disconnect": attach_options.reconnect_on_disconnect}
-        )
+        return resolved_config
 
     def _attached_tool_names(self, server_name: str) -> set[str]:
         return {tool.namespaced_tool_name for tool in self._server_to_tool_map.get(server_name, [])}
@@ -1732,16 +1757,6 @@ class MCPAggregator(ContextDependent):
             skills_total=None,
         )
 
-    async def _clear_capabilities_for_forced_reconnect(
-        self,
-        server_name: str,
-        attach_options: MCPAttachOptions,
-    ) -> None:
-        if not attach_options.force_reconnect:
-            return
-        async with self._capabilities_cache_lock:
-            self._capabilities_cache.pop(server_name, None)
-
     async def _connect_persistent_server(
         self,
         server_name: str,
@@ -1760,20 +1775,25 @@ class MCPAggregator(ContextDependent):
         manager = self._require_connection_manager()
         connect = manager.reconnect_server if attach_options.force_reconnect else manager.get_server
         callback_runtime = self._create_callback_runtime(server_name)
-        server_conn = await connect(
-            server_name,
-            server_config=server_config,
-            callback_runtime=callback_runtime,
-            startup_timeout_seconds=attach_options.startup_timeout_seconds,
-            trigger_oauth=attach_options.trigger_oauth,
-            oauth_event_handler=attach_options.oauth_event_handler,
-            allow_oauth_paste_fallback=attach_options.allow_oauth_paste_fallback,
-        )
+        timeout = attach_options.startup_timeout_seconds
+        if timeout is None:
+            timeout = STDIO_STARTUP_TIMEOUT_SECONDS if server_config.transport == "stdio" else 10.0
+        with track_stdio_startup(server_name, server_config.transport) as startup:
+            callback_runtime.stdio_startup = startup
+            server_conn = await connect(
+                server_name,
+                server_config=server_config,
+                callback_runtime=callback_runtime,
+                startup_timeout_seconds=timeout,
+                trigger_oauth=attach_options.trigger_oauth,
+                oauth_event_handler=attach_options.oauth_event_handler,
+                allow_oauth_paste_fallback=attach_options.allow_oauth_paste_fallback,
+            )
         await self._record_connection_negotiation(server_name, server_conn)
         return server_conn._callback_runtime
 
     def _server_tool_patterns(self, server_name: str) -> list[str] | None:
-        config = self._get_server_config_for_cache(server_name)
+        config = self._server_config(server_name)
         return config.tools if config else None
 
     def _visible_server_tools(self, server_name: str, tools: list[Tool]) -> list[NamespacedTool]:
@@ -1824,19 +1844,9 @@ class MCPAggregator(ContextDependent):
                 cache_mode=cache_mode,
             )
         namespaced_tools = self._visible_server_tools(server_name, fetched_tools.tools)
-        self._staged_discovery_tools[server_name] = namespaced_tools
-        try:
-            if cache_mode == "use":
-                _, app_integration_config = await self._evaluate_app_integrations_for_server(
-                    server_name
-                )
-            else:
-                _, app_integration_config = await self._evaluate_app_integrations_for_server(
-                    server_name,
-                    cache_mode=cache_mode,
-                )
-        finally:
-            self._staged_discovery_tools.pop(server_name, None)
+        _, app_integration_config = await self._evaluate_app_integrations_for_server(
+            server_name, tools=namespaced_tools, cache_mode=cache_mode
+        )
         return _AttachmentDiscovery(
             tools=namespaced_tools,
             prompts=prompts,
@@ -1846,40 +1856,39 @@ class MCPAggregator(ContextDependent):
             fetched_tools=fetched_tools,
         )
 
+    def _claim_runtime_definition(
+        self,
+        registry: ServerRegistryProtocol,
+        server_name: str,
+        runtime_config: MCPServerSettings | None = None,
+    ) -> None:
+        """Own the target until detach or close, independently of its connection."""
+        if runtime_config is None:
+            if registry.get_server_origin(server_name) != "runtime":
+                return
+            runtime_config = registry.get_server_config(server_name)
+            if runtime_config is None:
+                raise ValueError(f"Server '{server_name}' not found in registry")
+        registry.register_runtime(server_name, runtime_config, owner=self._attachment_owner)
+        if "cli-startup" in registry.get_runtime_owners(server_name):
+            registry.remove_runtime(server_name, owner="cli-startup")
+
     async def _commit_server_attachment(
         self,
         server_name: str,
         discovery: _AttachmentDiscovery,
         *,
         runtime_config: MCPServerSettings | None = None,
+        callback_runtime: MCPClientCallbackRuntime | None = None,
         is_refresh: bool = False,
     ) -> None:
         async with self._tool_map_lock:
             async with self._prompt_cache_lock:
                 registry = self._require_server_registry()
+                # A new inline definition stays private until discovery succeeds.
                 if runtime_config is not None:
-                    registry.register_runtime(
-                        server_name,
-                        runtime_config,
-                        owner=self._runtime_definition_owner,
-                    )
-                elif registry.get_server_origin(server_name) == "runtime":
-                    registered_config = registry.get_server_config(server_name)
-                    if registered_config is None:
-                        raise ValueError(f"Server '{server_name}' not found in registry")
-                    registry.register_runtime(
-                        server_name,
-                        registered_config,
-                        owner=self._runtime_definition_owner,
-                    )
-                if "cli-startup" in registry.get_runtime_owners(server_name):
-                    registry.remove_runtime(server_name, owner="cli-startup")
-                fetched_tools = getattr(discovery, "fetched_tools", None)
-                # A subscription refresh changes definitions, not the connection a
-                # prepared call is bound to. Only an actual reattach rotates its ID.
-                if fetched_tools is not None and not is_refresh:
-                    self._next_attachment_id += 1
-                    self._server_attachment_ids[server_name] = self._next_attachment_id
+                    self._claim_runtime_definition(registry, server_name, runtime_config)
+                fetched_tools = discovery.fetched_tools
                 self._commit_server_tools_locked(
                     server_name,
                     discovery.tools,
@@ -1903,19 +1912,17 @@ class MCPAggregator(ContextDependent):
                     self._mcp_skill_registries[server_name] = discovery.skill_registry
                     self._mcp_skills.on_registry_refreshed(server_name)
 
+                if fetched_tools is not None and not fetched_tools.hydrated:
+                    self._persist_server_tools_snapshot(server_name, fetched_tools)
+                # Do not overwrite another agent's capabilities if local publication fails.
                 if discovery.capabilities is not None:
-                    registry.set_server_capabilities(
-                        server_name,
-                        discovery.capabilities,
-                    )
-                if server_name not in self.server_names:
-                    self.server_names.append(server_name)
-                if server_name not in self._attached_server_names:
-                    self._attached_server_names.append(server_name)
-
-        fetched_tools_to_persist = getattr(discovery, "fetched_tools", None)
-        if fetched_tools_to_persist is not None and not fetched_tools_to_persist.hydrated:
-            self._persist_server_tools_snapshot(server_name, fetched_tools_to_persist)
+                    registry.set_server_capabilities(server_name, discovery.capabilities)
+                if callback_runtime is not None:
+                    callback_runtime.mark_subscription_ready()
+                # Publication is the final, non-yielding transition. Refreshes
+                # never replace the generation a prepared tool call is bound to.
+                if not is_refresh:
+                    self._servers.attach(server_name)
 
     async def _refresh_attached_server_cache(
         self,
@@ -1926,9 +1933,7 @@ class MCPAggregator(ContextDependent):
         # Serialize with TTL/manual refreshes so an older snapshot cannot win the race.
         async with self._refresh_lock:
             discovery = await self._discover_server_attachment(server_name, cache_mode=cache_mode)
-            await self._commit_server_attachment(
-                server_name, discovery, is_refresh=server_name in self._server_attachment_ids
-            )
+            await self._commit_server_attachment(server_name, discovery, is_refresh=True)
             return discovery.app_integration_config
 
     def selected_materialized_resource_uris(self, server_name: str) -> tuple[str, ...]:
@@ -1945,7 +1950,7 @@ class MCPAggregator(ContextDependent):
             if self._closed:
                 return ()
             async with self._attachment_locks.setdefault(server_name, Lock()):
-                if server_name not in self._attached_server_names:
+                if not self._servers.is_attached(server_name):
                     return ()
                 if state := self._server_cache_states.get(server_name):
                     state.invalidate("subscription refresh")
@@ -1977,56 +1982,25 @@ class MCPAggregator(ContextDependent):
         if self._tasks is not None:
             await self._tasks.stop_for_server(server_name)
 
-    async def _clear_attached_server_state(
-        self,
-        server_name: str,
-        *,
-        registry: ServerRegistryProtocol,
-    ) -> None:
-        async with self._tool_map_lock:
-            for namespaced in self._server_to_tool_map.pop(server_name, []):
-                self._namespaced_tool_map.pop(namespaced.namespaced_tool_name, None)
-            self._server_cache_states.pop(server_name, None)
-            self._server_attachment_ids.pop(server_name, None)
-        async with self._prompt_cache_lock:
-            self._prompt_cache.pop(server_name, None)
-        async with self._capabilities_cache_lock:
-            self._capabilities_cache.pop(server_name, None)
+    def _clear_server_indexes(self, server_name: str) -> None:
+        """Discard all per-attachment projections in one non-yielding operation."""
+        removed = self._server_to_tool_map.pop(server_name, [])
+        if removed:
+            # Two registry keys can share a display namespace. Restore a shadowed
+            # tool rather than deleting another server's entry on rollback.
+            self._namespaced_tool_map = {
+                tool.namespaced_tool_name: tool
+                for tools in self._server_to_tool_map.values()
+                for tool in tools
+            }
+        self._server_cache_states.pop(server_name, None)
+        self._prompt_cache.pop(server_name, None)
+        self._capabilities_cache.pop(server_name, None)
         self._mcp_skill_registries.pop(server_name, None)
         self._mcp_skills.clear_server(server_name)
         self._app_integration_configs.pop(server_name, None)
-        self._attachment_configs.pop(server_name, None)
-        registry.clear_server_capabilities(server_name)
-        registry.remove_runtime(
-            server_name,
-            owner=self._runtime_definition_owner,
-        )
-        self._attached_server_names = [
-            name for name in self._attached_server_names if name != server_name
-        ]
-        self.server_names = [name for name in self.server_names if name != server_name]
-
-    async def _rollback_server_attachment(
-        self,
-        server_name: str,
-        *,
-        clear_existing: bool,
-    ) -> None:
-        registry = self._require_server_registry()
-        registry.release_attachment(
-            server_name,
-            owner=self._attachment_owner,
-        )
-        if self._persistent_connection_manager is not None:
-            with suppress_shutdown_error("mcp.rollback_disconnect"):
-                await self._persistent_connection_manager.disconnect_server(server_name)
-        if clear_existing:
-            await self._stop_server_background_work(server_name)
-            await self._clear_attached_server_state(server_name, registry=registry)
-        else:
-            async with self._capabilities_cache_lock:
-                self._capabilities_cache.pop(server_name, None)
-            registry.clear_server_capabilities(server_name)
+        if self._events is not None:
+            self._events.clear_descriptor_cache(server_name)
 
     def _log_server_initialized(self) -> None:
         logger.info(
@@ -2037,7 +2011,7 @@ class MCPAggregator(ContextDependent):
             },
         )
 
-    async def _attached_result(
+    def _attached_result(
         self,
         *,
         server_name: str,
@@ -2045,14 +2019,12 @@ class MCPAggregator(ContextDependent):
         already_attached: bool,
         existing_tool_names: set[str],
         existing_prompt_names: set[str],
-        app_integration_config: AppServerConfig,
+        discovery: _AttachmentDiscovery,
     ) -> MCPAttachResult:
-        tool_names = self._attached_tool_names(server_name)
-        prompt_names = self._attached_prompt_names(server_name)
-        skills_total = await self._mcp_skills_total(server_name)
-        capabilities = await self._capabilities_for_status(server_name)
-        events_supported = server_supports_mcp_events(capabilities)
-        tasks_supported = server_supports_tasks(capabilities)
+        """Build the result from staged discovery; no I/O after publication."""
+        tool_names = {item.namespaced_tool_name for item in discovery.tools}
+        prompt_names = {prompt.name for prompt in discovery.prompts}
+        skills = discovery.skill_registry
         return MCPAttachResult(
             server_name=self.server_display_name(server_name),
             transport=resolved_config.transport,
@@ -2060,19 +2032,13 @@ class MCPAggregator(ContextDependent):
             already_attached=already_attached,
             tools_added=sorted(tool_names - existing_tool_names),
             prompts_added=sorted(prompt_names - existing_prompt_names),
-            warnings=list(app_integration_config.warnings),
+            warnings=list(discovery.app_integration_config.warnings),
             tools_total=len(tool_names),
             prompts_total=len(prompt_names),
-            skills_total=skills_total,
-            events_supported=events_supported,
-            tasks_supported=tasks_supported,
+            skills_total=len(skills.skills) if skills is not None else None,
+            events_supported=server_supports_mcp_events(discovery.capabilities),
+            tasks_supported=server_supports_tasks(discovery.capabilities),
         )
-
-    async def _mcp_skills_total(self, server_name: str) -> int | None:
-        registry = self._mcp_skill_registries.get(server_name)
-        if registry is None:
-            return None
-        return len(registry.skills)
 
     async def detach_server(self, server_name: str) -> MCPDetachResult:
         self._assert_owner_loop("detach_server")
@@ -2091,7 +2057,8 @@ class MCPAggregator(ContextDependent):
         tools_removed = sorted(tool.namespaced_tool_name for tool in existing_tools)
         prompts_removed = sorted(prompt.name for prompt in existing_prompts)
 
-        if server_name not in self._attached_server_names:
+        phase = self._servers.phase(server_name)
+        if not phase.can_reconnect:
             return MCPDetachResult(
                 server_name=display_name,
                 detached=False,
@@ -2100,14 +2067,15 @@ class MCPAggregator(ContextDependent):
             )
 
         registry = self._require_server_registry()
-        registry.release_attachment(
-            server_name,
-            owner=self._attachment_owner,
-        )
-        if self.connection_persistence and self._persistent_connection_manager is not None:
+        runtime = registry.get_server_origin(server_name) == "runtime"
+        self._servers.detach(server_name, forget=runtime)
+        if phase is ServerPhase.ATTACHED:
+            self._clear_server_indexes(server_name)
+            self._release_attachment(registry, server_name)
+        if runtime:
+            registry.remove_runtime(server_name, owner=self._attachment_owner)
+        if phase is ServerPhase.ATTACHED and self._persistent_connection_manager is not None:
             await self._persistent_connection_manager.disconnect_server(server_name)
-
-        await self._clear_attached_server_state(server_name, registry=registry)
 
         return MCPDetachResult(
             server_name=display_name,
@@ -2117,80 +2085,79 @@ class MCPAggregator(ContextDependent):
         )
 
     @property
+    def server_names(self) -> list[str]:
+        """Locally usable clients, including deferred servers but never failed ones."""
+        return list(self._servers.keys(ServerPhase.CONFIGURED, ServerPhase.ATTACHED))
+
+    @property
     def attached_server_keys(self) -> tuple[str, ...]:
         """Client-managed attachment identities, without display-name deduplication."""
-        return tuple(self._attached_server_names)
+        return self._servers.keys(ServerPhase.ATTACHED)
+
+    @property
+    def provider_server_keys(self) -> tuple[str, ...]:
+        return self._servers.keys(ServerPhase.PROVIDER)
+
+    def mcp_server_inventory(self) -> ServerInventory:
+        registry = self.context.server_registry if self.context else None
+        return self._servers.inventory(
+            self.server_display_name, available=registry.registry if registry is not None else ()
+        )
 
     def list_attached_servers(self) -> list[str]:
-        keys = [*self._attached_server_names, *self._supplemental_attached_server_names]
+        keys = (*self.attached_server_keys, *self.provider_server_keys)
         return unique_preserve_order(self.server_display_name(key) for key in keys)
 
     def attached_server_configs(self) -> dict[str, MCPServerSettings]:
-        registry = self.context.server_registry if self.context else None
-        configs: dict[str, MCPServerSettings] = {}
-        for name in self._attached_server_names:
-            config = self._attachment_configs.get(name)
-            if config is None and registry is not None:
-                config = registry.registry.get(name)
-            if config is None:
-                continue
-            display_name = config.name or name
-            configs[display_name] = config
-        return configs
+        return {
+            self.server_display_name(key): config
+            for key in self.attached_server_keys
+            if (config := self._servers.config(key)) is not None
+        }
 
     def server_display_name(self, server_name: str) -> str:
-        registry = self.context.server_registry if self.context else None
-        config = registry.get_server_config(server_name) if registry is not None else None
+        config = self._server_config(server_name)
         return config.name if config is not None and config.name else server_name
 
     @property
     def tool_cache_selectors(self) -> ServerSelectors:
-        # Cold and provider-managed servers can shadow a local cache's name.
-        # Include them in disambiguation, but never route an action to them.
-        local = [*self._attached_server_names, *self._server_cache_states]
-        keys = [*self.server_names, *local, *self._supplemental_attached_server_names]
-        return ServerSelectors({key: self.server_display_name(key) for key in keys}, eligible=local)
+        # Cold, failed and provider-managed clients participate in disambiguation only.
+        local = [*self.attached_server_keys, *self._server_cache_states]
+        names = {s.key: s.name for s in self.mcp_server_inventory().servers}
+        for key in local:
+            if key not in names:
+                names[key] = self.server_display_name(key)
+        return ServerSelectors(names, eligible=local)
 
     def resolve_server_key(self, server_name: str) -> str:
-        """Resolve a server display name or alias to its canonical internal key."""
+        """Resolve an internal key or a unique display alias. User input uses selectors."""
         return self._resolve_server_key(server_name)
 
     def _resolve_server_key(self, server_name: str) -> str:
-        registry = self.context.server_registry if self.context else None
-        if registry is None:
+        scoped = self._servers.keys()
+        if server_name in scoped:
             return server_name
-        scoped_servers = set(self._configured_server_names)
-        scoped_servers.update(self._attached_server_names)
-        scoped_servers.update(self._attachment_configs)
-        scoped_servers.update(self.server_names)
-        if server_name in scoped_servers:
-            return server_name
-        matches = [key for key in scoped_servers if self.server_display_name(key) == server_name]
-        if len(matches) == 1:
-            return matches[0]
-        return server_name
+        matches = [key for key in scoped if self.server_display_name(key) == server_name]
+        return matches[0] if len(matches) == 1 else server_name
 
     def set_supplemental_attached_servers(self, server_names: Iterable[str]) -> None:
-        self._supplemental_attached_server_names = unique_preserve_order(server_names)
+        self._servers.set_providers(server_names)
 
     def list_configured_detached_servers(self) -> list[str]:
-        configured = set(self._configured_server_names)
-        server_registry = self.context.server_registry if self.context else None
-        if server_registry is not None:
-            configured.update(server_registry.registry.keys())
-        attached = set(self._attached_server_names) | set(self._supplemental_attached_server_names)
-        return sorted({self.server_display_name(name) for name in configured - attached})
+        return sorted(s.label for s in self.mcp_server_inventory().attachable)
 
     async def _evaluate_app_integrations_for_server(
         self,
         server_name: str,
         *,
+        tools: list[NamespacedTool] | None = None,
         cache_mode: CacheMode = "use",
     ) -> tuple[str, AppServerConfig]:
         """Inspect a single server for supported interactive app resources."""
         return await aggregator_app_integrations.evaluate_app_integrations_for_server(
             self,
             server_name,
+            tools=tools,
             cache_mode=cache_mode,
             log=logger,
         )
@@ -2233,6 +2200,8 @@ class MCPAggregator(ContextDependent):
     async def get_capabilities(self, server_name: str) -> ServerCapabilities | None:
         """Get server capabilities if available."""
         server_name = self._resolve_server_key(server_name)
+        if self._servers.phase(server_name) is ServerPhase.FAILED:
+            return None
         if not self.connection_persistence:
             # Check cache under lock (fast path)
             async with self._capabilities_cache_lock:
@@ -2288,7 +2257,7 @@ class MCPAggregator(ContextDependent):
         if not self.initialized:
             await self.load_servers()
         registries: list[McpSkillRegistry] = []
-        for server_name in self._attached_server_names:
+        for server_name in self.attached_server_keys:
             registry = self._mcp_skill_registries.get(server_name)
             if registry is None:
                 registry = await self._scan_mcp_skill_registry(server_name)
@@ -2326,7 +2295,11 @@ class MCPAggregator(ContextDependent):
             True if the server exists, False otherwise
         """
         server_name = self._resolve_server_key(server_name)
-        valid = server_name in self.server_names or server_name in self._attachment_configs
+        valid = self._servers.phase(server_name) in (
+            ServerPhase.CONFIGURED,
+            ServerPhase.CONNECTING,
+            ServerPhase.ATTACHED,
+        )
         if not valid:
             logger.debug(f"Server '{server_name}' not found")
         return valid
@@ -2476,13 +2449,13 @@ class MCPAggregator(ContextDependent):
             server_name=server_name,
             tool_name=local_tool_name,
             primitive_tag=primitive_tag,
-            attachment_id=self._server_attachment_ids.get(server_name),
+            attachment_id=self._servers.attachment_id(server_name),
         )
 
     def get_tool_cache_states(self) -> list[ServerToolCacheState]:
         """Return per-server tool cache states in attached server order."""
         ordered = unique_preserve_order(
-            [*self._attached_server_names, *self._server_cache_states.keys()]
+            [*self.attached_server_keys, *self._server_cache_states.keys()]
         )
         scoped = self._scoped_tools()
         return [
@@ -2497,13 +2470,13 @@ class MCPAggregator(ContextDependent):
         if server_name is not None:
             key = self._resolve_server_key(server_name)
             if key in self._server_cache_states or (
-                not require_state and key in self._attached_server_names
+                not require_state and self._servers.is_attached(key)
             ):
                 return [key]
             raise ValueError(f"MCP server '{server_name}' is not attached.")
         return [
             key
-            for key in self._attached_server_names
+            for key in self.attached_server_keys
             if not require_state or key in self._server_cache_states
         ] or list(self._server_cache_states)
 
@@ -2571,7 +2544,7 @@ class MCPAggregator(ContextDependent):
         failures: list[str] = []
         for key in targets:
             async with self._attachment_locks.setdefault(key, Lock()):
-                if key not in self._attached_server_names and key not in self._server_cache_states:
+                if not self._servers.is_attached(key) and key not in self._server_cache_states:
                     failures.append(f"'{key}': server detached")
                     continue
                 try:
@@ -2598,7 +2571,7 @@ class MCPAggregator(ContextDependent):
             if not self.initialized:
                 await self.load_servers()
 
-            for server_name in list(self._attached_server_names):
+            for server_name in self.attached_server_keys:
                 # Join any in-flight refresh and decide against its replacement state.
                 async with self._attachment_locks.setdefault(server_name, Lock()):
                     state = self._server_cache_states.get(server_name)
@@ -2746,6 +2719,12 @@ class MCPAggregator(ContextDependent):
         challenge prompts are suppressed via ``suppress_interactive_oauth()`` while stored
         credentials and silent token refresh remain active.
         """
+        server_name = self._resolve_server_key(server_name)
+        if self._servers.phase(server_name) is ServerPhase.FAILED:
+            message = f"MCP server '{server_name}' is awaiting explicit reconnect."
+            if error_factory is not None:
+                return error_factory(message)
+            raise ValueError(message)
         label = detail_label or operation_type
         success_flag: bool | None = None
         result: R | None = None
@@ -3326,7 +3305,7 @@ class MCPAggregator(ContextDependent):
                 "Refresh tool definitions and retry."
             )
         if prepared_tags.attachment_id is not None:
-            current_attachment_id = self._server_attachment_ids.get(server_name)
+            current_attachment_id = self._servers.attachment_id(server_name)
             if current_attachment_id != prepared_tags.attachment_id:
                 display = self.server_display_name(server_name)
                 return (
@@ -3392,7 +3371,7 @@ class MCPAggregator(ContextDependent):
             or PreparedToolTagContext(
                 server_name,
                 local_tool_name,
-                attachment_id=self._server_attachment_ids.get(server_name),
+                attachment_id=self._servers.attachment_id(server_name),
             )
         )
 
@@ -3540,7 +3519,7 @@ class MCPAggregator(ContextDependent):
         async with self._attachment_locks.setdefault(server, Lock()):
             if (
                 prepared.attachment_id is not None
-                and prepared.attachment_id != self._server_attachment_ids.get(server)
+                and prepared.attachment_id != self._servers.attachment_id(server)
             ):
                 return None
             scoped = self._scoped_tools().get(server)
@@ -3802,7 +3781,7 @@ class MCPAggregator(ContextDependent):
             if self._closed:
                 return
             async with self._attachment_locks.setdefault(server_name, Lock()):
-                if server_name not in self._attached_server_names:
+                if not self._servers.is_attached(server_name):
                     logger.debug(f"Ignoring tool-list change for unattached server '{server_name}'")
                     return
                 logger.info(f"Tool list changed for server '{server_name}', refreshing tools")
@@ -3843,7 +3822,9 @@ class MCPAggregator(ContextDependent):
                 self._delete_persisted_tools(server_name)
         old_count = len(self._server_to_tool_map.get(server_name, []))
 
-        if not await self.validate_server(server_name):
+        if self._servers.phase(
+            server_name
+        ) is ServerPhase.CONNECTING or not await self.validate_server(server_name):
             error_msg = f"Cannot refresh tools for unknown server '{server_name}'"
             logger.error(error_msg)
             return ToolCacheRefreshResult(
@@ -3859,8 +3840,8 @@ class MCPAggregator(ContextDependent):
             )
 
         async with self._refresh_lock:
-            was_attached = server_name in self._attached_server_names
-            expected_attachment_id = self._server_attachment_ids.get(server_name)
+            was_attached = self._servers.is_attached(server_name)
+            expected_attachment_id = self._servers.attachment_id(server_name)
             old_count = len(self._server_to_tool_map.get(server_name, []))
             try:
                 fetched = await self._fetch_server_tools_snapshot(
@@ -3869,20 +3850,15 @@ class MCPAggregator(ContextDependent):
                 )
                 new_tools = self._visible_server_tools(server_name, fetched.tools)
 
-                self._staged_discovery_tools[server_name] = new_tools
-                try:
-                    _, app_integration_config = await self._evaluate_app_integrations_for_server(
-                        server_name,
-                        cache_mode=cache_mode,
-                    )
-                finally:
-                    self._staged_discovery_tools.pop(server_name, None)
+                _, app_integration_config = await self._evaluate_app_integrations_for_server(
+                    server_name, tools=new_tools, cache_mode=cache_mode
+                )
 
                 # Commit tools and their app metadata together so app-only visibility and
                 # resource validation cannot lag behind a tools/list_changed notification.
                 async with self._tool_map_lock:
-                    current_attachment_id = self._server_attachment_ids.get(server_name)
-                    if (was_attached and server_name not in self._attached_server_names) or (
+                    current_attachment_id = self._servers.attachment_id(server_name)
+                    if (was_attached and not self._servers.is_attached(server_name)) or (
                         expected_attachment_id is not None
                         and current_attachment_id != expected_attachment_id
                     ):
@@ -4043,7 +4019,7 @@ class MCPAggregator(ContextDependent):
         if global_cfg is not None and not global_cfg.enabled:
             return False
         server_key = self._resolve_server_key(server_name)
-        server_cfg = self._get_server_config_for_cache(server_key)
+        server_cfg = self._server_config(server_key)
         server_policy: bool | Literal["static_only"] = (
             server_cfg.skills if server_cfg is not None else True
         )
@@ -4158,7 +4134,7 @@ class MCPAggregator(ContextDependent):
     ) -> bool:
         """Return True if the server's current config declares this (name, arguments) event."""
         resolved = self._resolve_server_key(server_name)
-        config = self._attachment_configs.get(resolved)
+        config = self._servers.config(resolved)
         if config is None and self.context and self.context.server_registry is not None:
             config = self.context.server_registry.get_server_config(resolved)
         if config is None or not config.events:
@@ -4232,7 +4208,7 @@ class MCPAggregator(ContextDependent):
         from urllib.parse import urlsplit
 
         canonical = self._resolve_server_key(server_name)
-        cfg = self._attachment_configs.get(canonical)
+        cfg = self._servers.config(canonical)
         if cfg is None:
             registry = self.context.server_registry if self.context is not None else None
             if registry is None:

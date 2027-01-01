@@ -49,6 +49,7 @@ from fast_agent.mcp.definition_tags import META_PRIMITIVE_TAG_KEY
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
 from fast_agent.mcp.server_declaration import MCPServerDeclaration
 from fast_agent.mcp_server_registry import ServerRegistry
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -166,7 +167,7 @@ async def _attach_aggregator_with_home(
     )
     agg.initialized = True
     for name, cfg in server_configs.items():
-        agg._attachment_configs[name] = cfg
+        agg._servers.begin(name, cfg)
         discovery = await agg._discover_server_attachment(
             name,
             allow_disk_hydration=True,
@@ -1075,7 +1076,7 @@ async def test_nonpersistent_connection_skips_disk_writes(tmp_path: Path) -> Non
         connection_persistence=False,
         context=Context(config=settings, server_registry=registry),
     )
-    agg._attachment_configs["demo"] = server_cfg
+    seed_attachment(agg, "demo", server_cfg)
     from fast_agent.mcp.mcp_aggregator import _FetchedServerTools
 
     agg._persist_server_tools_snapshot(
