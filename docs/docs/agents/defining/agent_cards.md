@@ -213,7 +213,8 @@ This installs:
 - `slash_command(command)` for an allow-listed slash-command surface, including
   `/mcp` and `/skills`;
 - `get_resource(uri, server_name?)` for bundled `internal://` resources and
-  resources from attached MCP servers.
+  resources from attached MCP servers. Images, PDFs, audio and video are returned
+  as media when the current model accepts them.
 
 Use `slash_command("/commands")` to list the commands available to the model.
 The `/mcp` and `/skills` families can connect servers and install or remove

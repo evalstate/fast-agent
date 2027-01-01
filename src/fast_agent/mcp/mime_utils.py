@@ -80,12 +80,12 @@ def guess_file_mime_type(path: Path) -> str:
     if its content is UTF-8 text.
     """
     mime_type = guess_mime_type(str(path))
-    if mime_type == "application/octet-stream" and _is_utf8_text(path.read_bytes()):
+    if mime_type == "application/octet-stream" and is_utf8_text(path.read_bytes()):
         return "text/plain"
     return mime_type
 
 
-def _is_utf8_text(data: bytes) -> bool:
+def is_utf8_text(data: bytes) -> bool:
     if b"\x00" in data:
         return False
     try:
