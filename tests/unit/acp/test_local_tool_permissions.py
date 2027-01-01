@@ -253,3 +253,28 @@ async def test_host_and_environment_have_separate_permission_keys(
         call.kwargs["server_name"] for call in handler.check_permission.await_args_list
     ]
     assert host_key == local_key != remote_key
+
+
+@pytest.mark.asyncio
+async def test_denied_local_function_tool_does_not_run() -> None:
+    ran: list[str] = []
+
+    def local_action(value: str) -> str:
+        ran.append(value)
+        return f"ran:{value}"
+
+    agent = McpAgent(
+        AgentConfig(name="gated-fn", servers=[]),
+        context=Context(),
+        tools=[local_action],
+    )
+    handler = DenyAll()
+    agent.aggregator.set_permission_handler(handler)
+
+    result = await agent.call_tool("local_action", {"value": "blocked"}, "use-local-action")
+
+    assert handler.requests == ["local_action"]
+    assert result.is_error
+    assert isinstance(result.content[0], TextContent)
+    assert "declined permission" in result.content[0].text
+    assert ran == []

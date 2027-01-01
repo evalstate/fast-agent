@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Literal
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp_types import CallToolResult, TextContent, Tool
@@ -15,6 +16,7 @@ from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.mcp.common import McpDestination, create_namespaced_name
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.mcp_aggregator import MCPAggregator, NamespacedTool
+from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ptc.catalog import PtcBindings, ToolRoute
 from fast_agent.ptc.runtime import ProgrammaticToolRuntime
@@ -82,6 +84,26 @@ async def _python_names(agent: McpAgent) -> dict[str, str]:
     """Python function name by tool name."""
     surface = await agent.tool_surface()
     return {tool.tool.name: tool.python_name for tool in surface.tools if tool.python_name}
+
+
+@pytest.mark.asyncio
+async def test_nested_function_requests_local_permission_once() -> None:
+    def greeting() -> str:
+        return "hello"
+
+    agent = await _agent()
+    try:
+        agent.add_tool(build_default_function_tool(greeting))
+        handler = AsyncMock()
+        handler.check_permission.return_value = ToolPermissionResult.allow()
+        agent.aggregator.set_permission_handler(handler)
+        await agent.list_tools()
+
+        assert "hello" in await _run(agent, "await greeting()")
+        handler.check_permission.assert_awaited_once()
+        assert handler.check_permission.await_args.kwargs["server_name"] == "local"
+    finally:
+        await agent.shutdown()
 
 
 @pytest.mark.asyncio
