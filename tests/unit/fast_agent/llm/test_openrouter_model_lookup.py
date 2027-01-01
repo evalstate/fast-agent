@@ -76,7 +76,16 @@ def _openrouter_response(status_code: int, payload: object) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-async def test_lookup_openrouter_models_caches_successful_response(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("other_key", "other_url"),
+    [
+        ("or-other", "https://openrouter.example"),
+        ("or-test", "https://another.example"),
+    ],
+)
+async def test_lookup_openrouter_models_caches_per_key_and_endpoint(
+    monkeypatch, other_key: str, other_url: str
+) -> None:
     clear_openrouter_model_cache()
     _FakeAsyncClient.calls = []
     _FakeAsyncClient.responses = [
@@ -109,7 +118,7 @@ async def test_lookup_openrouter_models_caches_successful_response(monkeypatch) 
         {"Authorization": "Bearer or-test"},
     )
 
-    other = await lookup_openrouter_models("or-other", "https://openrouter.example")
+    other = await lookup_openrouter_models(other_key, other_url)
     assert other.models == []
     assert other.error is None
     assert len(_FakeAsyncClient.calls) == 2

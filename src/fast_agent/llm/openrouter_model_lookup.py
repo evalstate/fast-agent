@@ -73,9 +73,9 @@ class OpenRouterModelLookupResult(BaseModel):
         return bool(self.models)
 
 
-# Keep credential fingerprints local to this in-memory cache.
-_CACHE_HMAC_KEY = secrets.token_bytes(32)
-_OPENROUTER_MODEL_CACHE: dict[str, tuple[float, OpenRouterModelLookupResult]] = {}
+# Namespace model discovery entries to this process, even for the same account.
+_CACHE_NONCE = secrets.token_bytes(32)
+_OPENROUTER_MODEL_CACHE: dict[bytes, tuple[float, OpenRouterModelLookupResult]] = {}
 
 
 def _normalize_base_url(base_url: str | None) -> str:
@@ -87,9 +87,9 @@ def _model_id_text(model_id: str | None) -> str | None:
     return strip_to_none(model_id)
 
 
-def _cache_key(api_key: str, base_url: str) -> str:
-    digest = hmac.digest(_CACHE_HMAC_KEY, api_key.encode("utf-8"), "sha256").hex()
-    return f"{base_url}::{digest}"
+def _cache_key(api_key: str, base_url: str) -> bytes:
+    """Key the endpoint with the bearer token; retain neither value in the cache key."""
+    return hmac.digest(api_key.encode("utf-8"), _CACHE_NONCE + base_url.encode("utf-8"), "sha256")
 
 
 def clear_openrouter_model_cache() -> None:
