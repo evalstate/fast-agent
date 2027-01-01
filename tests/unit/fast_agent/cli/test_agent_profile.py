@@ -21,6 +21,7 @@ from fast_agent.llm.model_url_discovery import resolve_model_url_auth
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.auth.context import request_bearer_token
+from fast_agent.ui.live.stream_renderer import strip_ansi
 from fast_agent.ui.model_picker_common import provider_credential_summary
 from fast_agent.utils.huggingface_hub import use_huggingface_profile
 
@@ -106,8 +107,9 @@ def test_invalid_agent_profile_stops_before_launch(
     with use_huggingface_profile("other"):
         result = CliRunner().invoke(app, ["go", "--agent-profile", name])
         assert result.exit_code == 2
-        assert "--agent-profile" in result.output
-        assert "hf_owner" not in result.output
+        output = strip_ansi(result.output)
+        assert "--agent-profile" in output
+        assert "hf_owner" not in output
         assert get_token() == "hf_other"
 
 

@@ -90,7 +90,8 @@ async def test_lookup_openrouter_models_caches_successful_response(monkeypatch) 
                     }
                 ]
             },
-        )
+        ),
+        _openrouter_response(200, {"data": []}),
     ]
     monkeypatch.setattr(
         "fast_agent.llm.openrouter_model_lookup.httpx.AsyncClient",
@@ -107,6 +108,11 @@ async def test_lookup_openrouter_models_caches_successful_response(monkeypatch) 
         "https://openrouter.example/models/user",
         {"Authorization": "Bearer or-test"},
     )
+
+    other = await lookup_openrouter_models("or-other", "https://openrouter.example")
+    assert other.models == []
+    assert other.error is None
+    assert len(_FakeAsyncClient.calls) == 2
     clear_openrouter_model_cache()
 
 

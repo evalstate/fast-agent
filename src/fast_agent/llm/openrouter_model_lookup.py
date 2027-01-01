@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
+import hmac
+import secrets
 import time
 from typing import TYPE_CHECKING
 
@@ -72,6 +73,8 @@ class OpenRouterModelLookupResult(BaseModel):
         return bool(self.models)
 
 
+# Keep credential fingerprints local to this in-memory cache.
+_CACHE_HMAC_KEY = secrets.token_bytes(32)
 _OPENROUTER_MODEL_CACHE: dict[str, tuple[float, OpenRouterModelLookupResult]] = {}
 
 
@@ -85,7 +88,7 @@ def _model_id_text(model_id: str | None) -> str | None:
 
 
 def _cache_key(api_key: str, base_url: str) -> str:
-    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+    digest = hmac.digest(_CACHE_HMAC_KEY, api_key.encode("utf-8"), "sha256").hex()
     return f"{base_url}::{digest}"
 
 

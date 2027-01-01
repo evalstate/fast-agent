@@ -37,7 +37,7 @@ def discover(pid: int, created_ms: int) -> ClaudeUsage | None:
     # A stale PID file can survive a crash. Claude records Linux start ticks;
     # elsewhere rely on its PID and launch timestamp, not a Linux-specific ID.
     if sys.platform == "linux" and pointer.get("procStart"):
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         if stat.rsplit(")", 1)[1].split()[19] != str(pointer["procStart"]):
             return None
     sid = str(UUID(pointer["sessionId"]))

@@ -470,7 +470,8 @@ class NativeWorkerLedger(BaseModel):
 
 
 @lru_cache(maxsize=128)
-def _native_ledger(path: Path, mtime_ns: int, size: int) -> NativeWorkerLedger:
+def _native_ledger(path: Path, _mtime_ns: int, _size: int) -> NativeWorkerLedger:
+    """Use file metadata in the cache key so rewritten ledgers are reloaded."""
     return NativeWorkerLedger.model_validate_json(path.read_bytes())
 
 

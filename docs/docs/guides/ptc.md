@@ -108,10 +108,13 @@ Each `exec_sandbox` call starts fresh. With canonical tool names and type
 checking enabled, this explicit Python pattern works without a decorator:
 
 ```python
-await store("helper", """
+await store(
+    "helper",
+    """
 def latest(rows):
     return max(rows, key=lambda row: row["day"])
-""")
+""",
+)
 exec(await load("helper"))
 latest([{"day": 1}, {"day": 2}])
 ```
