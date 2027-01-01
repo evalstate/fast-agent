@@ -459,6 +459,22 @@ def test_cleanup_lock_files_and_session_closed_error(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_history_exporter_expands_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    saved = await HistoryExporter.save(_stub_agent(), "~/chat.json")
+
+    assert saved == str(home / "chat.json")
+    assert load_messages(saved)[0].content == [TextContent(type="text", text="hello world")]
+    assert not (tmp_path / "~").exists()
+
+
+@pytest.mark.asyncio
 async def test_history_exporter_save_atomic_0600_json_and_delimited(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -61,7 +61,7 @@ class HistoryExporter:
             target = filename
 
         messages = agent.message_history
-        target_path = Path(target)
+        target_path = Path(target).expanduser()
         # Serialize on the event loop so the snapshot is consistent, then
         # hand the (potentially multi-MB) atomic fsynced write to a worker thread.
         if strip_casefold(target_path.suffix) == ".json":
@@ -90,4 +90,4 @@ class HistoryExporter:
                 with contextlib.suppress(BaseException):
                     await asyncio.shield(exec_fut)
             raise
-        return target
+        return str(target_path)
