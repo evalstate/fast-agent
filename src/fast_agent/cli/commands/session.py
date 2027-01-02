@@ -85,9 +85,14 @@ def list_sessions(ctx: typer.Context) -> None:
 
     with closing(_manager(ctx)) as manager:
         sessions = manager.list_sessions(include_empty=False)
-    if not sessions:
-        typer.echo("No sessions in this workspace.")
-        return
+        if not sessions:
+            typer.echo("No sessions in this workspace.")
+            if (manager.home_dir / "sessions").is_dir():
+                typer.echo(
+                    "Preview older sessions with fast-agent session migrate, "
+                    "or copy and resume one with fast-agent --resume <id>."
+                )
+            return
     labels = session_display_names(sessions)
     typer.echo(f"{'Last active':16}  {'Label':7}  {'Directory':33}  Title or first message")
     for session in sessions:

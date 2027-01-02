@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from fast_agent.session.journal.runtime import LocalSession
 
 app = typer.Typer(
-    help="Local v9 sessions on POSIX storage. Maintenance requires an exact ID.",
+    help="Local v9 journals. Maintenance requires an exact session ID.",
     add_completion=False,
     no_args_is_help=True,
 )
@@ -73,7 +73,7 @@ def _command(
 
 @app.command("list")
 def sessions(ctx: typer.Context) -> None:
-    """List dedicated single-agent journals; use export --list for application sessions."""
+    """List dedicated single-agent journals; use fast-agent session list for regular chats."""
     with _command(ctx) as host:
         index = host.list_sessions()
         for manifest in index.sessions:

@@ -157,10 +157,10 @@ def resume_not_found_message(session_id: str) -> str:
 
     message = f"Session not found: {session_id!r}"
     if journal_selector_prefix(session_id):
-        message += "\nUse the full ID if the label is ambiguous. List sessions with fast-agent export --list."
+        message += "\nUse fast-agent session list to find the full ID if the label is ambiguous."
     else:
         message += (
-            "\nList sessions with fast-agent export --list. "
+            "\nList sessions with fast-agent session list. "
             "To preview migration of older sessions, run fast-agent session migrate."
         )
     return message

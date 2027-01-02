@@ -153,9 +153,12 @@ def test_resume_copies_once_without_changing_legacy(cli: _Cli, legacy: Path, sel
     assert _contents(legacy) == before
 
 
-def test_empty_list_points_to_older_sessions_without_copying(cli: _Cli, legacy: Path) -> None:
+@pytest.mark.parametrize("command", [("export", "--list"), ("session", "list")])
+def test_empty_list_points_to_older_sessions_without_copying(
+    cli: _Cli, legacy: Path, command: tuple[str, str]
+) -> None:
     before = _contents(legacy)
-    result = _invoke(cli, "export", "--list")
+    result = _invoke(cli, *command)
     assert result.returncode == 0, result.stderr
     assert "fast-agent session migrate" in " ".join((result.stdout + result.stderr).split())
     assert not list((cli.cwd / ".fast-agent/sessions-v9").glob("*/session.json"))
