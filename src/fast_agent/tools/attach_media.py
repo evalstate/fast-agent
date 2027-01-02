@@ -162,6 +162,7 @@ def normalize_attach_media_max_bytes(value: object) -> int:
 def build_attach_media(
     source: str,
     *,
+    root_directory: Path | None = None,
     base_directory: Path,
     mime_type: str | None = None,
     name: str | None = None,
@@ -175,6 +176,7 @@ def build_attach_media(
     max_byte_limit = normalize_attach_media_max_bytes(max_bytes)
     source_info = _classify_source(
         source,
+        root_directory=root_directory,
         base_directory=base_directory,
         mime_type=mime_type,
         name=name,
@@ -465,6 +467,7 @@ def _preparation_facts(
 def _classify_source(
     source: str,
     *,
+    root_directory: Path | None = None,
     base_directory: Path,
     mime_type: str | None,
     name: str | None,
@@ -474,19 +477,21 @@ def _classify_source(
         raise ValueError("Error: 'source' argument is required and must be a non-empty string")
 
     normalized_mime = normalize_mime_type(mime_type) if mime_type else None
+
+    def local_source(path: Path) -> _SourceInfo:
+        resolved = (path if path.is_absolute() else base_directory / path).resolve()
+        if root_directory is not None and not resolved.is_relative_to(root_directory):
+            raise ValueError("Attachment is outside the configured root directory")
+        return _local_source_info(raw_source, resolved, normalized_mime, name)
+
     local_path = Path(raw_source).expanduser()
     if local_path.is_absolute():
-        return _local_source_info(raw_source, local_path.resolve(), normalized_mime, name)
+        return local_source(local_path)
 
     parsed = urlparse(raw_source)
 
     if parsed.scheme == "file":
-        local_path = file_uri_to_path(parsed).expanduser()
-        if not local_path.is_absolute():
-            local_path = (base_directory / local_path).resolve()
-        else:
-            local_path = local_path.resolve()
-        return _local_source_info(raw_source, local_path, normalized_mime, name)
+        return local_source(file_uri_to_path(parsed).expanduser())
 
     if is_provider_fetchable_uri(raw_source):
         inferred_mime = normalized_mime or _infer_remote_mime(raw_source)
@@ -510,8 +515,7 @@ def _classify_source(
             "internal:// or MCP resource URIs"
         )
 
-    local_path = (base_directory / local_path).resolve()
-    return _local_source_info(raw_source, local_path, normalized_mime, name)
+    return local_source(local_path)
 
 
 def _validate_attachment(
