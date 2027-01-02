@@ -20,6 +20,7 @@ _IMMEDIATE_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "/mcp": frozenset({"", "status", "list", "cache", "discover"}),
     "/events": frozenset({"", "select"}),
     "/tools": frozenset({"", "select", "browse", "explore"}),
+    "/helpers": frozenset({""}),
     "/skills": frozenset(
         {
             "",

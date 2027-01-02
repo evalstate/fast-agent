@@ -321,6 +321,13 @@ def _tool_detail(entry: ToolEntry, *, scroll: int, code_tool: str | None = None)
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ToolSheetFollowup:
+    """Follow-up slash command requested from ``ToolCapabilitySheet`` (e.g. jump to ``/helpers``)."""
+
+    command: str
+
+
 class ToolCapabilitySheet(FilterListNavMixin):
     """Unified interactive sheet for ``/tools``, ``/tools select``, and ``Alt+T`` staging."""
 
@@ -343,6 +350,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
         ]
         | None = None,
         is_turn_active: Callable[[], bool] | None = None,
+        helper_count: int = 0,
     ) -> None:
         self._model = model
         self._intent: Literal["explore", "stage"] = intent
@@ -352,6 +360,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
         self._on_toggle_plugin_tools = on_toggle_plugin_tools
         self._on_refresh_mcp_cache = on_refresh_mcp_cache
         self._is_turn_active = is_turn_active
+        self._helper_count = max(0, helper_count)
 
         self._tool_filter = _ToolFilter.ALL
         self._initial_staged: frozenset[str] = frozenset(
@@ -422,6 +431,13 @@ class ToolCapabilitySheet(FilterListNavMixin):
 
     def _turn_active(self) -> bool:
         return bool(self._is_turn_active()) if self._is_turn_active is not None else False
+
+    def _can_jump_helpers(self) -> bool:
+        return (
+            self._helper_count > 0
+            and self._intent == "explore"
+            and self._staged == self._initial_staged
+        )
 
     def _entry_by_python_name(self) -> dict[str, ToolEntry]:
         mapping: dict[str, ToolEntry] = {}
@@ -770,6 +786,8 @@ class ToolCapabilitySheet(FilterListNavMixin):
         actions: list[SheetHint] = []
         if self._model.code_tool:
             actions.append(self._tool_filter.hint())
+        if self._can_jump_helpers():
+            actions.append(action_hint("ctrl+o", f"helpers ({self._helper_count})"))
         if cur is not None:
             if cur.entry is not None:
                 actions.append(action_hint("ctrl+y", "copy definition"))
@@ -879,7 +897,7 @@ class ToolCapabilitySheet(FilterListNavMixin):
             self._cursor = self._first_leaf_index(self._visible_rows())
             self._detail_scroll = 0
 
-    def handle(self, event: InputEvent) -> SheetStep[ToolStagingResult | None]:
+    def handle(self, event: InputEvent) -> SheetStep[ToolStagingResult | ToolSheetFollowup | None]:
         self._status = ""
 
         if isinstance(event, PasteEvent):
@@ -924,6 +942,9 @@ class ToolCapabilitySheet(FilterListNavMixin):
             self._cursor = self._first_leaf_index(self._visible_rows())
             self._detail_scroll = 0
             return SheetStep()
+
+        if name == "ctrl_o" and self._can_jump_helpers():
+            return SheetStep(done=True, result=ToolSheetFollowup("/helpers"))
 
         if name == "ctrl_space":
             self._toggle_current()

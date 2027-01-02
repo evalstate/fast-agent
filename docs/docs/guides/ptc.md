@@ -251,12 +251,15 @@ values. In the example above, the key is `helper` and the function is `latest`.
   `@persist` definition. You can inspect it, but checked reload requires a
   fresh literal store.
 
-Use `/helpers` at the terminal to list helpers. These commands don't run the
-source or add it to a model request:
+Use `/helpers` at the terminal to open the interactive helpers sheet (browse
+syntax-highlighted Python source, unified diffs, activity logs, copy with
+`ctrl+y`, or export with `ctrl+e`; you can also jump there from `/tools` with
+`ctrl+o`). These commands don't run the source or add it to a model request:
 
 | Command | Result |
 | --- | --- |
-| `/helpers show latest` | Display the saved declaration. |
+| `/helpers list` | Print a plain transcript listing of saved helpers. |
+| `/helpers show latest` | Display the syntax-highlighted saved declaration. |
 | `/helpers log [latest]` | Show saves, edits, removals, body entries and checked reloads by cell and model. |
 | `/helpers diff latest` | Compare with the previous saved declaration. |
 | `/helpers diff latest@abc123 latest@def456` | Compare two retained revisions. Use unique prefixes from the log. |

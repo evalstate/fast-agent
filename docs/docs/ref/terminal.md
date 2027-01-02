@@ -162,9 +162,10 @@ When an agent saves a [Python helper](../guides/ptc.md#inspecting-session-helper
 **F4 → 5** also shows its signature, revision and author model when known.
 Native helpers show total calls and the number of later cells that used the
 revision. Stored helpers show the key and checked reloads, not calls.
-Use `/helpers` to list them,
-`/helpers show <name>` for source, `/helpers log` for activity, and
-`/helpers diff <name>` to compare revisions. [Local resume](../guides/ptc.md#resuming-a-saved-helper)
+Use `/helpers` to open the interactive helpers sheet (or jump there with
+`ctrl+o` from `/tools` when helpers exist), `/helpers list` for a transcript
+listing, `/helpers show <name>` for syntax-highlighted source, `/helpers log`
+for activity, and `/helpers diff <name>` to compare revisions. [Local resume](../guides/ptc.md#resuming-a-saved-helper)
 keeps the current native revisions and call counts, not earlier diffs or events.
 **Restored · source only** identifies a stored literal, not a callable helper.
 

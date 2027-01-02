@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import base64
-import hashlib
+import os
 import shutil
 import subprocess
-from pathlib import Path
+import tempfile
 
 from fast_agent.ui.terminal_streams import emit_tty_control
 
@@ -80,19 +80,20 @@ def copy_text_pure(
     *,
     stream: object | None = None,
     try_system_clipboard: bool = True,
+    preserve: bool = False,
 ) -> bool:
-    """Copy chrome-free text via OSC 52, falling back to local OS clipboard only if OSC 52 fails."""
-    cleaned = strip_copy_chrome(text)
-    if not cleaned:
+    """Copy text via OSC 52, falling back to local OS clipboard only if OSC 52 fails."""
+    payload = text if preserve else strip_copy_chrome(text)
+    if not payload:
         return False
 
-    seq = format_osc52_sequence(cleaned)
+    seq = format_osc52_sequence(payload)
     if seq is not None:
         if emit_tty_control(seq, stream=stream):
             return True
 
     if try_system_clipboard:
-        return _write_system_clipboard(cleaned)
+        return _write_system_clipboard(payload)
     return False
 
 
@@ -102,23 +103,31 @@ def copy_text_with_fallback_file(
     label: str = "snippet",
     stream: object | None = None,
     try_system_clipboard: bool = True,
+    preserve: bool = False,
 ) -> tuple[bool, str]:
-    """Copy pure text to clipboard or save it to ``/tmp/fast-agent-copy-<hash>.txt`` on failure."""
-    cleaned = strip_copy_chrome(text)
-    if not cleaned:
+    """Copy text to clipboard or save it to a private ``0600`` temp file on failure."""
+    payload = text if preserve else strip_copy_chrome(text)
+    if not payload:
         return (False, f"nothing to copy ({label})")
 
     if copy_text_pure(
-        cleaned,
+        payload,
         stream=stream,
         try_system_clipboard=try_system_clipboard,
+        preserve=preserve,
     ):
         return (True, f"copied {label}")
 
-    short_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:8]
-    out_path = Path("/tmp") / f"fast-agent-copy-{short_hash}.txt"
     try:
-        out_path.write_text(cleaned, encoding="utf-8")
+        fd, out_path = tempfile.mkstemp(prefix="fast-agent-copy-", suffix=".txt")
+        try:
+            os.fchmod(fd, 0o600)
+            stream_out = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with stream_out:
+            stream_out.write(payload)
         return (False, f"saved to {out_path}")
     except OSError:
         return (False, f"copy failed: {label}")

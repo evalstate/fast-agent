@@ -37,6 +37,7 @@ class CommandMessage:
     agent_name: str | None = None
     render_markdown: bool = False
     verbatim: bool = False
+    language: str | None = None
     markdown_styles: tuple["MarkdownTextStyle", ...] = ()
     metadata: dict[str, object] = field(default_factory=dict)
     post_content: RenderableType | None = None
@@ -71,6 +72,7 @@ class CommandOutcome:
         agent_name: str | None = None,
         render_markdown: bool = False,
         verbatim: bool = False,
+        language: str | None = None,
         markdown_styles: tuple["MarkdownTextStyle", ...] = (),
         metadata: Mapping[str, object] | None = None,
         post_content: RenderableType | None = None,
@@ -84,6 +86,7 @@ class CommandOutcome:
                 agent_name=agent_name,
                 render_markdown=render_markdown,
                 verbatim=verbatim,
+                language=language,
                 markdown_styles=markdown_styles,
                 metadata=dict(metadata) if metadata is not None else {},
                 post_content=post_content,

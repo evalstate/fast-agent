@@ -20,7 +20,7 @@ def _formatted_message_text(message: "CommandMessage") -> str | None:
     if strip_to_none(plain_text) is None:
         return None
     if message.verbatim:
-        text = markdown_code_block(plain_text)
+        text = markdown_code_block(plain_text, language=message.language or "")
     elif message.render_markdown:
         text = plain_text.strip()
     else:

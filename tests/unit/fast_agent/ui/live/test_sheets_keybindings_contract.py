@@ -38,10 +38,12 @@ from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.events_extension import EventDescriptor
 from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
 from fast_agent.plugins.models import PluginToolCall
+from fast_agent.ptc.helper_history import HelperCell, HelperHistory
 from fast_agent.tools.tool_surface import SurfaceTool, ToolExposure, ToolSurface
 from fast_agent.ui.live.a2a_sheet import A2AAgentSheet
 from fast_agent.ui.live.composer_sheets import HistorySearchSheet, QueueSheet
 from fast_agent.ui.live.find_file_sheet import FindFileSheet
+from fast_agent.ui.live.helpers_sheet import HelpersSheet
 from fast_agent.ui.live.image_gen_sheet import ImageGenSheet
 from fast_agent.ui.live.model import (
     ElicitationFieldSpec,
@@ -432,6 +434,18 @@ def _make_image_gen_sheet() -> ImageGenSheet:
     )
 
 
+def _make_helpers_sheet() -> HelpersSheet:
+    history = HelperHistory()
+    history.native_saved(
+        HelperCell(1, "test-model"),
+        name="run",
+        source="async def run(x: int) -> int:\n    return x * 2",
+        signature="async run(x: int)",
+        revision="a" * 64,
+    )
+    return HelpersSheet(lambda: history, session_helpers=True)
+
+
 def _all_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
     return [
         ("ListSheet", _make_list_sheet()),
@@ -445,6 +459,7 @@ def _all_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
         ("ModelPickerSheet", _make_model_picker_sheet()),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
         ("McpServerSheet", _make_mcp_sheet()),
         ("A2AAgentSheet", _make_a2a_sheet()),
@@ -533,6 +548,7 @@ def test_ctrl_c_closes_filter_sheets_even_with_non_empty_query(tmp_path: Path) -
         ("ModelPickerSheet", _make_model_picker_sheet()),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
         ("ImageGenSheet", _make_image_gen_sheet()),
     ]
@@ -715,6 +731,7 @@ def test_ctrl_d_does_not_close_filter_sheets_when_query_non_empty(tmp_path: Path
         ("ModelPickerSheet", _make_model_picker_sheet()),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
         ("ImageGenSheet", _make_image_gen_sheet()),
     ]
@@ -775,6 +792,7 @@ def _detail_scroll_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[An
         ("ModelPickerSheet", mp),
         ("SkillCapabilitySheet", sk),
         ("ToolCapabilitySheet", tc),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("McpServerSheet", mcp),
         ("ImageGenSheet", _make_image_gen_sheet()),
     ]
@@ -828,6 +846,7 @@ def test_ctrl_w_deletes_word_backward_in_every_filterable_sheet(tmp_path: Path) 
         ("ModelPickerSheet", _make_model_picker_sheet(), "foo bar", "foo "),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path), "pdf bar", "pdf "),
         ("ToolCapabilitySheet", _make_tool_capability_sheet(), "foo bar", "foo "),
+        ("HelpersSheet", _make_helpers_sheet(), "foo bar", "foo "),
         ("EventsPickerSheet", _make_events_sheet(), "github", ""),
         ("ImageGenSheet", _make_image_gen_sheet(), "foo bar", "foo "),
     ]
@@ -853,6 +872,7 @@ def test_question_mark_and_f1_detail_toggle_consistency(tmp_path: Path) -> None:
         ("ModelPickerSheet", _make_model_picker_sheet(), "_show_detail"),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path), "_show_detail"),
         ("ToolCapabilitySheet", _make_tool_capability_sheet(), "_show_detail"),
+        ("HelpersSheet", _make_helpers_sheet(), "_show_detail"),
         ("EventsPickerSheet", _make_events_sheet(), "_show_preview"),
         ("ImageGenSheet", _make_image_gen_sheet(), "_show_detail"),
     ]

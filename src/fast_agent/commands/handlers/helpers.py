@@ -17,7 +17,12 @@ from fast_agent.utils.text import sanitize_display_text
 
 if TYPE_CHECKING:
     from fast_agent.commands.context import CommandContext
-    from fast_agent.ptc.helper_history import HelperEvent, HelperHistory, HelperRevision
+    from fast_agent.ptc.helper_history import (
+        HelperEvent,
+        HelperHistory,
+        HelperRevision,
+        HelperSummary,
+    )
 
 
 def _listing(history: HelperHistory, *, session_helpers: bool = False) -> str:
@@ -51,16 +56,20 @@ def _listing(history: HelperHistory, *, session_helpers: bool = False) -> str:
     return "\n".join(lines)
 
 
-def _log(history: HelperHistory, ref: str | None) -> str:
+def format_helper_log(
+    history: HelperHistory,
+    target: HelperSummary | None = None,
+    *,
+    pin_revision: bool = False,
+) -> str:
     events = history.events
-    if ref:
-        item = history.resolve(ref).summary
+    if target is not None:
         events = tuple(
             event
             for event in events
-            if event.native == item.native
-            and event.key == item.key
-            and ("@" not in ref or event.revision == item.revision)
+            if event.native == target.native
+            and event.key == target.key
+            and (not pin_revision or event.revision == target.revision)
         )
     lines = ["Helper activity · local sandbox cells"]
     if history.truncated:
@@ -78,16 +87,15 @@ def _log(history: HelperHistory, ref: str | None) -> str:
     return "\n".join(lines)
 
 
-def _diff(history: HelperHistory, refs: list[str]) -> str:
-    after = history.resolve(refs[-1])
-    if len(refs) == 2:
-        before = history.resolve(refs[0])
-    else:
-        if after not in history.current():
-            raise ValueError("Use /helpers diff <name> or /helpers diff <old-ref> <new-ref>.")
-        before = history.previous(after.summary.key, native=after.summary.native)
-        if before is None:
-            raise ValueError("No previous revision retained for this helper.")
+def _log(history: HelperHistory, ref: str | None) -> str:
+    target = history.resolve(ref).summary if ref else None
+    return format_helper_log(history, target, pin_revision=bool(ref and "@" in ref))
+
+
+def format_helper_diff(
+    before: HelperRevision,
+    after: HelperRevision,
+) -> tuple[str, str | None]:
     lines = difflib.unified_diff(
         before.source.splitlines(),
         after.source.splitlines(),
@@ -102,8 +110,23 @@ def _diff(history: HelperHistory, refs: list[str]) -> str:
         and before.source == after.source
         and before.summary.revision != after.summary.revision
     ):
-        return f"{before.summary.ref} → {after.summary.ref}: bindings changed; same source."
-    return diff or "No source lines changed."
+        return (f"{before.summary.ref} → {after.summary.ref}: bindings changed; same source.", None)
+    if diff:
+        return (diff, "diff")
+    return ("No source lines changed.", None)
+
+
+def _diff(history: HelperHistory, refs: list[str]) -> tuple[str, str | None]:
+    after = history.resolve(refs[-1])
+    if len(refs) == 2:
+        before = history.resolve(refs[0])
+    else:
+        if after not in history.current():
+            raise ValueError("Use /helpers diff <name> or /helpers diff <old-ref> <new-ref>.")
+        before = history.previous(after.summary.key, native=after.summary.native)
+        if before is None:
+            raise ValueError("No previous revision retained for this helper.")
+    return format_helper_diff(before, after)
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -143,7 +166,7 @@ def _export(revisions: tuple[HelperRevision, ...], events: tuple[HelperEvent, ..
     return root
 
 
-def _session_helpers_enabled(agent: object, ctx: CommandContext) -> bool:
+def session_helpers_enabled(agent: object, ctx: CommandContext) -> bool:
     config = getattr(getattr(agent, "context", None), "config", None) or ctx.settings
     ptc = getattr(config, "ptc", None)
     return getattr(ptc, "function_persistence", "off") == "session"
@@ -151,13 +174,13 @@ def _session_helpers_enabled(agent: object, ctx: CommandContext) -> bool:
 
 async def _inspect(
     history: HelperHistory, action: str, refs: list[str], *, session_helpers: bool = False
-) -> str:
+) -> tuple[str, str | None]:
     if action == "list" and not refs:
-        return _listing(history, session_helpers=session_helpers)
+        return (_listing(history, session_helpers=session_helpers), None)
     if action == "show" and len(refs) == 1:
-        return history.resolve(refs[0]).source
+        return (history.resolve(refs[0]).source, "python")
     if action == "log" and len(refs) <= 1:
-        return _log(history, refs[0] if refs else None)
+        return (_log(history, refs[0] if refs else None), None)
     if action == "diff" and 1 <= len(refs) <= 2:
         return _diff(history, refs)
     if action == "export" and len(refs) <= 1:
@@ -170,7 +193,10 @@ async def _inspect(
             )
         root = await asyncio.to_thread(_export, revisions, history.events)
         noun = "helper" if len(revisions) == 1 else "helpers"
-        return f"Exported {len(revisions)} {noun} to {root}\nPrivate snapshot; source may contain secrets."
+        return (
+            f"Exported {len(revisions)} {noun} to {root}\nPrivate snapshot; source may contain secrets.",
+            None,
+        )
     raise ValueError("\n".join(command_usage_lines("helpers")))
 
 
@@ -181,17 +207,18 @@ async def handle_helpers(
     action, *refs = ((argument or "").strip() or "list").split()
     agent = ctx.agent_provider._agent(agent_name)
     store = getattr(agent, "ptc_store", None)
+    language: str | None = None
     try:
         if action in {"help", "-h", "--help", "?"}:
             text = "\n".join(command_usage_lines("helpers"))
         elif store is None:
             text = "Code mode is off for this agent. Enable it with --ptc to use helpers."
         else:
-            text = await _inspect(
+            text, language = await _inspect(
                 store.helpers,
                 action.casefold(),
                 refs,
-                session_helpers=_session_helpers_enabled(agent, ctx),
+                session_helpers=session_helpers_enabled(agent, ctx),
             )
     except (ValueError, OSError) as exc:
         outcome.add_message(
@@ -202,6 +229,10 @@ async def handle_helpers(
         )
     else:
         outcome.add_message(
-            sanitize_display_text(text), verbatim=True, right_info="helpers", agent_name=agent_name
+            sanitize_display_text(text),
+            verbatim=True,
+            language=language,
+            right_info="helpers",
+            agent_name=agent_name,
         )
     return outcome

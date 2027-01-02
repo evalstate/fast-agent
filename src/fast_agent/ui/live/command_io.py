@@ -38,6 +38,7 @@ from fast_agent.ui.command_payloads import (
     EventsCommand,
     ForkSessionCommand,
     HashAgentCommand,
+    HelpersCommand,
     ImageGenCommand,
     ListSkillsCommand,
     ListToolsCommand,
@@ -263,7 +264,7 @@ class LiveCommandIO:
         if message.verbatim:
             raw = plain.strip("\n")
             if raw.strip():
-                block = markdown_code_block(raw, language="markdown")
+                block = markdown_code_block(raw, language=message.language or "markdown")
                 header = f"**{message.title}**\n\n" if message.title else ""
                 reducer.append_command_prose(command_turn(), header + block, agent_name=agent)
         elif styled:
@@ -2410,6 +2411,8 @@ async def build_live_tool_capability_sheet(
     turn_active_fn: Callable[[], bool] = (
         is_turn_active if callable(is_turn_active) else (lambda: bool(is_turn_active))
     )
+    ptc_store = getattr(agent_obj, "ptc_store", None) if agent_obj is not None else None
+    helper_count = len(ptc_store.helpers.current()) if ptc_store is not None else 0
     sheet_kwargs: dict[str, Any] = {
         "intent": intent,
         "draft": draft,
@@ -2419,8 +2422,8 @@ async def build_live_tool_capability_sheet(
         "on_toggle_plugin_tools": _on_toggle_plugin_tools,
         "on_refresh_mcp_cache": _on_refresh_mcp_cache,
     }
-    if "is_turn_active" in inspect.signature(ToolCapabilitySheet.__init__).parameters:
-        sheet_kwargs["is_turn_active"] = turn_active_fn
+    sheet_kwargs["is_turn_active"] = turn_active_fn
+    sheet_kwargs["helper_count"] = helper_count
 
     return ToolCapabilitySheet(model, **sheet_kwargs)
 
@@ -2428,16 +2431,50 @@ async def build_live_tool_capability_sheet(
 async def _run_live_tool_sheet(
     io: LiveCommandIO, sheet: ToolCapabilitySheet, actions: LiveSlashOutcome
 ) -> CommandOutcome:
+    from fast_agent.ui.live.picker_sheets import ToolSheetFollowup
     from fast_agent.ui.tool_capabilities import ToolStagingResult
 
     res = await io.run_sheet(sheet)
     outcome = CommandOutcome()
+    if isinstance(res, ToolSheetFollowup) and res.command.strip():
+        actions.followup_command = res.command.strip()
+        return outcome
     if isinstance(res, ToolStagingResult) and (res.added or res.removed):
         actions.tool_staging = res
         toast = format_tool_staging_toast(res)
         if toast:
             outcome.add_message(toast, channel="info", right_info="tools")
     return outcome
+
+
+async def _live_helpers(payload: HelpersCommand, args: _LiveDispatchArgs) -> CommandOutcome:
+    from fast_agent.commands.handlers import helpers as helpers_handlers
+    from fast_agent.ui.live.helpers_sheet import HelpersSheet
+
+    arg = (payload.argument or "").strip()
+    if not arg and isinstance(args.context.io, LiveCommandIO) and args.context.io.has_sheet_host:
+        agent_obj = (
+            args.prompt_provider._agent(args.current_agent)
+            if args.prompt_provider is not None
+            else None
+        )
+        ptc_store = getattr(agent_obj, "ptc_store", None)
+        if ptc_store is not None:
+            sheet = HelpersSheet(
+                lambda: ptc_store.helpers,
+                session_helpers=helpers_handlers.session_helpers_enabled(agent_obj, args.context),
+                is_turn_active=args.is_turn_active_fn,
+            )
+            followup = await args.context.io.run_sheet(sheet)
+            outcome = CommandOutcome()
+            if isinstance(followup, str) and followup.strip():
+                args.actions.followup_command = followup.strip()
+            return outcome
+    if args.is_turn_active_fn():
+        return _defer_active_turn_outcome()
+    return await helpers_handlers.handle_helpers(
+        args.context, agent_name=args.current_agent, argument=payload.argument
+    )
 
 
 async def _live_list_tools(payload: ListToolsCommand, args: _LiveDispatchArgs) -> CommandOutcome:
@@ -3576,6 +3613,7 @@ _LIVE_PAYLOAD_OVERRIDES: dict[type[CommandPayload], _LivePayloadHandler] = {
     EventsCommand: _live_events,
     ListSkillsCommand: _live_list_skills,
     ListToolsCommand: _live_list_tools,
+    HelpersCommand: _live_helpers,
     SkillsCommand: _live_skills_command,
     ModelSwitchCommand: _live_model_switch,
     AttachCommand: _live_attach,
