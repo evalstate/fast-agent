@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
     from fast_agent.llm.usage_tracking import UsageAccumulator
-    from fast_agent.types import PromptMessageExtended, RequestParams
+    from fast_agent.types import RequestParams
 
 
 class HookRunner(Protocol):
@@ -62,6 +63,12 @@ class HookAgentProtocol(Protocol):
     def get_agent(self, name: str) -> "AgentProtocol | None": ...
 
 
+class NestedToolMessage(PromptMessageExtended):
+    """Single-call hook input, never appended to conversation history."""
+
+    parent_tool_call_id: str
+
+
 @dataclass
 class HookContext:
     """
@@ -95,6 +102,18 @@ class HookContext:
     def iteration(self) -> int:
         """Current iteration number in the tool loop."""
         return self.runner.iteration
+
+    @property
+    def is_nested_tool_call(self) -> bool:
+        """Whether the current tool hook is for a call from sandbox code."""
+        return isinstance(self.message, NestedToolMessage)
+
+    @property
+    def parent_tool_call_id(self) -> str | None:
+        """The model-issued sandbox call ID, for both phases of a nested tool call."""
+        if isinstance(self.message, NestedToolMessage):
+            return self.message.parent_tool_call_id
+        return None
 
     @property
     def is_turn_complete(self) -> bool:

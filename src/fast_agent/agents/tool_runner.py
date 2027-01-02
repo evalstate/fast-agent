@@ -2,16 +2,25 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
+    Any,
     Literal,
     Protocol,
     cast,
 )
 
-from mcp_types import CallToolResult, ContentBlock, ListToolsResult, TextContent
+from mcp_types import (
+    CallToolRequest,
+    CallToolRequestParams,
+    CallToolResult,
+    ContentBlock,
+    ListToolsResult,
+    TextContent,
+)
 
 import fast_agent.trace as trace
 from fast_agent.constants import (
@@ -26,6 +35,7 @@ from fast_agent.constants import (
 )
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.queued_input import report_background_wake_delivery, take_queued_messages
+from fast_agent.hooks.hook_context import NestedToolMessage
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import (
     BackgroundWakeCapable,
@@ -49,6 +59,7 @@ if TYPE_CHECKING:
     from mcp import Tool
 
     from fast_agent.hooks.hook_context import HookAgentProtocol
+    from fast_agent.ptc.runtime import ToolDispatcher
 
 
 class _AgentConfig(Protocol):
@@ -91,6 +102,15 @@ class _ToolLoopAgent(MessageHistoryAgentProtocol, Protocol):
 
 
 _logger = get_logger(__name__)
+
+_active_runner: ContextVar[ToolRunner | None] = ContextVar("active_tool_runner", default=None)
+
+
+def active_tool_runner(agent: object) -> ToolRunner | None:
+    """Only inherit hooks from this agent's own tool step, not a parent agent's."""
+    runner = _active_runner.get()
+    return runner if runner is not None and runner.agent is agent else None
+
 
 _HOOK_STATUS_BUCKET_BEFORE_LLM_CALL = "before_llm_call"
 _HOOK_STATUS_BUCKET_AFTER_LLM_CALL = "after_llm_call"
@@ -192,6 +212,7 @@ class ToolRunner:
         # A slash command or tool may connect or disconnect tool sources mid-turn.
         self._refresh_tools = refresh_tools or tools is None
         self._hooks = hooks or ToolRunnerHooks()
+        self._nested_hook_lock = asyncio.Lock()
 
         self._iteration = 0
         self._done = False
@@ -720,23 +741,20 @@ class ToolRunner:
 
         try:
             hook_phase = "before_tool_call"
-            if self._hooks.before_tool_call is not None:
-                try:
-                    with self._defer_hook_status_messages(_HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL):
-                        await self._hooks.before_tool_call(self, self._pending_tool_request)
-                finally:
-                    self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL)
+            await self._before_tool_call(self._pending_tool_request)
             hook_phase = "run_tools"
             async with self._cache_kept_warm(self._pending_tool_request):
                 tag_token = set_active_prepared_tool_tags(
                     self._prepared_tool_tags,
                     catalog_owner=self._agent if self._listed_tools_for_step else None,
                 )
+                runner_token = _active_runner.set(self)
                 try:
                     tool_message = await self._agent.run_tools(
                         self._pending_tool_request, request_params=self._request_params
                     )
                 finally:
+                    _active_runner.reset(runner_token)
                     reset_active_prepared_tool_tags(tag_token)
         except Exception as exc:
             tool_calls = self._pending_tool_request.tool_calls or {}
@@ -762,13 +780,7 @@ class ToolRunner:
 
         if self._hooks.after_tool_call is not None:
             before = trace.observation_snapshot(tool_message)
-            try:
-                with self._defer_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS):
-                    await self._hooks.after_tool_call(self, tool_message)
-            except Exception as exc:
-                _logger.error("Tool hook failed after tool call", exc_info=exc)
-            finally:
-                self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS)
+            await self._after_tool_call(tool_message)
             if before is not None:
                 after = trace.observation_snapshot(tool_message)
                 if after is not None and after != before:
@@ -778,6 +790,81 @@ class ToolRunner:
         self._pending_tool_request = None
 
         return tool_message
+
+    async def _before_tool_call(self, message: PromptMessageExtended) -> None:
+        if self._hooks.before_tool_call is not None:
+            try:
+                with self._defer_hook_status_messages(_HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL):
+                    await self._hooks.before_tool_call(self, message)
+            finally:
+                self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_BEFORE_TOOL_CALL)
+
+    async def _after_tool_call(self, message: PromptMessageExtended) -> None:
+        if self._hooks.after_tool_call is not None:
+            try:
+                with self._defer_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS):
+                    await self._hooks.after_tool_call(self, message)
+            except Exception as exc:
+                _logger.error("Tool hook failed after tool call", exc_info=exc)
+            finally:
+                self._flush_deferred_hook_status_messages(_HOOK_STATUS_BUCKET_AFTER_TOOL_RESULTS)
+
+    def wrap_nested_dispatch(self, dispatch: ToolDispatcher, parent_call_id: str) -> ToolDispatcher:
+        """Apply this step's hooks to sandbox calls without adding a model turn."""
+        if self._hooks.before_tool_call is None and self._hooks.after_tool_call is None:
+            return dispatch
+
+        async def run(name: str, arguments: dict[str, Any], call_id: str) -> CallToolResult:
+            request = NestedToolMessage(
+                role="assistant",
+                parent_tool_call_id=parent_call_id,
+                tool_calls={
+                    call_id: CallToolRequest(
+                        method="tools/call",
+                        params=CallToolRequestParams(name=name, arguments=arguments),
+                    )
+                },
+                stop_reason=LlmStopReason.TOOL_USE,
+            )
+            # Siblings share hook state and display buckets. Never lock actual dispatch:
+            # independent tools must still be able to run concurrently.
+            try:
+                async with self._nested_hook_lock:
+                    await self._before_tool_call(request)
+                call = (request.tool_calls or {}).get(call_id)
+                if call is None:
+                    result = CallToolResult(
+                        content=[text_content("Tool call was blocked by a before_tool_call hook.")],
+                        is_error=True,
+                    )
+                elif call.params.name != name:
+                    # The sandbox bound a specific route and return type at catalogue time.
+                    result = CallToolResult(
+                        content=[text_content("A hook cannot rename a sandbox tool call.")],
+                        is_error=True,
+                    )
+                else:
+                    result = await dispatch(name, dict(call.params.arguments or {}), call_id)
+            except Exception as exc:
+                _logger.exception("Nested tool call failed", tool_name=name, tool_call_id=call_id)
+                result = CallToolResult(content=[text_content(str(exc))], is_error=True)
+
+            if self._hooks.after_tool_call is None:
+                return result
+            response = NestedToolMessage(
+                role="user", parent_tool_call_id=parent_call_id, tool_results={call_id: result}
+            )
+            async with self._nested_hook_lock:
+                await self._after_tool_call(response)
+            replacement = (response.tool_results or {}).get(call_id)
+            if replacement is None:
+                return CallToolResult(
+                    content=[text_content("Tool result was removed by an after_tool_call hook.")],
+                    is_error=True,
+                )
+            return replacement
+
+        return run
 
     @property
     def agent(self) -> object:
