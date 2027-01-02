@@ -152,15 +152,19 @@ class _Agent(NamedTuple):
 
     def unpack(self, refs: tuple[Ref, ...]) -> Agent:
         # Consecutive roots commonly repeat hundreds of frozen stored values.
-        # Share only exact runs (including order, ref index and automatic flag)
-        # within this one object table. Root still validates every revision.
+        # Reuse exact runs, or match unchanged entries against just the preceding
+        # list in this object table. Root still validates every revision.
         revisions = {}
         previous = ()
         values: tuple[Value, ...] = ()
         for name, packed in self.revisions.items():
             if packed.values != previous:
+                known = dict(zip(previous, values, strict=True))
                 previous = packed.values
-                values = tuple(Value(key=k, data=refs[i], automatic=a) for k, i, a in previous)
+                values = tuple(
+                    known.get((k, i, a)) or Value(key=k, data=refs[i], automatic=a)
+                    for k, i, a in previous
+                )
             revisions[name] = packed.unpack(refs, values)
         return Agent(
             self.selected,

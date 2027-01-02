@@ -1553,3 +1553,37 @@ These were individual probes, not tail-latency estimates. A 2 ms
 event-loop pulse during three background encodes saw a longest interval
 of 10.2 ms on the copy and 13.8 ms with the revision table expanded
 synthetically to a 15 MB uncompressed image.
+
+### J6.4: live revision memory · 2027-01-02
+
+Reuse immutable entries from the selected parent when retaining a live
+revision or replaying a segment. An unchanged list reuses its whole tuple.
+For a changed list a temporary lookup matches complete entries, preserving
+the incoming order and duplicates. Checkpoint decoding can also reuse
+stored values across a partial change in the preceding list. No global
+pool, parent dependency on disk or change to retry identity: the original
+batch is still validated, encoded and checked against supplied objects.
+Every root remains independently readable. Unique data, new revisions
+and the tuples for changed lists still cost memory.
+
+```sh
+uv run --no-sync python -m scripts.benchmark_session_journal --live-memory --turns 48
+```
+
+Two runs per version on CPython 3.15.1, WSL2, with the same offline
+agent and PTC workload. Start after warmup with 256 extra stable keys;
+48 sends with two sandbox calls apiece produced 288 commits. Process RSS
+growth after GC, before closing the owner, fell from **93.7–93.8 MiB**
+on `132d5ef07` to **9.2 MiB**. Median send times were 190–198 ms before
+and 183–188 ms after. Both cached and full replay matched the writer.
+
+Two separate storage probes, not agent sends:
+
+- On a private copy of the 731-commit session, appending 48 revisions
+  with unchanged content grew live RSS by 32.8 MiB before and 2.4 MiB
+  after. No restart was needed to share the newly written entries.
+- Over 400 synthetic revisions with 512 values, one key changing every
+  second revision, 256 archive references and a growing chunk list, RSS
+  growth fell from 296 to 3.2 MiB. The lookup costs CPU: median commit
+  time went from 12.3–12.5 to 13.0–13.8 ms. The retained journal size
+  stayed identical. These results depend on repetition, not just length.

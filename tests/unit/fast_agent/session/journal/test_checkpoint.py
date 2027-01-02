@@ -475,6 +475,8 @@ async def test_value_runs_preserve_order_flags_and_empty_transitions(tmp_path: P
     assert saved == local.recover(saved.path, use_checkpoint=False) == writer.snapshot
     revisions = list(saved.view.agents["main"].revisions.values())
     assert revisions[0].root.values[0] is revisions[1].root.values[0]
+    assert revisions[1].root.values[1] is revisions[2].root.values[0]
+    assert revisions[2].root.values[0] is revisions[3].root.values[0]
 
 
 async def test_idle_checkpoint_published_before_release(
@@ -591,3 +593,67 @@ async def test_idle_checkpoint_still_due_after_interrupted_attempt(
         # Drain the publication before checking the live prefix.
         await writer.commit(title(writer, "last"))
         assert read_session(tmp_path, writer.session_id).cached_sequence == (3 if retry else 2)
+
+
+async def test_live_and_replayed_roots_retain_only_changed_entries(tmp_path: Path) -> None:
+    a, b, c = (Ref.of(data) for data in (b"a", b"b", b"c"))
+    x, y = Value(key="x", data=a), Value(key="y", data=b)
+    original = Root(messages=(a, b, a), values=(x, y), archives=(a, b))
+    changed = Root(
+        messages=(b, a, c, b),
+        values=(y, Value(key="x", data=a, automatic=True)),
+        archives=(b, a),
+        output_index=2,
+    )
+    async with Journal.create(tmp_path) as writer:
+        first = Initialized(agent="main", revision="base", root=original)
+        instance = writer.view.instance
+        await writer.commit(Batch(instance=instance, events=(first,)), (b"a", b"b"))
+        pinned = writer.snapshot
+        for i in range(12):
+            edit = Revised(
+                cursor=writer.view.cursor("main"),
+                revision=str(i),
+                cause="edit",
+                turn=None,
+                root=changed,
+            )
+            batch = Batch(instance=instance, events=(edit,))
+            await writer.commit(batch, (b"c",) if not i else ())
+        assert pinned.view.root("main") == original
+        assert writer.view.root("main") == changed
+        assert await writer.commit(batch) == writer.view.sequence
+
+    for saved in (
+        writer.snapshot,
+        local.recover(pinned.path, use_checkpoint=False),
+        local.recover(pinned.path),
+    ):
+        roots = [r.root for r in saved.view.agents["main"].revisions.values()]
+        assert roots == [original, *([changed] * 12)]
+        assert len({id(value) for root in roots for value in root.values}) == 3
+        assert len({id(ref) for root in roots for ref in root.archives}) == 2
+        assert len({id(ref) for root in roots for ref in root.messages}) <= 4
+
+
+async def test_sharing_never_repairs_a_wrong_ref_size(tmp_path: Path) -> None:
+    ref = Ref.of(b"data")
+    original = Root(messages=(ref,), values=(Value(key="x", data=ref),))
+    async with Journal.create(tmp_path) as writer:
+        first = Initialized(agent="main", revision="base", root=original)
+        instance = writer.view.instance
+        await writer.commit(Batch(instance=instance, events=(first,)), (b"data",))
+        pinned = writer.snapshot
+        wrong = ref.model_copy(update={"size": ref.size + 1})
+        bad = Revised(
+            cursor=writer.view.cursor("main"),
+            revision="bad",
+            cause="edit",
+            turn=None,
+            root=Root(messages=(wrong,), values=(Value(key="x", data=wrong),)),
+        )
+        batch = Batch(instance=instance, events=(bad,))
+        assert writer.view.apply(batch).root("main") == bad.root
+        with pytest.raises(Conflict, match="missing or unrelated"):
+            await writer.commit(batch)
+        assert writer.snapshot is pinned

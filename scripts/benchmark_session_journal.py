@@ -4,6 +4,7 @@
     uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py --turns 8 --reads 2 --creates 2 --live 2
     uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py --managed --turns 8 --reads 2
     uv run --no-sync python -m scripts.benchmark_session_journal --io --turns 64
+    uv run --no-sync python -m scripts.benchmark_session_journal --live-memory --turns 48
 
 All sessions, local keys and state live in a fresh private temporary directory.
 No provider, credentials, external tools, helper activation or user configuration.
@@ -13,6 +14,10 @@ per turn. Reports real file/directory fsync calls and /proc/self/io deltas for
 the host process, not hardware writes. rchar includes the counter read itself;
 wchar also counts pipes and terminal output. read_bytes/write_bytes reflect
 kernel storage accounting, not filesystem metadata, journal traffic or SSD wear.
+--live-memory runs only the scripted tools workload with 256 extra stable
+stored keys. Samples of live Linux RSS after GC include the whole host process.
+Sample collection contributes to phase totals, but not individual send times.
+
 Chat uses two 1 KiB texts per turn. Mixed cycles through 128–1024 byte user
 and 512–4096 byte assistant texts, adding an 8/16 KiB synthetic tool exchange
 every fourth turn. Its store holds a stable 64 KiB string and a 4 KiB string
@@ -498,7 +503,14 @@ def _io_phase(name: str) -> Generator[None]:
     _report(name, wall_ms=round(wall_ms, 1), cpu_ms=round(cpu_ms, 1), **counts, **io)
 
 
-async def _run_io(root: Path, turns: int, *, tools: bool) -> None:
+def _live_memory(turn: int) -> None:
+    gc.collect()
+    lines = Path("/proc/self/smaps_rollup").read_text().splitlines()
+    rss = next(int(line.split()[1]) for line in lines if line.startswith("Rss:"))
+    _report("live-memory", turn=turn, rss=rss * 1024)
+
+
+async def _run_io(root: Path, turns: int, *, tools: bool, memory: bool = False) -> None:
     from fast_agent.core.direct_factory import _apply_session_history_hook
     from fast_agent.session.journal import local
     from tests.support.journal import Reply, scripted_agent
@@ -523,7 +535,14 @@ async def _run_io(root: Path, turns: int, *, tools: bool) -> None:
             session = manager.create_session()
             journal = session.journal
             assert journal is not None
+            if memory:
+                assert agent.ptc_store is not None
+                store_key = agent.ptc_store.functions()["store"]
+                for k in range(256):
+                    await store_key(f"v{k}", f"entry-{k}")
             await agent.send("warm up")
+            if memory:
+                _live_memory(0)
             with _io_phase(f"{label}-idle"):
                 await asyncio.sleep(1)
             start = journal.view.sequence
@@ -533,6 +552,8 @@ async def _run_io(root: Path, turns: int, *, tools: bool) -> None:
                     t = perf_counter_ns()
                     assert await agent.send(f"Question {i}".ljust(1024, "u")) == "done"
                     times.append(_ms(t))
+                    if memory and ((i + 1) % 16 == 0 or i + 1 == turns):
+                        _live_memory(i + 1)
             assert llm.calls == len(replies)
             if tools:
                 store = agent.ptc_store
@@ -559,6 +580,9 @@ async def _run_io(root: Path, turns: int, *, tools: bool) -> None:
 
 async def _benchmark(root: Path, args: argparse.Namespace) -> None:
     _report("setup", python=sys.version, **vars(args))
+    if args.live_memory:
+        await _run_io(root, args.turns, tools=True, memory=True)
+        return
     if args.io:
         for tools in (False, True):
             await _run_io(root, args.turns, tools=tools)
@@ -579,6 +603,7 @@ def main() -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--live-memory", action="store_true", help="measure live v9 tools RSS")
     modes.add_argument("--io", action="store_true", help="profile v9 process I/O on Linux")
     modes.add_argument(
         "--managed", action="store_true", help="benchmark only real offline agent chat"
@@ -588,7 +613,9 @@ def main() -> None:
     parser.add_argument("--creates", type=int, default=32, help="creation pairs (32)")
     parser.add_argument("--live", type=int, default=20, help="mixed live read pairs (20; 0 skips)")
     args = parser.parse_args()
-    if args.io and not Path("/proc/self/io").is_file():
+    if args.live_memory and not Path("/proc/self/smaps_rollup").is_file():
+        parser.error("--live-memory needs Linux /proc/self/smaps_rollup")
+    if (args.io or args.live_memory) and not Path("/proc/self/io").is_file():
         parser.error("--io needs Linux process I/O accounting")
     if os.name != "posix" or not __debug__:
         parser.error("use a POSIX system with Python assertions enabled")

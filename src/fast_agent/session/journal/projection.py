@@ -53,6 +53,28 @@ def _get[T](table: MappingProxyType[str, T], key: str, what: str) -> T:
     return table[key]
 
 
+def _share_items[T](previous: tuple[T, ...], items: tuple[T, ...]) -> tuple[T, ...]:
+    if not previous or not items:
+        return items
+    if previous == items:
+        return previous
+    # Repacking, deletions and reordering can move entries. Match the entire
+    # frozen model, not just a key or digest, and keep the new order and repeats.
+    known = {item: item for item in previous}
+    return tuple(known.get(item, item) for item in items)
+
+
+def _share_root(previous: Root, root: Root) -> Root:
+    """Keep complete roots, reusing equal frozen entries from the selected parent."""
+    return root.model_copy(
+        update={
+            "messages": _share_items(previous.messages, root.messages),
+            "archives": _share_items(previous.archives, root.archives),
+            "values": _share_items(previous.values, root.values),
+        }
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Revision:
     parent: str | None
@@ -244,7 +266,7 @@ class Agent:
         revision = Revision(
             event.cursor.tip,
             self.selected,
-            event.root,
+            _share_root(current.root, event.root),
             event.turn,
             busy,
             event.cause,
