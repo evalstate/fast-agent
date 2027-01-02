@@ -196,16 +196,20 @@ class _PtyEnv:
             f"Missing {name!r}; tail={self.text()[-400:]!r}"
         )
 
-    def wait_for(self, marker: bytes | str, timeout: float = 15.0) -> None:
+    def wait_for(self, marker: bytes | str, timeout: float = 15.0, *, after: int = 0) -> None:
+        def seen() -> bool:
+            if isinstance(marker, bytes):
+                return self.out.find(marker, after) != -1
+            return marker in strip_ansi(self.out[after:].decode("utf-8", errors="replace"))
+
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            if (marker in self.out) if isinstance(marker, bytes) else (marker in self.text()):
+            if seen():
                 return
             self.drain(0.08)
             if self.proc and self.proc.poll() is not None:
                 break
-        hit = (marker in self.out) if isinstance(marker, bytes) else (marker in self.text())
-        assert hit, f"Missing {marker!r}; tail={self.text()[-400:]!r}"
+        assert seen(), f"Missing {marker!r}; tail={self.text()[-400:]!r}"
 
     def wait_exit(self, timeout: float = 10.0) -> int:
         assert self.proc is not None
@@ -496,6 +500,9 @@ def test_mcp_f5_connects_without_leaving_the_picker(tmp_path: Path, mode: str) -
     # A headless WorkbenchApp doesn't exercise the CLI's startup controller handoff.
     env = _PtyEnv(tmp_path, "barrier", "--live-mode", mode)
     env.servers = []
+    if mode == "scrollback":
+        config = tmp_path / "fastagent.config.yaml"
+        config.write_text(config.read_text() + "logger:\n  enable_prompt_marks: true\n")
     with env:
         assert env.master is not None
         env.wait_for("F3 view mode")
@@ -519,10 +526,20 @@ def test_mcp_f5_connects_without_leaving_the_picker(tmp_path: Path, mode: str) -
         env.drain()
         os.write(env.master, b'***CALL_TOOL delayed__ping {"msg":"from-f5"}')
         env.wait_for("from-f5")
+        submitted_at = len(env.out)
         os.write(env.master, b"\r")
         env.wait_for("PONG:from-f5")
         assert len(env.pids()) == 1
-        env.quit_workbench()
+        if mode == "scrollback":
+            # Scrollback ignores Ctrl+D while busy. Wait for the next input
+            # prompt, not just the response or an earlier prompt in the PTY.
+            turn_start = b"\x1b]133;C\x07"
+            env.wait_for(turn_start, after=submitted_at)
+            env.wait_for(b"\x1b]133;A\x07", after=env.out.index(turn_start, submitted_at))
+            os.write(env.master, b"\x04")
+            assert env.wait_exit() == 0
+        else:
+            env.quit_workbench()
         assert _wait_dead(env.pids()) == []
 
 
