@@ -278,7 +278,9 @@ def build_minimal_bash_tool(
         "an intentionally persistent service. If output is truncated and a "
         "retained-output path is reported, inspect the relevant ranges with "
         "read_text_file or a targeted search before drawing conclusions. Before "
-        "ending, run a task-relevant verification and inspect its result."
+        "ending, run a task-relevant verification and inspect its result. "
+        "Test and check scripts must invoke the target program directly rather "
+        "than reimplementing its logic in a separate copy."
         if extended_guidance
         else (
             "Foreground commands are auto-awaited up to a bounded total-runtime cap "
