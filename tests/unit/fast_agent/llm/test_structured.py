@@ -12,7 +12,7 @@ from fast_agent.llm.provider.anthropic.llm_anthropic import AnthropicLLM
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.llm_openai_compatible import OpenAICompatibleLLM
 from fast_agent.mcp.prompt import Prompt
-from fast_agent.types import PromptMessageExtended, RequestParams
+from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 
 
 # Example model similar to what's used in the Router workflow
@@ -28,6 +28,10 @@ class StructuredResponse(BaseModel):
 
 class StructuredValue(BaseModel):
     value: str
+
+
+class StructuredTags(BaseModel):
+    tags: list[str]
 
 
 class _CompatibleStructuredHarness(OpenAICompatibleLLM):
@@ -172,6 +176,37 @@ async def test_structured_with_bad_json():
     result, _ = await llm.structured([Prompt.user(json_str)], model=StructuredResponse)
 
     assert None is result
+
+
+def test_structured_rejects_json_cut_off_at_max_tokens():
+    # A reply cut off at max_tokens must not validate as a shorter list.
+    llm = PassthroughLLM(name="structured")
+    message = Prompt.assistant(
+        '{"tags": ["red", "green", "blu', stop_reason=LlmStopReason.MAX_TOKENS
+    )
+
+    result, _ = llm._structured_from_multipart(message, StructuredTags)
+
+    assert result is None
+
+
+def test_structured_accepts_complete_json_at_max_tokens():
+    llm = PassthroughLLM(name="structured")
+    message = Prompt.assistant('{"tags": ["red"]}', stop_reason=LlmStopReason.MAX_TOKENS)
+
+    result, _ = llm._structured_from_multipart(message, StructuredTags)
+
+    assert result == StructuredTags(tags=["red"])
+
+
+def test_structured_still_lenient_without_max_tokens():
+    # Unchanged: a reply that ended normally keeps the lenient parse.
+    llm = PassthroughLLM(name="structured")
+    message = Prompt.assistant('{"tags": ["red"]', stop_reason=LlmStopReason.END_TURN)
+
+    result, _ = llm._structured_from_multipart(message, StructuredTags)
+
+    assert result == StructuredTags(tags=["red"])
 
 
 @pytest.mark.asyncio
