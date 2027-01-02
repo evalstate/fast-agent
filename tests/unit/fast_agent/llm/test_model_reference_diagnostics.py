@@ -67,7 +67,7 @@ def test_collect_model_reference_setup_diagnostics_reports_pack_and_card_referen
             priority="required",
             status="missing",
             current_value=None,
-            summary="Referenced model reference is not configured.",
+            summary="Choose a model for this reference.",
             references=("agent card helper", "card pack alpha"),
         ),
     )
@@ -98,7 +98,7 @@ def test_collect_model_reference_setup_diagnostics_reports_transitive_missing_re
             priority="required",
             status="missing",
             current_value=None,
-            summary="Referenced model reference is not configured.",
+            summary="Choose a model for this reference.",
             references=("default_model via $system.default",),
         ),
     )

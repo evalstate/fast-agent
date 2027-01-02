@@ -13,7 +13,6 @@ from rich.text import Text
 
 from fast_agent import config
 from fast_agent.config import load_yaml_mapping
-from fast_agent.constants import DEFAULT_HOME_DIR, FAST_AGENT_RUNTIME_HOME
 from fast_agent.core.exceptions import ConfigFileError, ModelConfigError
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.model_factory import ModelFactory
@@ -34,6 +33,7 @@ from fast_agent.ui.live.sheet_host import (
     TextEvent,
     apply_single_line_edit_key,
 )
+from fast_agent.ui.model_picker_common import NO_HOME_SAVE_MESSAGE, resolve_picker_home
 from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetHint
 
 if TYPE_CHECKING:
@@ -70,24 +70,10 @@ class _SavePlan:
 
 def _active_home(start_path: Path | None, config_path: Path | None) -> Path:
     if getattr(config._settings, "_fast_agent_no_home", False):
-        raise _SaveError("Saving models is disabled when running without a home.")
-    home = os.getenv(FAST_AGENT_RUNTIME_HOME) or os.getenv("FAST_AGENT_HOME")
-    if config_path is not None:
-        config_path = config_path.expanduser().resolve()
-        configured = load_yaml_mapping(config_path).get("home")
-        home = configured if isinstance(configured, str) and configured.strip() else home
-        if start_path is None:
-            start_path = config_path.parent
-        # An explicit --config-path can itself live in the active home.
-        relative_home = Path(home or DEFAULT_HOME_DIR).expanduser()
-        if not relative_home.is_absolute() and relative_home.parts:
-            count = len(relative_home.parts)
-            if (
-                start_path.resolve() == config_path.parent
-                and start_path.parts[-count:] == relative_home.parts
-            ):
-                return config_path.parent
-    return resolve_model_overlay_paths(start_path=start_path, home=home).home_root
+        raise _SaveError(NO_HOME_SAVE_MESSAGE)
+
+    home = load_yaml_mapping(config_path).get("home") if config_path is not None else None
+    return resolve_picker_home(config_path=config_path, start_path=start_path, home=home)
 
 
 def _auth_label(overlay: LoadedModelOverlay) -> str:
@@ -210,7 +196,13 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
             raise _SaveError("Saving would change this discovered model's wire ID.")
 
     runtime_params = source.override_model_parameters if source else None
-    if runtime_params is not None and manifest.metadata.max_output_tokens is None:
+    # --model-url re-derives its ceiling from the effective profile or fallback.
+    # Only an output limit actually reported by the endpoint belongs in metadata.
+    if (
+        runtime_params is not None
+        and manifest.metadata.model_url_defaults is None
+        and manifest.metadata.max_output_tokens is None
+    ):
         manifest.metadata.max_output_tokens = runtime_params.max_output_tokens
     # Tuning selects an active window, not a new server capacity. Keep the
     # endpoint metadata intact so a later copy can use a larger window.
@@ -255,7 +247,11 @@ def _save_plan(spec: str, home: Path, source: LoadedModelOverlay | None) -> _Sav
         fields.append(("Endpoint", manifest.connection.base_url))
     fields.append(("Auth", auth))
     if context is not None:
-        fields.append(("Context", f"{context:,} tokens"))
+        fallback = (
+            manifest.defaults.context_window is None
+            and manifest.metadata.model_url_defaults == "fallback_context"
+        )
+        fields.append(("Context", f"{context:,} tokens" + (" (fallback)" if fallback else "")))
     if manifest.profile:
         fields.append(("Profile", manifest.profile))
     if saved_defaults:
@@ -316,6 +312,7 @@ class ModelOverlaySave:
         self,
         spec: str,
         *,
+        home: Path | None = None,
         overlay: LoadedModelOverlay | None = None,
         on_saved: Callable[[LoadedModelOverlay, str], None] | None = None,
         start_path: Path | None = None,
@@ -327,7 +324,7 @@ class ModelOverlaySave:
         self._alias = ""
         self._caret = 0
         try:
-            self._home = _active_home(start_path, config_path)
+            self._home = home or _active_home(start_path, config_path)
             self._plan = _save_plan(spec, self._home, overlay)
         except _SaveError as exc:
             self._error = str(exc)

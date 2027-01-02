@@ -2485,11 +2485,12 @@ async def test_websocket_reestablishes_stale_reused_socket_once() -> None:
         (
             payload
             for payload in harness._capturing_logger.info_data
-            if payload and payload.get("error")
+            if payload and "stream_started" in payload
         ),
         None,
     )
     assert reconnect_log_data is not None
+    assert "socket closed" not in str(reconnect_log_data)
     assert reconnect_log_data.get("stream_started") is False
     assert reconnect_log_data.get("websocket_closed") is False
     assert "WebSocket reconnected" not in harness._capturing_display.status_messages

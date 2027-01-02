@@ -1,3 +1,4 @@
+import pytest
 from mcp_types import Tool
 
 from fast_agent.tools.apply_patch_tool import (
@@ -30,23 +31,45 @@ def test_get_openai_responses_custom_tool_payload_accepts_valid_meta() -> None:
     assert "*** Begin Patch" in payload["format"]["definition"]
 
 
-def test_get_openai_responses_custom_tool_payload_rejects_invalid_meta() -> None:
-    invalid_tool = Tool.model_validate(
-        {
-            "name": "bad_custom",
-            "description": "invalid custom metadata",
-            "inputSchema": {"type": "object"},
-            "_meta": {
-                OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY: {
-                    "type": "custom",
-                    "format": {
-                        "type": "grammar",
-                        "syntax": "lark",
-                        "definition": 42,
-                    },
-                }
-            },
-        }
+def test_custom_tool_payload_preserves_regex_grammar() -> None:
+    tool = Tool(
+        name="code",
+        input_schema={"type": "object"},
+        _meta={
+            OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY: {
+                "type": "custom",
+                "format": {"type": "grammar", "syntax": "regex", "definition": r"\d+"},
+            }
+        },
     )
 
-    assert get_openai_responses_custom_tool_payload(invalid_tool) is None
+    payload = get_openai_responses_custom_tool_payload(tool)
+    assert payload is not None
+    assert payload["format"] == {"type": "grammar", "syntax": "regex", "definition": r"\d+"}
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        None,
+        "custom",
+        {"type": "function", "format": {"type": "text"}},
+        {"type": "custom"},
+        {"type": "custom", "format": "text"},
+        {"type": "custom", "format": {"type": "unknown"}},
+        {"type": "custom", "format": {"type": "text", "syntax": "lark"}},
+        {"type": "custom", "format": {"type": "grammar", "definition": "start: /.+/"}},
+        {"type": "custom", "format": {"type": "grammar", "syntax": "bad", "definition": "."}},
+        {"type": "custom", "format": {"type": "grammar", "syntax": "lark", "definition": 42}},
+        {"type": "custom", "format": {"type": "grammar", "syntax": "lark", "definition": " "}},
+    ],
+)
+def test_custom_tool_payload_rejects_invalid_meta(spec: object) -> None:
+    tool = Tool(
+        name="bad_custom",
+        input_schema={"type": "object"},
+        _meta={OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY: spec},
+    )
+
+    with pytest.raises(ValueError, match="bad_custom"):
+        get_openai_responses_custom_tool_payload(tool)

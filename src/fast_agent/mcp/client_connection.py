@@ -107,7 +107,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
     from types import TracebackType
 
-    from mcp.client import MCPMessage
+    from mcp.client import ClientMiddleware, MCPMessage
     from mcp.client.session import ClientSession
     from mcp.shared.dispatcher import CallOptions, ProgressFnT
     from mcp.shared.message import SessionMessage
@@ -273,6 +273,9 @@ class MCPClientConnection:
                 return None
             return message
 
+        middleware: list[ClientMiddleware] = [NotificationFilter(route_notification)]
+        if callbacks.stdio_startup is not None:
+            middleware.append(callbacks.stdio_startup.observe_request)
         client_type = _ForcedModernClient if protocol_mode == "modern" else _FastAgentMcpClient
         self.client: Client = client_type(
             _signal_end_of_stream(transport, self._transport_closed),
@@ -286,7 +289,7 @@ class MCPClientConnection:
             client_info=callbacks.client_info,
             cache=CacheConfig() if cache else None,
             extensions=[self._event_streams, self._tasks_extension, SkillsClientExtension()],
-            middleware=[NotificationFilter(route_notification)],
+            middleware=middleware,
         )
 
     async def __aenter__(self) -> MCPClientConnection:
@@ -579,17 +582,22 @@ class MCPClientConnection:
         header_map: EventHeaderMap | None = None,
     ) -> PollEventsResult:
         """Poll one subscription under the MCP Events extension."""
-        request = PollEventsRequest(
-            params=PollEventsRequestParams(
-                name=name,
-                arguments=arguments or {},
-                cursor=cursor,
-                max_age_ms=max_age_ms,
-                max_events=max_events,
-            )
+        params = PollEventsRequestParams(
+            name=name,
+            arguments=arguments or {},
+            cursor=cursor,
+            max_age_ms=max_age_ms,
+            max_events=max_events,
         )
+        return await self.send_event_poll(params, header_map=header_map)
+
+    async def send_event_poll(
+        self, params: PollEventsRequestParams, *, header_map: EventHeaderMap | None = None
+    ) -> PollEventsResult:
+        """Encode a prepared poll, using connection-local headers only for direct calls."""
+        request = PollEventsRequest(params=params)
         if header_map is None:
-            header_map = self._event_param_headers.get(name)
+            header_map = self._event_param_headers.get(params.name)
         if not header_map:
             return await self.request(request, PollEventsResult)
         opts: CallOptions = {}

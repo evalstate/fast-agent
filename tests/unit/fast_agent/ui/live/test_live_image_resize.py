@@ -313,15 +313,11 @@ async def test_workbench_app_resizes_mounted_image_and_survives_errors(
     reducer = ActivityReducer(store)
     reducer.begin_turn("generate", agent_name="agent")
     reducer.add_image_block(
-        _png_bytes(600, 400),
-        "image/png",
-        label="gen.png",
+        ImageArtifact(_png_bytes(600, 400), "image/png", label="gen.png"),
         caption="gen.png",
     )
     reducer.add_image_block(
-        b"not-a-valid-png",
-        "image/png",
-        label="broken.png",
+        ImageArtifact(b"not-a-valid-png", "image/png", label="broken.png"),
         caption="broken.png",
     )
     reducer.end_turn(exit_code=0)

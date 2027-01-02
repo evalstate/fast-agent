@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import socket
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -25,6 +26,13 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+    if sys.platform == "win32":
+        from .journal._windows import NativeLock
+
+        type SessionFileLock = FileLock | NativeLock
+    else:
+        type SessionFileLock = FileLock
 
 
 def _utc_now() -> str:
@@ -99,6 +107,19 @@ class SessionCheckpointBusyError(RuntimeError):
         )
 
 
+def session_busy_reason(
+    exc: SessionBusyError | SessionCheckpointBusyError, *, root_id: str | None = None
+) -> str:
+    """Explain contention without printing arbitrary strings from a lock file."""
+    prefix = f"child {exc.session_id!a} is " if root_id and exc.session_id != root_id else ""
+    if isinstance(exc, SessionCheckpointBusyError):
+        return f"{prefix}busy saving a checkpoint; wait for the save to finish and retry"
+    owner = exc.owner
+    if owner and 0 < owner.pid <= 0xFFFFFFFF and owner.host == socket.gethostname():
+        return f"{prefix}busy (local PID {owner.pid}); switch to that session or close it and retry"
+    return f"{prefix}busy; close the session and retry"
+
+
 class SessionClosedError(RuntimeError):
     """Raised when an operation is attempted on an aborted or closed session handle."""
 
@@ -116,7 +137,7 @@ class SessionClosedError(RuntimeError):
 class SessionOwnerLease:
     session_id: str
     owner: SessionOwner
-    lock: FileLock
+    lock: SessionFileLock
     metadata_path: Path
     _released: bool = False
 
@@ -138,21 +159,45 @@ class SessionOwnerLease:
 class SessionLockStore:
     """Own directory-keyed lock paths outside persisted session directories."""
 
-    def __init__(self, sessions_dir: Path) -> None:
+    def __init__(self, sessions_dir: Path, *, create: bool = True) -> None:
+        self._native_journal = sys.platform == "win32" and sessions_dir.name == "sessions-v9"
+        if create and self._native_journal:
+            from .journal import local
+
+            with local.directory(sessions_dir):
+                (sessions_dir / ".locks").mkdir(mode=0o700, exist_ok=True)
         self.sessions_dir = sessions_dir.resolve()
         self.directory = self.sessions_dir / ".locks"
-        self.directory.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.directory.mkdir(parents=True, exist_ok=True)
         self._namespace_lock_path = self.directory / "_namespace.lock"
+
+    def _file_lock(
+        self, path: Path, *, timeout: float, poll_interval: float = 0.005
+    ) -> SessionFileLock:
+        if sys.platform == "win32" and self._native_journal:
+            from .journal._windows import NativeLock
+
+            return NativeLock(path, timeout, poll_interval)
+        # is_owned uses the namespace file as evidence that a writer has
+        # provisioned the store. Windows FileLock otherwise unlinks it as
+        # soon as owner acquisition leaves the namespace guard.
+        return FileLock(
+            path,
+            timeout=timeout,
+            poll_interval=poll_interval,
+            thread_local=False,
+            preserve_lock_file=sys.platform == "win32",
+        )
 
     @contextmanager
     def _namespace_guard(self, *, timeout: float = 2.0) -> Generator[None]:
         """Serialize lock-file creation/probing against ``.locks/`` GC without sleeping inside."""
         self.directory.mkdir(parents=True, exist_ok=True)
-        guard = FileLock(
+        guard = self._file_lock(
             self._namespace_lock_path,
             timeout=timeout,
             poll_interval=0.002,
-            thread_local=False,
         )
         guard.acquire()
         try:
@@ -173,11 +218,17 @@ class SessionLockStore:
 
     def lock_key_for(self, target: Path | str | object) -> str:
         """Return a stable, collision-free lock key derived from canonical directory identity."""
-        resolved_dir = self.resolve_target_dir(target)
+        return self.lock_key_for_resolved(self.resolve_target_dir(target))
+
+    def lock_key_for_resolved(self, resolved_dir: Path) -> str:
+        """Derive the same key for an already pinned, canonical directory."""
         try:
             rel = resolved_dir.relative_to(self.sessions_dir).as_posix()
         except ValueError:
             rel = resolved_dir.as_posix()
+        if self._native_journal:
+            # Even prior to creation, case aliases must contend on one key.
+            rel = rel.lower()
         digest = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:12]
         readable = "".join(char if char.isalnum() or char in "-_" else "_" for char in rel)
         return f"{readable[-48:] or 'session'}-{digest}"
@@ -202,10 +253,9 @@ class SessionLockStore:
         while True:
             last_owner: SessionOwner | None = None
             with self._namespace_guard():
-                lock = FileLock(
+                lock = self._file_lock(
                     lock_path,
                     timeout=0,
-                    thread_local=False,
                 )
                 try:
                     lock.acquire()
@@ -237,7 +287,7 @@ class SessionLockStore:
         if not lock_path.exists():
             return False
 
-        if fcntl is not None:
+        if sys.platform != "win32" and fcntl is not None:
             flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
             try:
                 fd = os.open(lock_path, flags)
@@ -257,7 +307,7 @@ class SessionLockStore:
             finally:
                 os.close(fd)
 
-        lock = FileLock(lock_path, timeout=0, thread_local=False)
+        lock = self._file_lock(lock_path, timeout=0)
         try:
             lock.acquire()
         except Timeout:
@@ -279,15 +329,14 @@ class SessionLockStore:
         role: str,
         *,
         timeout: float = 1.0,
-    ) -> FileLock:
+    ) -> SessionFileLock:
         """Return a transient lock kept outside the session directory."""
         self.directory.mkdir(parents=True, exist_ok=True)
         key = self.lock_key_for(target)
-        return FileLock(
+        return self._file_lock(
             self.directory / f"{key}.{role}.lock",
             timeout=timeout,
             poll_interval=0.005,
-            thread_local=False,
         )
 
     @contextmanager
@@ -311,6 +360,10 @@ class SessionLockStore:
             lock.release()
 
     def _unlink_key_files_unlocked(self, key: str) -> None:
+        if self._native_journal:
+            # Never delete a coordination file on Windows. Another process may
+            # already have the file open and be about to lock its byte range.
+            return
         for path in self.directory.glob(f"{key}.*"):
             try:
                 path.unlink(missing_ok=True)
@@ -322,10 +375,17 @@ class SessionLockStore:
         lease: SessionOwnerLease,
         target: Path | str | object,
     ) -> None:
-        """Atomically unlink ``.locks/<key>.*`` while holding ``lease`` and ``_namespace_guard``."""
+        """Serialize release and key cleanup against the next owner."""
         resolved_dir = self.resolve_target_dir(target)
         key = self.lock_key_for(resolved_dir)
         with self._namespace_guard():
+            if sys.platform == "win32":
+                # Windows cannot unlink an open owner file. The namespace
+                # guard still excludes all new owners through cleanup.
+                lease.release()
+                if not resolved_dir.exists():
+                    self._unlink_key_files_unlocked(key)
+                return
             try:
                 if not resolved_dir.exists():
                     self._unlink_key_files_unlocked(key)
@@ -346,6 +406,11 @@ class SessionLockStore:
 
 def _read_owner(path: Path) -> SessionOwner | None:
     try:
+        if sys.platform == "win32" and path.parent.parent.name == "sessions-v9":
+            from .journal import local
+
+            with local.directory(path.parent) as folder:
+                return SessionOwner.from_dict(json.loads(local.read_file(folder, path.name, 16384)))
         return SessionOwner.from_dict(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return None
@@ -358,4 +423,5 @@ __all__ = [
     "SessionLockStore",
     "SessionOwner",
     "SessionOwnerLease",
+    "session_busy_reason",
 ]

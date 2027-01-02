@@ -7,8 +7,9 @@ from unittest.mock import Mock
 import pytest
 
 from fast_agent.commands.context import AgentProvider, CommandContext, CommandIO
-from fast_agent.commands.handlers.mcp_runtime import McpRuntimeManager, handle_mcp_connect
+from fast_agent.commands.handlers.mcp_runtime import handle_mcp_connect
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult
+from fast_agent.mcp.runtime import McpRuntime
 from fast_agent.ui.command_payloads import McpConnectCommand
 from fast_agent.ui.prompt import parse_special_input
 from fast_agent.ui.prompt.completion_adapter import CompletionAdapter, CompletionQuery
@@ -168,8 +169,8 @@ async def test_mcp_connect_handler_uses_configured_name_only_for_alias(
         io=Mock(spec=CommandIO),
         session_cwd=project_with_global_mcp,
     )
-    manager = Mock(spec=McpRuntimeManager)
-    manager.attach_mcp_server.return_value = MCPAttachResult(
+    manager = Mock(spec=McpRuntime)
+    manager.attach.return_value = MCPAttachResult(
         server_name=server_name,
         transport="stdio",
         attached=True,
@@ -187,10 +188,10 @@ async def test_mcp_connect_handler_uses_configured_name_only_for_alias(
         resolve_configured_name=payload.resolve_configured_name,
     )
 
-    manager.attach_mcp_server.assert_awaited_once()
-    call = manager.attach_mcp_server.call_args
+    manager.attach.assert_awaited_once()
+    call = manager.attach.call_args
     assert call.args == ("main", server_name)
-    attached_config = call.kwargs["server_config"]
+    attached_config = call.kwargs["config"]
     if attached_config is None:
         # A name-only call delegates configured server lookup to the runtime registry.
         mcp = ctx.resolve_settings().mcp

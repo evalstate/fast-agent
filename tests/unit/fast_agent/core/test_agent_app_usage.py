@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, create_autospec
@@ -26,12 +25,6 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.plugins.models import PluginPostUserTurnSpec
 from fast_agent.session import SessionManager
-from fast_agent.ui.turn_usage_display import (
-    TurnUsageDisplay,
-    format_regular_turn_usage,
-    format_regular_turn_usage_with_subagents,
-    format_turn_usage,
-)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -66,70 +59,6 @@ def _agent(usage_accumulator: UsageAccumulator):
     return SimpleNamespace(
         name="assistant", usage_accumulator=usage_accumulator, message_history=[]
     )
-
-
-def test_regular_agent_usage_displays_last_turn_when_no_turn_start_index() -> None:
-    usage = UsageAccumulator()
-    usage.add_turn(_turn(prompt_tokens=100, completion_tokens=20, tool_calls=1))
-    app = AgentApp({"assistant": _agent(usage)})
-
-    display = app._collect_agent_turn_usage(app["assistant"], None)
-
-    assert display is not None
-    output = format_regular_turn_usage(display)
-    assert output == "[dim] ─ [/dim]1[dim] tool · [/dim]100[dim] in · [/dim]20[dim] out[/dim]"
-
-
-def test_regular_agent_usage_displays_turn_delta_with_context_percentage() -> None:
-    usage = UsageAccumulator()
-    usage.add_turn(_turn(prompt_tokens=100, completion_tokens=20, tool_calls=1))
-    usage.add_turn(_turn(prompt_tokens=50, completion_tokens=10, tool_calls=2))
-    usage.set_context_window_size(200)
-    app = AgentApp({"assistant": _agent(usage)})
-
-    display = app._collect_agent_turn_usage(app["assistant"], 1)
-
-    assert display is not None
-    output = format_regular_turn_usage(display)
-    assert output == (
-        "[dim] ─ [/dim]2[dim] tools · [/dim]50[dim] in · [/dim]10[dim] out · ctx [/dim]30%"
-    )
-
-
-def test_regular_agent_usage_breaks_out_subagents_used_during_turn() -> None:
-    usage = UsageAccumulator()
-    subagents = UsageAccumulator()
-    agent = _agent(usage)
-    agent.subagent_usage_accumulator = subagents
-    app = AgentApp({"assistant": agent})
-    start = app._capture_turn_start_indices("assistant")
-
-    child_turn = _turn(
-        prompt_tokens=300,
-        completion_tokens=20,
-        tool_calls=2,
-        cache_read=270,
-    )
-    subagents.add_turn(child_turn)
-    usage.add_turn(child_turn.model_copy(deep=True))
-    usage.add_turn(_turn(prompt_tokens=100, completion_tokens=10, tool_calls=1, cache_read=50))
-
-    total = app._collect_agent_turn_usage(agent, start["assistant"])
-    delegated = app._collect_subagent_turn_usage(
-        agent,
-        start["assistant::subagents"],
-    )
-
-    assert total is not None
-    assert delegated is not None
-    assert total.input_tokens == 400
-    assert delegated.input_tokens == 300
-    assert delegated.context_percentage is None
-    lines = format_regular_turn_usage_with_subagents(total, delegated)
-    assert lines[0].startswith("[dim] ─ [/dim]")
-    assert "400[dim] in" in lines[0]
-    assert lines[1].startswith("[dim]   ⑂ subagents [/dim]")
-    assert "300[dim] in" in lines[1]
 
 
 def test_plugin_usage_uses_parent_total_without_double_counting_subagents() -> None:
@@ -234,13 +163,13 @@ async def test_interactive_send_runs_post_user_turn_plugin_once_and_quiet_send_s
         "shown",
         "assistant",
         request_params=None,
-        show_usage=True,
+        record_turn=True,
     )
     await app._send_interactive_message(
         "quiet",
         "assistant",
         request_params=None,
-        show_usage=False,
+        record_turn=False,
     )
 
     assert marker.read_text(encoding="utf-8") == "1:1\n"
@@ -282,16 +211,12 @@ async def test_interactive_post_user_turn_plugin_receives_active_session_id(
     )
     session_manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
 
-    class _InteractivePrompt:
-        def __init__(self, **_kwargs) -> None:
-            pass
+    async def run_live(*, send_func, **_kwargs) -> str:
+        await send_func("before session", "assistant")
+        session_manager.create_session()
+        return await send_func("in session", "assistant")
 
-        async def prompt_loop(self, *, send_func, **_kwargs) -> str:
-            await send_func("before session", "assistant")
-            session_manager.create_session()
-            return await send_func("in session", "assistant")
-
-    monkeypatch.setattr("fast_agent.ui.interactive_prompt.InteractivePrompt", _InteractivePrompt)
+    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", run_live)
 
     try:
         result = await app.interactive(
@@ -336,16 +261,12 @@ async def test_interactive_post_user_turn_plugin_falls_back_to_harness_session(
         "fast_agent.integrations.herdr_session.report_session", lambda *a, **kw: None
     )
 
-    class _InteractivePrompt:
-        def __init__(self, **_kwargs) -> None:
-            pass
+    async def run_live(*, send_func, **_kwargs) -> str:
+        await send_func("before persisted session", "assistant")
+        session_manager.create_session()
+        return await send_func("after persisted session", "assistant")
 
-        async def prompt_loop(self, *, send_func, **_kwargs) -> str:
-            await send_func("before persisted session", "assistant")
-            session_manager.create_session()
-            return await send_func("after persisted session", "assistant")
-
-    monkeypatch.setattr("fast_agent.ui.interactive_prompt.InteractivePrompt", _InteractivePrompt)
+    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", run_live)
 
     try:
         result = await app.interactive(agent_name="assistant", harness_session=harness)
@@ -413,7 +334,7 @@ async def test_interactive_send_renders_post_user_turn_plugin_images(
         "draw",
         "assistant",
         request_params=None,
-        show_usage=True,
+        record_turn=True,
     )
 
     assert len(captured) == 1
@@ -456,90 +377,13 @@ async def test_post_user_turn_plugin_receives_only_the_completed_turn_messages(
 
     for message in ("first", "second"):
         await app._send_interactive_message(
-            message, "assistant", request_params=None, show_usage=True
+            message, "assistant", request_params=None, record_turn=True
         )
 
     assert marker.read_text(encoding="utf-8").splitlines() == [
         "first|calling tool|<no text>|answer to first",
         "second|calling tool|<no text>|answer to second",
     ]
-
-
-def test_regular_agent_usage_displays_cache_percentage_and_ttl() -> None:
-    usage = UsageAccumulator()
-    usage.add_turn(
-        _turn(
-            prompt_tokens=100,
-            completion_tokens=20,
-            cache_write=10,
-            cache_read=5,
-        )
-    )
-    usage.last_cache_activity_time = time.time()
-    agent = _agent(usage)
-    agent.llm = SimpleNamespace(resolved_model=SimpleNamespace(cache_ttl="5m"))
-    app = AgentApp({"assistant": agent})
-
-    display = app._collect_agent_turn_usage(app["assistant"], None)
-
-    assert display is not None
-    output = format_regular_turn_usage(display)
-    assert "100[dim] in, [/dim]5%[dim] cached, [/dim]10[dim] cache write" in output
-    assert "· cache ttl [/dim]" in output
-    assert "^" not in output
-    assert "*" not in output
-
-
-def test_usage_display_omits_cache_percentage_when_provider_does_not_report_it() -> None:
-    display = format_turn_usage(
-        TurnUsageDisplay(
-            input_tokens=100,
-            output_tokens=20,
-            tool_calls=0,
-            cache_percentage=None,
-            cache_write_tokens=None,
-            context_percentage=None,
-            cache_ttl=None,
-        )
-    )
-
-    assert "cache" not in display
-
-
-def test_usage_display_compacts_counts_at_one_million() -> None:
-    display = format_turn_usage(
-        TurnUsageDisplay(
-            input_tokens=1_234_567,
-            output_tokens=1_000_000,
-            tool_calls=0,
-            cache_percentage=None,
-            cache_write_tokens=None,
-            context_percentage=None,
-            cache_ttl=None,
-        )
-    )
-
-    assert display == "1.2M[dim] in · [/dim]1.0M[dim] out[/dim]"
-
-
-def test_openai_responses_usage_displays_documented_minimum_cache_ttl() -> None:
-    usage = UsageAccumulator()
-    usage.add_turn(
-        _turn(
-            prompt_tokens=100,
-            completion_tokens=20,
-            cache_read=50,
-            provider=Provider.RESPONSES,
-            usage_schema=UsageSchema.OPENAI_RESPONSES,
-            model="gpt-5.6",
-        )
-    )
-    app = AgentApp({"assistant": _agent(usage)})
-
-    display = app._collect_agent_turn_usage(app["assistant"], None)
-
-    assert display is not None
-    assert "cache ttl [/dim]30m+" in format_regular_turn_usage(display)
 
 
 @pytest.mark.parametrize(
@@ -555,23 +399,3 @@ def test_openai_minimum_cache_ttl_model_range(
     uses_minimum_ttl: bool,
 ) -> None:
     assert uses_openai_minimum_cache_ttl(model) is uses_minimum_ttl
-
-
-def test_older_openai_responses_usage_omits_org_dependent_cache_ttl() -> None:
-    usage = UsageAccumulator()
-    usage.add_turn(
-        _turn(
-            prompt_tokens=100,
-            completion_tokens=20,
-            cache_read=50,
-            provider=Provider.RESPONSES,
-            usage_schema=UsageSchema.OPENAI_RESPONSES,
-            model="gpt-5.5",
-        )
-    )
-    app = AgentApp({"assistant": _agent(usage)})
-
-    display = app._collect_agent_turn_usage(app["assistant"], None)
-
-    assert display is not None
-    assert "cache ttl" not in format_regular_turn_usage(display)

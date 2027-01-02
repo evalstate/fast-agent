@@ -82,13 +82,9 @@ async def test_pushed_mcp_event_reaches_live_turn_and_history(fast_agent) -> Non
                 send_func=app.send,
                 current_agent="probe",
             )
+            io = LiveCommandIO(live_mode="scrollback", reducer=reducer)
             assert probe.background_wake.consecutive_wakes == 0
-            assert (
-                await controller.execute_turn(
-                    wake, mode="scrollback", command_io=LiveCommandIO(reducer=reducer)
-                )
-                == 0
-            )
+            assert await controller.execute_turn(wake, command_io=io) == 0
             assert probe.background_wake.consecutive_wakes == 1
             assert [turn.kind for turn in store.turns] == ["wake"]
             [notice] = _wake_notices(store)
@@ -104,12 +100,7 @@ async def test_pushed_mcp_event_reaches_live_turn_and_history(fast_agent) -> Non
                 ('<hc from="helper">Finished</hc>', 1),
                 ("Thanks for the update", 0),
             ]:
-                assert (
-                    await controller.execute_turn(
-                        text, mode="scrollback", command_io=LiveCommandIO(reducer=reducer)
-                    )
-                    == 0
-                )
+                assert await controller.execute_turn(text, command_io=io) == 0
                 assert probe.background_wake.consecutive_wakes == budget
 
             restored = SessionActivityStore()
@@ -258,7 +249,7 @@ async def test_mixed_wakes_and_queued_steering_share_live_turn(
     )
     assert (
         await controller.execute_turn(
-            wake, mode="fullscreen", command_io=LiveCommandIO(reducer=reducer)
+            wake, command_io=LiveCommandIO(live_mode="fullscreen", reducer=reducer)
         )
         == 0
     )

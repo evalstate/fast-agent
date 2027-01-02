@@ -58,13 +58,13 @@ def test_explicit_false_overrides_preset_ptc_default() -> None:
         ("copilot.sonnet56", True),
         ("opus56?ptc=off", False),
         ("sonnet56?ptc=off", False),
-        ("opus55", False),
-        ("sonnet55", False),
+        ("opus55", True),
+        ("sonnet55", True),
         ("glm53flash", True),
         ("zaiglm53flash", True),
         ("zai.glm-5.3-flash", True),
         ("hf.zai-org/GLM-5.3-Flash:zai-org", True),
-        ("glm53", False),
+        ("glm53", True),
         ("glm", True),
         ("glm54", True),
         ("glm54?ptc=off", False),
@@ -77,8 +77,13 @@ def test_explicit_false_overrides_preset_ptc_default() -> None:
         ("luna", True),
         ("responses.gpt-6.1-sol?context=1m", True),
         ("gpt6sol", False),
-        ("luna56", False),
-        ("generic.unknown", False),
+        ("gpt6sol?ptc=on", True),
+        ("passthrough", False),
+        ("playback", False),
+        ("silent", False),
+        ("slow", False),
+        ("luna56", True),
+        ("generic.unknown", True),
     ],
 )
 def test_model_catalog_ptc_defaults(model: str, enabled: bool) -> None:
@@ -107,16 +112,16 @@ async def test_provider_only_selection_uses_default_model_ptc(model: str, enable
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["glm53flash", "generic.unknown"])
 @pytest.mark.parametrize("cli", [None, False, True])
 @pytest.mark.parametrize("query", [None, False, True])
 @pytest.mark.parametrize("configured", [None, False, True])
 async def test_ptc_precedence_reaches_tools_and_instructions(
-    cli: bool | None, query: bool | None, configured: bool | None
+    model: str, cli: bool | None, query: bool | None, configured: bool | None
 ) -> None:
-    model = "glm53flash"
     if query is not None:
         model += f"?ptc={str(query).lower()}"
-    # GLM-5.3-Flash is on unless overridden; every explicit false must survive.
+    # Catalogued and unknown models both default on; every explicit false must survive.
     enabled = next(value for value in (cli, query, configured, True) if value is not None)
     context = Context(
         config=Settings(ptc=ProgrammaticToolCallingSettings(enabled=configured)),
@@ -178,6 +183,7 @@ async def test_attached_model_changes_ptc_surface_and_guidance() -> None:
     ("model", "configured", "outcome"),
     [
         ("glm53flash", None, "direct"),
+        ("generic.unknown", None, "direct"),
         ("glm53flash?ptc=on", None, "error"),
         ("glm53flash", True, "error"),
     ],

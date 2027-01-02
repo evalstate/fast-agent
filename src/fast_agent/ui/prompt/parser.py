@@ -6,10 +6,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 from fast_agent.command_actions.config import normalize_plugin_command_name
+from fast_agent.commands.command_catalog import SESSION_SHORTCUTS
 from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_server_name_action,
     parse_mcp_cache_tokens,
+    parse_mcp_config_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -47,6 +49,8 @@ from fast_agent.ui.command_payloads import (
     ExportSessionCommand,
     ForkSessionCommand,
     HashAgentCommand,
+    HelpersCommand,
+    HistoryBranchCommand,
     HistoryFixCommand,
     HistoryReviewCommand,
     HistoryRewindCommand,
@@ -60,6 +64,7 @@ from fast_agent.ui.command_payloads import (
     LoadPromptCommand,
     McpAttachCommand,
     McpCacheCommand,
+    McpConfigCommand,
     McpConnectCommand,
     McpDisconnectCommand,
     McpListCommand,
@@ -172,7 +177,15 @@ def _parse_mcp_cache_command(tokens: list[str], _remainder: str) -> CommandPaylo
     return McpCacheCommand(argument=argument)
 
 
+def _parse_mcp_config_command(tokens: list[str], _remainder: str) -> CommandPayload:
+    try:
+        return McpConfigCommand(argument=parse_mcp_config_tokens(tokens))
+    except ValueError as exc:
+        return CommandError(str(exc))
+
+
 _MCP_TOKEN_PARSERS: dict[str, _McpTokenParser] = {
+    "config": _parse_mcp_config_command,
     "cache": _parse_mcp_cache_command,
     "list": _parse_mcp_list_command,
     "status": _parse_mcp_status_command,
@@ -403,6 +416,18 @@ def _history_review_payload_from_intent(
     )
 
 
+def _history_branch_payload_from_intent(intent: HistoryActionIntent) -> CommandPayload:
+    if intent.action == "branches" and not intent.argument:
+        return HistoryBranchCommand(action="list")
+    if intent.action == "branch":
+        match (intent.argument or "").split():
+            case ["show", branch]:
+                return HistoryBranchCommand(action="show", branch=branch)
+            case ["switch", branch]:
+                return HistoryBranchCommand(action="switch", branch=branch)
+    return CommandError(message="Usage: /history branches | /history branch show|switch <id>")
+
+
 def _history_rewind_payload_from_intent(
     turn_index: int | None,
     turn_error: str | None,
@@ -445,6 +470,8 @@ _HISTORY_PAYLOAD_FACTORIES: dict[
         intent.turn_index,
         intent.turn_error,
     ),
+    "branches": _history_branch_payload_from_intent,
+    "branch": _history_branch_payload_from_intent,
     "rewind": lambda intent: _history_rewind_payload_from_intent(
         intent.turn_index,
         intent.turn_error,
@@ -775,14 +802,6 @@ def _parse_save_history_alias(remainder: str) -> SaveHistoryCommand:
     return SaveHistoryCommand(filename=_parse_history_alias_filename(remainder))
 
 
-def _parse_resume_alias(remainder: str) -> ResumeSessionCommand:
-    return ResumeSessionCommand(session_id=_parse_single_alias_value(remainder))
-
-
-def _parse_rename_alias(remainder: str) -> TitleSessionCommand:
-    return TitleSessionCommand(title=_parse_single_alias_value(remainder) or "")
-
-
 def _parse_fast_alias(remainder: str) -> ModelFastCommand:
     return ModelFastCommand(value=_parse_single_alias_value(remainder))
 
@@ -812,8 +831,6 @@ _SLASH_ALIAS_PARSERS: dict[str, _SlashAliasParser] = {
     "save": _parse_save_history_alias,
     "load_history": _parse_load_history_alias,
     "load": _parse_load_history_alias,
-    "resume": _parse_resume_alias,
-    "rename": _parse_rename_alias,
     "fast": _parse_fast_alias,
 }
 
@@ -822,6 +839,9 @@ def _parse_slash_alias_command(
     cmd: str,
     remainder: str,
 ) -> str | CommandPayload | None:
+    shortcut = SESSION_SHORTCUTS.get(cmd)
+    if shortcut is not None:
+        return _SESSION_PAYLOAD_FACTORIES[shortcut.action](_parse_single_alias_value(remainder))
     alias_parser = _SLASH_ALIAS_PARSERS.get(cmd)
     if alias_parser is not None:
         return alias_parser(remainder)
@@ -851,6 +871,7 @@ _COMMAND_PARSERS: dict[str, _RemainderCommandParser] = {
     "attach": _parse_attach_command,
     "check": lambda remainder: CheckCommand(argument=remainder or None),
     "commands": lambda remainder: CommandsCommand(argument=remainder or None),
+    "helpers": lambda remainder: HelpersCommand(argument=strip_to_none(remainder)),
     "tools": lambda remainder: ListToolsCommand(argument=strip_to_none(remainder)),
     "process": _parse_process_command,
     "processes": _parse_process_command,

@@ -71,6 +71,7 @@ compaction:
 #   max_minutes: 30 # automatic window after the last own model request; default /warm duration
 #   interval_seconds: null # unset: derive from provider cache retention
 
+# Tracing requires the fast-agent-mcp[otel] extra.
 # otel:
 #   enabled: true
 
@@ -134,7 +135,7 @@ anthropic:
 # Programmatic tool calling: null follows the model default.
 # Catalog defaults: https://fast-agent.ai/ref/config_file/#ptc-model-defaults
 # CLI --ptc/--ptc-search/--ptc-all/--no-ptc and model query ?ptc=on|off override this.
-# Local POSIX only (model defaults fall back to direct tools elsewhere);
+# Local POSIX or Windows (experimental on Windows; use --no-ptc to disable);
 # pydantic-monty is included in the core install.
 #ptc:
 #  enabled: null

@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from fast_agent.cli.constants import option_value_step
+from fast_agent.cli.routing import GO_OPTION_DEFAULTS, option_arities, option_groups, root_prefix
 from fast_agent.integrations.program_resume import ProgramResumeCommand
 
 if TYPE_CHECKING:
@@ -70,97 +71,63 @@ def _resolve_cli_executable(argv0: str) -> tuple[str, ...]:
     return ("fast-agent",)
 
 
-def _is_option_token(token: str) -> bool:
-    return token.startswith("-") and token != "-"
+@cache
+def _replay_options() -> tuple[dict[str, int], dict[str, int]]:
+    # Resume records are refreshed on every turn. Build metadata once, and
+    # only for interactive sessions, never on the root startup/help path.
+    from typer.main import get_command
+
+    from fast_agent.cli.commands.go import app as go_app
+    from fast_agent.cli.main import app as root_app
+
+    return option_arities(get_command(root_app)), option_arities(get_command(go_app))
 
 
 def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
-    """Clean original CLI arguments for ``--resume <session_id>`` replay.
+    """Keep root options before `go`, then remove run-specific or unsafe options."""
+    args = list(raw_args)
+    root, go = _replay_options()
+    prefix = root_prefix(args, root)
+    if prefix is None:
+        return None
+    index, _ = prefix
+    cleaned = [*args[:index], "go"]
+    if args[index : index + 3] == ["session", "journal", "import"]:
+        # An import can hand off to go. Replay the journal, not the import.
+        return cleaned
+    if index < len(args) and args[index] in {"go", "local"}:
+        index += 1
 
-    Returns ``None`` when the invocation carries flags that cannot be resumed
-    safely (e.g. raw bearer-token flags).
-    """
-    raw_args = list(raw_args)
-    cleaned: list[str] = []
-    has_go_subcommand = False
-    index = 0
-    total = len(raw_args)
-
-    while index < total:
-        arg = raw_args[index]
-
-        # The snapshot owns the active endpoint, including any /model switch.
-        # Don't replay the initial selector or put raw URLs in terminal records.
-        if arg == "local" and not has_go_subcommand:
-            arg = "go"
-        if arg.partition("=")[0] in {"--local", "--base-url", "--model-url", "--model-api"}:
-            index += option_value_step(raw_args, index)
-            continue
-        if arg in _NON_RESUMABLE_FLAGS or any(
-            arg.startswith(f"{flag}=") for flag in _NON_RESUMABLE_FLAGS
-        ):
+    for name, words in option_groups(args[index:], go, optional=GO_OPTION_DEFAULTS):
+        if words == ["--"]:
+            break
+        # Never copy unrecognized arguments or credentials into terminal records.
+        if name is None or name in _NON_RESUMABLE_FLAGS:
             return None
-
-        # A v2 bundle is exclusive to this run. A resumed process needs fresh paths.
-        if arg == "--atif2-exclude-tool-errors":
-            index += 1
+        # The snapshot owns the active model/endpoint. Keep fan-out specs,
+        # but don't replay the initial selector, a raw URL or a prior resume.
+        if name in {
+            "--local",
+            "--base-url",
+            "--model-url",
+            "--model-api",
+            "--model-profile",
+            "--resume",
+        }:
             continue
-        if arg in ("--atif2", "--atif2-output"):
-            index += 2
+        if name in {"--model", "--models"}:
+            value = words[1] if len(words) > 1 else words[0].partition("=")[2]
+            if "," not in value:
+                continue
+        # A v2 bundle is exclusive to one run; a resumed process needs fresh paths.
+        if name in {
+            "--atif2",
+            "--atif2-output",
+            "--atif2-exclude-tool-errors",
+            "--atif2-with-session",
+        }:
             continue
-        if arg.startswith(("--atif2=", "--atif2-output=")):
-            index += 1
-            continue
-
-        # Strip any prior --resume / -r flag (with optional value).
-        if arg in ("--resume", "-r"):
-            index += 1
-            if index < total and not _is_option_token(raw_args[index]):
-                index += 1
-            continue
-        if arg.startswith(("--resume=", "-r=")):
-            index += 1
-            continue
-
-        # Strip single-model --model / --models so --resume restores the
-        # session's active model (including /model switches). Keep multi-model
-        # fan-out specs (containing ",") since resume needs the fan-out setup.
-        if arg in ("--model", "--models"):
-            if index + 1 < total and not _is_option_token(raw_args[index + 1]):
-                value = raw_args[index + 1]
-                if "," in value:
-                    cleaned.extend((arg, value))
-                index += 2
-            else:
-                index += 1
-            continue
-        if arg.startswith(("--model=", "--models=")):
-            value = arg.split("=", 1)[1]
-            if "," in value:
-                cleaned.append(arg)
-            index += 1
-            continue
-
-        # Strip --model-profile since the persisted session snapshot already
-        # records model_spec with ?profile=... and --resume rejects it.
-        if arg == "--model-profile":
-            index += 1
-            if index < total and not _is_option_token(raw_args[index]):
-                index += 1
-            continue
-        if arg.startswith("--model-profile="):
-            index += 1
-            continue
-
-        if arg == "go" and not has_go_subcommand:
-            has_go_subcommand = True
-        step = option_value_step(raw_args, index)
-        cleaned.append(arg)
-        cleaned.extend(raw_args[index + 1 : index + step])
-        index += step
-
-    if not has_go_subcommand:
-        cleaned.insert(0, "go")
+        cleaned.extend(words)
     return cleaned
 
 
@@ -176,8 +143,7 @@ def build_cli_resume_command(
         not session_id
         or request.mode != "interactive"
         or not request.is_repl
-        or request.no_home
-        or request.isolated
+        or not request.allow_sessions
         or request.model_base_url is not None
     ):
         return None

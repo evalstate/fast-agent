@@ -13,14 +13,23 @@ from fast_agent.event_progress import ProgressAction
 from fast_agent.llm.provider.openai.compaction_replay import capture_compaction_replay
 from fast_agent.llm.provider.openai.reasoning_replay import capture_reasoning_replay
 from fast_agent.llm.provider.openai.responses_events import is_responses_terminal_event
+from fast_agent.llm.provider.openai.responses_persistent import DEADLINE_EXCEEDED
 from fast_agent.llm.provider.openai.tool_event_helpers import (
     first_nonempty_string,
     item_type_is_responses_function_tool_call,
     responses_item_tool_use_id,
+    responses_tool_status,
+    tool_family_for_item_type,
 )
 from fast_agent.llm.provider.openai.web_tools import (
     extract_url_citation_payload,
     normalize_web_search_call_payload,
+)
+from fast_agent.llm.provider.ptc_arguments import (
+    LiteralToolMatch,
+    invalid_literal_text,
+    is_literal_call,
+    parse_literal_arguments,
 )
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import (
@@ -28,6 +37,7 @@ from fast_agent.llm.usage_tracking import (
     usage_from_responses_compatible,
 )
 from fast_agent.mcp.helpers.content_helpers import text_content
+from fast_agent.tool_activity_presentation import hosted_tool_outcome
 from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD
 from fast_agent.types.assistant_message_phase import (
     AssistantMessagePhase,
@@ -82,9 +92,9 @@ class ResponsesOutputMixin:
         self._tool_call_diagnostics = None
         return diagnostics
 
-    def _is_provider_managed_function_call(self, name: str) -> bool:
+    def _provider_managed_function_type(self, name: str) -> str | None:
         del name
-        return False
+        return None
 
     def _seen_tool_call_ids_state(self) -> set[str]:
         seen = getattr(self, "_seen_tool_call_ids", None)
@@ -325,7 +335,11 @@ class ResponsesOutputMixin:
         return usage_from_openai_responses(usage, provider=provider, model=model)
 
     def _extract_tool_calls(
-        self, response: Any, *, replay_metadata: list[ContentBlock] | None = None
+        self,
+        response: Any,
+        *,
+        replay_metadata: list[ContentBlock] | None = None,
+        literal_tool: LiteralToolMatch | None = None,
     ) -> dict[str, CallToolRequest] | None:
         tool_calls: dict[str, CallToolRequest] = {}
         duplicate_call_ids: list[str] = []
@@ -345,9 +359,23 @@ class ResponsesOutputMixin:
             item_id = first_nonempty_string(getattr(item, "id", None))
             call_id = first_nonempty_string(getattr(item, "call_id", None))
             name = first_nonempty_string(getattr(item, "name", None)) or "tool"
-            if self._is_provider_managed_function_call(name):
+            if self._provider_managed_function_type(name):
                 continue
-            arguments = self._tool_call_arguments(item, item_type=item_type)
+            literal_call = is_literal_call(name, literal_tool)
+            if literal_call and (
+                getattr(response, "status", None) == "incomplete"
+                or getattr(item, "status", None) in ("in_progress", "incomplete")
+                or (tool_kind == "custom" and hasattr(item, "arguments"))
+                or (tool_kind == "function" and hasattr(item, "input"))
+            ):
+                # A malformed envelope may still start with valid Python.
+                arguments = {}
+            elif literal_call and tool_kind == "function":
+                arguments = parse_literal_arguments(getattr(item, "arguments", None))
+            else:
+                arguments = self._tool_call_arguments(item, item_type=item_type)
+                if literal_call and invalid_literal_text(arguments):
+                    arguments = {}
             # Use call_id as the primary tool identifier.
             #
             # Streaming tool notifications (and tool results) use call_id, while id can
@@ -499,6 +527,8 @@ class ResponsesOutputMixin:
             reason = getattr(details, "reason", None) if details else None
             if reason == "content_filter":
                 return LlmStopReason.SAFETY
+            if reason == DEADLINE_EXCEEDED:
+                return LlmStopReason.TIMEOUT
             if reason == "max_output_tokens":
                 return LlmStopReason.MAX_TOKENS
         # Provider extension: response completion need not finish the agent turn.
@@ -589,11 +619,12 @@ class ResponsesOutputMixin:
         source_key = strip_casefold(str(payload.get("source") or ""))
         return ("meta", title_key, source_key)
 
-    def _extract_web_search_metadata(
+    def _extract_server_tool_metadata(
         self,
         response: Any,
     ) -> tuple[list[ContentBlock], list[ContentBlock]]:
-        web_tool_payloads: list[ContentBlock] = []
+        """Keep provider calls in output order, including interleaved web and MCP calls."""
+        tools: list[ContentBlock] = []
         citation_payloads: list[ContentBlock] = []
         seen_citations: set[tuple[str, str] | tuple[str, str, str]] = set()
 
@@ -606,23 +637,32 @@ class ResponsesOutputMixin:
 
         for output_item in getattr(response, "output", []) or []:
             item_type = getattr(output_item, "type", None)
-            if item_type == "web_search_call":
-                tool_payload, call_citations = normalize_web_search_call_payload(output_item)
-                if tool_payload is not None:
-                    web_tool_payloads.append(
-                        TextContent(type="text", text=json.dumps(tool_payload))
-                    )
-                for citation in call_citations:
+            if item_type == "message":
+                for citation in self._extract_message_url_citation_payloads(output_item):
                     append_citation(citation)
                 continue
+            if item_type == "mcp_approval_request":
+                raise RuntimeError(
+                    "OpenAI MCP approval requests are not supported by fast-agent yet."
+                )
+            if item_type == "web_search_call":
+                payload, call_citations = normalize_web_search_call_payload(output_item)
+                for citation in call_citations:
+                    append_citation(citation)
+            elif item_type in ("tool_search_call", "tool_search_output"):
+                payload = self._normalize_tool_search_output_item(output_item)
+            else:
+                payload = self._normalize_provider_tool_item(output_item)
 
-            if item_type != "message":
+            if payload is None:
                 continue
+            tools.append(text_content(json.dumps(payload)))
+            if item_type == "mcp_call":
+                result = self._normalize_provider_mcp_result_item(output_item, payload)
+                if result is not None:
+                    tools.append(text_content(json.dumps(result)))
 
-            for payload in self._extract_message_url_citation_payloads(output_item):
-                append_citation(payload)
-
-        return web_tool_payloads, citation_payloads
+        return tools, citation_payloads
 
     @staticmethod
     def _extract_message_url_citation_payloads(
@@ -683,17 +723,6 @@ class ResponsesOutputMixin:
             payload["tool_count"] = len(serialized_tools)
         return payload
 
-    def _extract_tool_search_metadata(
-        self,
-        response: Any,
-    ) -> list[ContentBlock]:
-        payloads: list[ContentBlock] = []
-        for output_item in getattr(response, "output", []) or []:
-            payload = self._normalize_tool_search_output_item(output_item)
-            if payload is not None:
-                payloads.append(TextContent(type="text", text=json.dumps(payload)))
-        return payloads
-
     @classmethod
     def _serialize_mcp_list_tools_item(cls, output_item: Any) -> dict[str, Any] | None:
         if getattr(output_item, "type", None) != "mcp_list_tools":
@@ -726,31 +755,38 @@ class ResponsesOutputMixin:
                 items.append(TextContent(type="text", text=json.dumps(payload)))
         return items
 
-    @staticmethod
-    def _normalize_provider_mcp_output_item(output_item: Any) -> dict[str, Any] | None:
+    def _normalize_provider_tool_item(self, output_item: Any) -> dict[str, Any] | None:
         item_type = getattr(output_item, "type", None)
-        if item_type not in {"mcp_list_tools", "mcp_call"}:
+        name = first_nonempty_string(
+            getattr(output_item, "name", None), getattr(output_item, "tool_name", None)
+        )
+        if item_type_is_responses_function_tool_call(item_type) and name:
+            item_type = self._provider_managed_function_type(name)
+            if item_type is None:
+                return None
+            block_type = "server_tool_use"
+        elif item_type in ("mcp_list_tools", "mcp_call"):
+            block_type = "mcp_tool_use"
+        else:
             return None
 
         payload: dict[str, Any] = {
-            "type": "mcp_tool_use",
+            "type": block_type,
             "provider_tool_type": item_type,
-            "name": first_nonempty_string(
-                getattr(output_item, "name", None),
-                getattr(output_item, "tool_name", None),
-            )
-            or item_type,
+            "name": name or item_type,
         }
         item_id = responses_item_tool_use_id(output_item)
         if item_id is not None:
             payload["id"] = item_id
-        status = first_nonempty_string(getattr(output_item, "status", None))
+        status = responses_tool_status(output_item, tool_family_for_item_type(item_type))
         if status is not None:
             payload["status"] = status
         server_label = first_nonempty_string(getattr(output_item, "server_label", None))
         if server_label is not None:
             payload["server_name"] = server_label
-        arguments = first_nonempty_string(getattr(output_item, "arguments", None))
+        arguments = first_nonempty_string(
+            getattr(output_item, "input", None), getattr(output_item, "arguments", None)
+        )
         if arguments is not None:
             payload["arguments"] = arguments
             try:
@@ -762,17 +798,15 @@ class ResponsesOutputMixin:
         return payload
 
     @staticmethod
-    def _normalize_provider_mcp_result_item(output_item: Any) -> dict[str, Any] | None:
-        if getattr(output_item, "type", None) != "mcp_call":
-            return None
-
-        tool_use_id = responses_item_tool_use_id(output_item)
+    def _normalize_provider_mcp_result_item(
+        output_item: Any, call: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        tool_use_id = call.get("id")
         if tool_use_id is None:
             return None
 
-        status = getattr(output_item, "status", None)
         output = snapshot_json_value(getattr(output_item, "output", None))
-        if output is None and not isinstance(status, str):
+        if output is None and "status" not in call:
             return None
 
         content_text: str | None = None
@@ -788,25 +822,6 @@ class ResponsesOutputMixin:
         return {
             "type": "mcp_tool_result",
             "tool_use_id": tool_use_id,
-            "is_error": status == "failed",
+            "is_error": hosted_tool_outcome(call) != "completed",
             "content": content,
         }
-
-    def _extract_provider_mcp_metadata(
-        self,
-        response: Any,
-    ) -> list[ContentBlock]:
-        payloads: list[ContentBlock] = []
-        for output_item in getattr(response, "output", []) or []:
-            item_type = getattr(output_item, "type", None)
-            if item_type == "mcp_approval_request":
-                raise RuntimeError(
-                    "OpenAI MCP approval requests are not supported by fast-agent yet."
-                )
-            payload = self._normalize_provider_mcp_output_item(output_item)
-            if payload is not None:
-                payloads.append(TextContent(type="text", text=json.dumps(payload)))
-            result_payload = self._normalize_provider_mcp_result_item(output_item)
-            if result_payload is not None:
-                payloads.append(TextContent(type="text", text=json.dumps(result_payload)))
-        return payloads

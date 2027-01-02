@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 import typer
 
 from fast_agent.cli.commands.url_parser import split_url_list
+from fast_agent.cli.shared_options import validate_live_mode
 from fast_agent.constants import DEFAULT_AGENT_INSTRUCTION
 from fast_agent.core.agent_card_paths import is_agent_card_path
 from fast_agent.mcp.connect_targets import (
@@ -33,6 +34,7 @@ from .run_request import (
     AgentRunRequest,
     ExecutionMode,
     resolve_execution_mode,
+    validate_live_execution,
 )
 
 if TYPE_CHECKING:
@@ -515,6 +517,7 @@ def build_agent_run_request(
     result_file: str | None,
     trajectory_output: Path | None = None,
     atif2_output: Path | None = None,
+    atif2_with_session: bool = False,
     atif2_exclude_tool_errors: bool = False,
     trajectory_format: Literal["atif"] = "atif",
     resume: str | None,
@@ -559,7 +562,7 @@ def build_agent_run_request(
     ptc_all: bool = False,
     force_model_picker: bool = False,
     ptc_search: bool = False,
-    live: bool | None = None,
+    live: bool = False,
     live_mode: str | None = None,
 ) -> AgentRunRequest:
     """Build a normalized runtime request from legacy CLI kwargs."""
@@ -573,38 +576,6 @@ def build_agent_run_request(
         raise typer.BadParameter(
             "Cannot combine --ptc-all with --ptc-search.", param_hint="--ptc-search"
         )
-    normalized_live_mode: Literal["fullscreen", "scrollback"] | None = None
-    if live_mode is not None:
-        candidate_mode = live_mode.strip().casefold()
-        if candidate_mode in ("workbench", "screen", "reflow"):
-            candidate_mode = "fullscreen"
-        elif candidate_mode == "stream":
-            candidate_mode = "scrollback"
-        if candidate_mode not in ("fullscreen", "scrollback"):
-            raise typer.BadParameter(
-                "Must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'.",
-                param_hint="--live-mode",
-            )
-        normalized_live_mode = candidate_mode  # type: ignore[assignment]
-        if live is False:
-            raise typer.BadParameter(
-                "Cannot combine --live-mode with --no-live.",
-                param_hint="--live-mode",
-            )
-        if live is None:
-            live = True
-    if live is True:
-        if mode != "interactive" or message is not None or prompt_file is not None:
-            raise typer.BadParameter(
-                "--live requires an interactive session and cannot be combined with --message or --prompt-file.",
-                param_hint="--live",
-            )
-        if quiet:
-            raise typer.BadParameter(
-                "Cannot combine --live with --quiet.",
-                param_hint="--live",
-            )
-
     validate_no_home_conflicts(
         no_home=no_home,
         home=home,
@@ -617,6 +588,12 @@ def build_agent_run_request(
         message=message,
         prompt_file=prompt_file,
     )
+    normalized_live_mode = validate_live_mode(live_mode)
+    if live or normalized_live_mode is not None:
+        try:
+            validate_live_execution(mode=mode, repl=execution_mode == "repl", quiet=quiet)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--live") from exc
     validate_attachment_inputs(attachments=attachments, execution_mode=execution_mode)
     resolved_structured_tool_policy = validate_json_schema_inputs(
         json_schema=json_schema,
@@ -658,8 +635,8 @@ def build_agent_run_request(
         explicit_card_tools=bool(card_tools),
     )
 
-    effective_permissions_enabled = (
-        permissions_enabled if not (no_home and mode == "serve") else False
+    effective_permissions_enabled = permissions_enabled and not (
+        no_home and mode == "serve" and transport != "acp"
     )
     effective_shell_enabled = shell_enabled or (environment is not None and not no_shell)
 
@@ -680,6 +657,7 @@ def build_agent_run_request(
         result_file=result_file,
         trajectory_output=trajectory_output,
         atif2_output=atif2_output,
+        atif2_with_session=atif2_with_session,
         atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format=trajectory_format,
         resume=resume,
@@ -759,6 +737,7 @@ def build_command_run_request(
     result_file: str | None,
     trajectory_output: Path | None = None,
     atif2_output: Path | None = None,
+    atif2_with_session: bool = False,
     atif2_exclude_tool_errors: bool = False,
     trajectory_format: Literal["atif"] = "atif",
     resume: str | None,
@@ -804,7 +783,7 @@ def build_command_run_request(
     ptc_all: bool = False,
     force_model_picker: bool = False,
     ptc_search: bool = False,
-    live: bool | None = None,
+    live: bool = False,
     live_mode: str | None = None,
 ) -> AgentRunRequest:
     """Build a normalized request directly from command option values."""
@@ -845,6 +824,7 @@ def build_command_run_request(
         result_file=result_file,
         trajectory_output=trajectory_output,
         atif2_output=atif2_output,
+        atif2_with_session=atif2_with_session,
         atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format=trajectory_format,
         resume=resume,

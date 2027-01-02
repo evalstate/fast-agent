@@ -8,15 +8,20 @@ from acp.schema import McpServerStdio
 
 from fast_agent.acp.server.agent_acp_server import AgentACPServer
 from fast_agent.acp.server.models import ACPSessionState, SessionMCPServerState
+from fast_agent.acp.server.session_runtime import ACPSessionMcpRuntime
 from fast_agent.config import MCPServerSettings
 from fast_agent.core.agent_app import AgentApp
 from fast_agent.core.fastagent import AgentInstance
 from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
+from fast_agent.mcp.server_lifecycle import ServerInventory, ServerPhase
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
+    from fast_agent.mcp.runtime import McpRuntime
+    from fast_agent.types import PromptMessageExtended
 
 
 class _Agent:
@@ -26,6 +31,7 @@ class _Agent:
     def __init__(self, name: str) -> None:
         self.name = name
         self.config = SimpleNamespace(default=False)
+        self.message_history: list[PromptMessageExtended] = []
 
 
 class _VisibleAgentNamesOnlyApp(AgentApp):
@@ -74,31 +80,52 @@ class _ShellAgent(_Agent):
         self.injected_runtime = runtime
 
 
-def _build_instance(label: str) -> AgentInstance:
+def _build_instance(label: str, *, mcp_runtime: McpRuntime | None = None) -> AgentInstance:
     agent = cast("AgentProtocol", _Agent(f"{label}-main"))
     return AgentInstance(
-        app=AgentApp({"main": agent}),
+        app=AgentApp({"main": agent}, mcp_runtime=mcp_runtime),
         agents={"main": agent},
         registry_version=0,
     )
 
 
-def _install_runtime_mcp_callbacks(
-    instance: AgentInstance,
-    *,
-    attach=None,
-    detach=None,
-    list_attached=None,
-    list_configured_detached=None,
-) -> None:
-    if attach is not None:
-        instance.app.set_attach_mcp_server_callback(attach)
-    if detach is not None:
-        instance.app.set_detach_mcp_server_callback(detach)
-    if list_attached is not None:
-        instance.app.set_list_attached_mcp_servers_callback(list_attached)
-    if list_configured_detached is not None:
-        instance.app.set_list_configured_detached_mcp_servers_callback(list_configured_detached)
+class _Runtime:
+    def __init__(self, *, attached: tuple[str, ...] = ()) -> None:
+        self.attached = set(attached)
+        self.attempts: list[tuple[str, str, MCPServerSettings | None, MCPAttachOptions | None]] = []
+        self.detached: list[tuple[str, str]] = []
+
+    async def inventory(self, agent_name: str) -> ServerInventory:
+        assert agent_name == "main"
+        return ServerInventory.from_names(attached=sorted(self.attached))
+
+    async def attach(
+        self,
+        agent_name: str,
+        server_key: str,
+        config: MCPServerSettings | None = None,
+        options: MCPAttachOptions | None = None,
+    ) -> MCPAttachResult:
+        self.attempts.append((agent_name, server_key, config, options))
+        already_attached = server_key in self.attached
+        self.attached.add(server_key)
+        return MCPAttachResult(
+            server_name=server_key,
+            transport="stdio",
+            attached=True,
+            already_attached=already_attached,
+            tools_added=[],
+            prompts_added=[],
+            warnings=[],
+        )
+
+    async def detach(self, agent_name: str, server_key: str) -> MCPDetachResult:
+        self.detached.append((agent_name, server_key))
+        was_attached = server_key in self.attached
+        self.attached.discard(server_key)
+        return MCPDetachResult(
+            server_name=server_key, detached=was_attached, tools_removed=[], prompts_removed=[]
+        )
 
 
 def _build_session_server(
@@ -199,10 +226,7 @@ async def test_initialize_session_state_applies_session_mcp_overlay(
     async def fake_apply_session_mcp_overlay(
         session_state: ACPSessionState,
         instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
     ) -> None:
-        del force_reconnect_targets
         attach_calls.append((instance, sorted(session_state.session_mcp_servers)))
 
     monkeypatch.setattr(
@@ -238,6 +262,7 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
     tmp_path: Path,
 ) -> None:
     primary_instance = _build_instance("primary")
+    primary_instance.app.no_home_mode = True
     first_session_instance = _build_instance("session-initial")
     refreshed_session_instance = _build_instance("session-refreshed")
     server = _build_session_server(
@@ -250,10 +275,12 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
     async def fake_apply_session_mcp_overlay(
         session_state: ACPSessionState,
         instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
     ) -> None:
-        del force_reconnect_targets
+        if instance is refreshed_session_instance:
+            # Refresh may suspend while attaching MCP servers. Agents visible to
+            # a turn must remain the original instance until binding is done.
+            assert server._session_state[address].instance is first_session_instance
+            assert server.sessions[address] is first_session_instance
         attach_calls.append((instance, sorted(session_state.session_mcp_servers)))
 
     monkeypatch.setattr(
@@ -262,8 +289,8 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
         fake_apply_session_mcp_overlay,
     )
 
-    initialization = await server._initialize_session_state(
-        "session-1",
+    await server.initialize(protocol_version=1)
+    response = await server.new_session(
         cwd=str(tmp_path),
         mcp_servers=[
             McpServerStdio(
@@ -274,19 +301,20 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
             )
         ],
     )
-    session_state = initialization.session_state
+    address = response.session_id
+    session_state = server._session_state[address]
 
     assert session_state.instance is first_session_instance
 
     replaced = await server._replace_instance_for_session(
         session_state,
         dispose_error_name="test_dispose_error",
-        await_refresh_session_state=True,
     )
 
-    assert replaced is refreshed_session_instance
-    assert session_state.instance is refreshed_session_instance
-    assert server.sessions["session-1"] is refreshed_session_instance
+    assert replaced is server._session_state[address]
+    assert replaced.instance is refreshed_session_instance
+    assert session_state.instance is first_session_instance
+    assert server.sessions[address] is refreshed_session_instance
     assert attach_calls == [
         (first_session_instance, ["session-tools"]),
         (refreshed_session_instance, ["session-tools"]),
@@ -299,44 +327,22 @@ async def test_initialize_session_state_detaches_removed_session_mcp_servers(
     tmp_path: Path,
 ) -> None:
     primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
+    runtime = _Runtime(attached=("remove-tools",))
+    session_instance = _build_instance("session", mcp_runtime=runtime)
     server = _build_session_server(primary_instance, [session_instance])
 
     apply_calls: list[tuple[AgentInstance, list[str]]] = []
-    detach_calls: list[tuple[AgentInstance, str, str]] = []
 
     async def fake_apply_session_mcp_overlay(
         session_state: ACPSessionState,
         instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
     ) -> None:
-        del force_reconnect_targets
         apply_calls.append((instance, sorted(session_state.session_mcp_servers)))
-
-    async def fake_detach_server_from_agent(
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        detach_calls.append((instance, agent_name, server_name))
-        return MCPDetachResult(
-            server_name=server_name,
-            detached=True,
-            tools_removed=[f"{server_name}.echo"],
-            prompts_removed=[],
-        )
 
     monkeypatch.setattr(
         server._session_runtime,
         "_apply_session_mcp_overlay",
         fake_apply_session_mcp_overlay,
-    )
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_detach_server_from_agent",
-        fake_detach_server_from_agent,
     )
     monkeypatch.setattr(
         server._session_runtime,
@@ -406,9 +412,7 @@ async def test_initialize_session_state_detaches_removed_session_mcp_servers(
             )
         }
     }
-    assert detach_calls == [
-        (session_instance, "main", "remove-tools"),
-    ]
+    assert runtime.detached == [("main", "remove-tools")]
     assert apply_calls == [
         (session_instance, ["keep-tools", "remove-tools"]),
         (session_instance, ["keep-tools"]),
@@ -416,468 +420,54 @@ async def test_initialize_session_state_detaches_removed_session_mcp_servers(
 
 
 @pytest.mark.asyncio
-async def test_initialize_session_state_reconnects_same_name_when_config_changes(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [session_instance])
-
-    apply_calls: list[tuple[AgentInstance, set[tuple[str, str]]]] = []
-
-    async def fake_apply_session_mcp_overlay(
-        session_state: ACPSessionState,
-        instance: AgentInstance,
-        *,
-        force_reconnect_targets: set[tuple[str, str]] | None = None,
-    ) -> None:
-        del session_state
-        apply_calls.append((instance, force_reconnect_targets or set()))
-
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_apply_session_mcp_overlay",
-        fake_apply_session_mcp_overlay,
-    )
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_mcp_capable_agents",
-        lambda instance: [("main", cast("AgentProtocol", instance.agents["main"]))],
-    )
-
-    await server._initialize_session_state(
-        "session-1",
-        cwd=str(tmp_path),
-        mcp_servers=[
-            McpServerStdio(
-                name="session-tools",
-                command="/bin/echo",
-                args=["hello"],
-                env=[],
-            )
-        ],
-    )
-
-    await server._initialize_session_state(
-        "session-1",
-        cwd=str(tmp_path),
-        mcp_servers=[
-            McpServerStdio(
-                name="session-tools",
-                command="/bin/echo",
-                args=["updated"],
-                env=[],
-            )
-        ],
-    )
-
-    assert apply_calls == [
-        (session_instance, set()),
-        (session_instance, {("main", "session-tools")}),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_attach_session_mcp_server_uses_existing_session_instance(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [])
-    session_state = ACPSessionState(session_id="session-1", instance=session_instance)
-    server.sessions["session-1"] = session_instance
-
-    async def fake_attach_server_to_agent(
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None,
-        options=None,
-    ):
-        assert instance is session_instance
-        assert agent_name == "main"
-        assert server_name == "demo"
-        assert server_config is not None
-        assert options is None
-        return MCPAttachResult(
-            server_name="demo",
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=["demo.echo"],
-            prompts_added=[],
-            warnings=[],
-        )
-
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_attach_server_to_agent",
-        fake_attach_server_to_agent,
-    )
-
-    result = await server._attach_mcp_server_for_session(
-        session_state,
-        agent_name="main",
-        server_name="demo",
-        server_config=MCPServerSettings(name="demo", transport="stdio", command="echo"),
-    )
-
-    assert result.server_name == "demo"
-    assert session_state.instance is session_instance
-    assert session_state.agent_mcp_servers["main"]["demo"].attached is True
-    assert session_state.agent_mcp_servers["main"]["demo"].server_config is not None
-
-
-@pytest.mark.asyncio
-async def test_attach_session_mcp_server_persists_inherited_session_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [])
-    session_state = ACPSessionState(session_id="session-1", instance=session_instance)
-    session_state.session_mcp_servers = {
-        "demo": SessionMCPServerState(
-            server_name="demo",
-            server_config=MCPServerSettings(
-                name="demo",
-                transport="stdio",
-                command="echo",
-                args=["session"],
-            ),
-            attached=True,
-        )
-    }
-    server.sessions["session-1"] = session_instance
-
-    attached_configs: list[MCPServerSettings | None] = []
-
-    async def fake_attach_server_to_agent(
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None,
-        options=None,
-    ):
-        assert instance is session_instance
-        assert agent_name == "main"
-        assert server_name == "demo"
-        assert options is None
-        attached_configs.append(server_config)
-        return MCPAttachResult(
-            server_name="demo",
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=["demo.echo"],
-            prompts_added=[],
-            warnings=[],
-        )
-
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_attach_server_to_agent",
-        fake_attach_server_to_agent,
-    )
-
-    result = await server._attach_mcp_server_for_session(
-        session_state,
-        agent_name="main",
-        server_name="demo",
-        server_config=None,
-    )
-
-    assert result.server_name == "demo"
-    assert session_state.instance is session_instance
-    assert session_state.agent_mcp_servers["main"]["demo"].attached is True
-    assert session_state.agent_mcp_servers["main"]["demo"].server_config is not None
-    assert attached_configs == [session_state.session_mcp_servers["demo"].server_config]
-
-
-@pytest.mark.asyncio
-async def test_attach_session_mcp_server_force_reconnects_same_name_config_change(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [])
-    session_state = ACPSessionState(session_id="session-1", instance=session_instance)
-    session_state.agent_mcp_servers = {
-        "main": {
-            "demo": SessionMCPServerState(
-                server_name="demo",
-                server_config=MCPServerSettings(
-                    name="demo",
-                    transport="stdio",
-                    command="echo",
-                    args=["old"],
-                ),
-                attached=True,
-            )
-        }
-    }
-    server.sessions["session-1"] = session_instance
-
-    attach_options: list[Any] = []
-
-    async def fake_attach_server_to_agent(
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None,
-        options=None,
-    ):
-        assert instance is session_instance
-        assert agent_name == "main"
-        assert server_name == "demo"
-        assert server_config is not None
-        attach_options.append(options)
-        return MCPAttachResult(
-            server_name="demo",
-            transport="stdio",
-            attached=True,
-            already_attached=True,
-            tools_added=[],
-            prompts_added=[],
-            warnings=[],
-        )
-
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_attach_server_to_agent",
-        fake_attach_server_to_agent,
-    )
-
-    await server._attach_mcp_server_for_session(
-        session_state,
-        agent_name="main",
-        server_name="demo",
-        server_config=MCPServerSettings(
-            name="demo",
-            transport="stdio",
-            command="echo",
-            args=["new"],
-        ),
-    )
-
-    assert len(attach_options) == 1
-    assert attach_options[0] is not None
-    assert attach_options[0].force_reconnect is True
-
-
-@pytest.mark.asyncio
-async def test_attach_session_mcp_server_uses_runtime_manager_error_for_non_mcp_mode(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    default_agent = cast("AgentProtocol", _Agent("default"))
-    helper_agent = cast("AgentProtocol", _Agent("helper"))
-    session_instance = AgentInstance(
-        app=AgentApp({"default": default_agent, "helper": helper_agent}),
-        agents={"default": default_agent, "helper": helper_agent},
-        registry_version=0,
-    )
-    primary_instance = _build_instance("primary")
-    server = _build_session_server(primary_instance, [])
-    session_state = ACPSessionState(session_id="session-1", instance=session_instance)
-    server.sessions["session-1"] = session_instance
-
-    async def attach_mcp_server(
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None = None,
-        options=None,
-    ) -> MCPAttachResult:
-        del server_name, server_config, options
-        raise RuntimeError(f"Agent '{agent_name}' does not support MCP server management")
-
-    _install_runtime_mcp_callbacks(session_instance, attach=attach_mcp_server)
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_mcp_capable_agents",
-        lambda instance: [("helper", cast("Any", instance.agents["helper"]))],
-    )
-
-    with pytest.raises(
-        RuntimeError, match="Agent 'default' does not support MCP server management"
-    ):
-        await server._attach_mcp_server_for_session(
-            session_state,
-            agent_name="default",
-            server_name="demo",
-            server_config=MCPServerSettings(name="demo", transport="stdio", command="echo"),
-        )
-
-    assert session_state.agent_mcp_servers == {}
-
-
-@pytest.mark.asyncio
-async def test_detach_session_mcp_server_records_agent_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [])
-    session_state = ACPSessionState(session_id="session-1", instance=session_instance)
-    existing_config = MCPServerSettings(name="local", transport="stdio", command="echo")
-    session_state.agent_mcp_servers = {
-        "main": {
-            "local": SessionMCPServerState(
-                server_name="local",
-                server_config=existing_config,
-                attached=True,
-            )
-        }
-    }
-    server.sessions["session-1"] = session_instance
-
-    async def fake_detach_server_from_agent(
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        assert instance is session_instance
-        assert agent_name == "main"
-        assert server_name == "local"
-        return MCPDetachResult(
-            server_name=server_name,
-            detached=True,
-            tools_removed=["local.echo"],
-            prompts_removed=[],
-        )
-
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_detach_server_from_agent",
-        fake_detach_server_from_agent,
-    )
-
-    result = await server._detach_mcp_server_for_session(
-        session_state,
-        agent_name="main",
-        server_name="local",
-    )
-
-    assert result.detached is True
-    assert session_state.instance is session_instance
-    assert session_state.agent_mcp_servers["main"]["local"].attached is False
-    assert session_state.agent_mcp_servers["main"]["local"].server_config == existing_config
-
-
-@pytest.mark.asyncio
-async def test_attach_session_mcp_server_uses_detached_overlay_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [])
-    existing_config = MCPServerSettings(
-        name="local",
-        transport="stdio",
-        command="echo",
-        args=["hello"],
-    )
-    session_state = ACPSessionState(
+async def test_session_runtime_retains_definition_across_detach_and_instance_replacement() -> None:
+    original = _Runtime(attached=("client-key",))
+    replacement = _Runtime(attached=("replacement-only",))
+    config = MCPServerSettings(name="Client Tools", transport="stdio", command="echo")
+    session = ACPSessionState(
         session_id="session-1",
-        instance=session_instance,
-        agent_mcp_servers={
-            "main": {
-                "local": SessionMCPServerState(
-                    server_name="local",
-                    server_config=existing_config,
-                    attached=False,
-                )
-            }
-        },
+        instance=_build_instance("initial", mcp_runtime=original),
+        session_mcp_servers={"client-key": SessionMCPServerState("client-key", config)},
     )
-    server.sessions["session-1"] = session_instance
+    runtime = ACPSessionMcpRuntime(session)
 
-    attached_configs: list[MCPServerSettings | None] = []
+    live = (await runtime.inventory("main")).resolve("client-key")
+    assert live is not None and live.phase is ServerPhase.ATTACHED
+    assert (await runtime.detach("main", "client-key")).detached
+    detached = (await runtime.inventory("main")).resolve("Client Tools")
+    assert detached is not None and detached.phase is ServerPhase.DETACHED
 
-    async def fake_attach_server_to_agent(
-        instance: AgentInstance,
-        *,
-        agent_name: str,
-        server_name: str,
-        server_config: MCPServerSettings | None,
-        options=None,
-    ) -> MCPAttachResult:
-        assert instance is session_instance
-        assert agent_name == "main"
-        assert server_name == "local"
-        assert options is None
-        attached_configs.append(server_config)
-        return MCPAttachResult(
-            server_name=server_name,
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=["local.echo"],
-            prompts_added=[],
-            warnings=[],
-        )
-
-    monkeypatch.setattr(
-        server._session_runtime,
-        "_attach_server_to_agent",
-        fake_attach_server_to_agent,
-    )
-
-    result = await server._attach_mcp_server_for_session(
-        session_state,
-        agent_name="main",
-        server_name="local",
-        server_config=None,
-    )
-
-    assert result.attached is True
-    assert attached_configs == [existing_config]
-    assert session_state.agent_mcp_servers["main"]["local"].attached is True
-    assert session_state.agent_mcp_servers["main"]["local"].server_config == existing_config
+    session.instance = _build_instance("replacement", mcp_runtime=replacement)
+    inventory = await runtime.inventory("main")
+    assert [row.key for row in inventory.attached] == ["replacement-only"]
+    assert [row.key for row in inventory.attachable] == ["client-key"]
+    assert (await runtime.attach("main", "client-key")).attached
+    assert replacement.attempts == [("main", "client-key", config, None)]
+    assert not original.attempts
+    assert (await runtime.detach("main", "client-key")).detached
+    assert replacement.detached == [("main", "client-key")]
 
 
 @pytest.mark.asyncio
-async def test_list_configured_detached_mcp_servers_includes_session_overlay_config() -> None:
-    primary_instance = _build_instance("primary")
-    session_instance = _build_instance("session")
-    server = _build_session_server(primary_instance, [])
-    session_state = ACPSessionState(
+async def test_session_runtime_uses_agent_override_and_reconnects_on_config_change() -> None:
+    backend = _Runtime(attached=("client-key",))
+    original = MCPServerSettings(name="Client Tools", transport="stdio", command="echo")
+    override = original.model_copy(update={"name": "New Tools", "args": ["new"]})
+    state = ACPSessionState(
         session_id="session-1",
-        instance=session_instance,
-        agent_mcp_servers={
-            "main": {
-                "local": SessionMCPServerState(
-                    server_name="local",
-                    server_config=MCPServerSettings(
-                        name="local",
-                        transport="stdio",
-                        command="echo",
-                    ),
-                    attached=False,
-                )
-            }
-        },
+        instance=_build_instance("initial", mcp_runtime=backend),
+        session_mcp_servers={"client-key": SessionMCPServerState("client-key", original)},
     )
-    server.sessions["session-1"] = session_instance
+    runtime = ACPSessionMcpRuntime(state)
 
-    async def fake_list_configured_detached(_agent_name: str) -> list[str]:
-        return []
-
-    _install_runtime_mcp_callbacks(
-        session_instance,
-        list_configured_detached=fake_list_configured_detached,
-    )
-
-    detached = await server._list_configured_detached_mcp_servers_for_session(
-        session_state,
-        agent_name="main",
-    )
-
-    assert detached == ["local"]
+    await runtime.attach("main", "client-key", override)
+    attempt = backend.attempts[-1]
+    assert attempt[:3] == ("main", "client-key", override)
+    assert attempt[3] is not None and attempt[3].force_reconnect
+    await runtime.detach("main", "client-key")
+    assert (await runtime.inventory("main")).resolve("New Tools") is not None
+    await runtime.attach("main", "client-key")
+    assert backend.attempts[-1] == ("main", "client-key", override, None)
 
 
 @pytest.mark.asyncio

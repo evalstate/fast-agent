@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast
 
+from fast_agent.llm.provider_types import Provider
 from fast_agent.utils.action_normalization import (
     FALSE_ACTION_ALIASES,
     TRUE_ACTION_ALIASES,
@@ -29,6 +30,7 @@ ReasoningEffortLevel = Literal[
     "high",
     "xhigh",
     "max",
+    "persistent",
 ]
 ReasoningEffortValue = ReasoningEffortLevel | bool | int
 
@@ -45,7 +47,9 @@ EFFORT_LEVELS: Final[tuple[ReasoningEffortLevel, ...]] = (
 
 TRUE_VALUES: Final[frozenset[str]] = TRUE_ACTION_ALIASES
 FALSE_VALUES: Final[frozenset[str]] = FALSE_ACTION_ALIASES
-_EFFORT_LEVEL_SET: Final[frozenset[str]] = frozenset(EFFORT_LEVELS)
+# Persistent is a model-specific mode. Never offer it as a generic effort or
+# map it onto a provider's highest token budget.
+_EFFORT_LEVEL_SET: Final[frozenset[str]] = frozenset((*EFFORT_LEVELS, "persistent"))
 _EFFORT_NORMALIZATION_ALIASES: Final[dict[ReasoningEffortLevel, ReasoningEffortLevel]] = {
     "minimal": "low",
     "medium": "high",
@@ -68,6 +72,12 @@ class ReasoningEffortSetting:
 
     kind: ReasoningEffortKind
     value: ReasoningEffortValue
+
+    def query_value(self) -> str:
+        """Round-trip through the model's reasoning query parameter."""
+        if self.kind == "toggle":
+            return "on" if self.value else "off"
+        return str(self.value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +173,7 @@ def map_effort_to_budget(
     if not isinstance(setting.value, str):
         return None
     effort = setting.value
-    if effort in ("auto", "none"):
+    if effort in ("auto", "none", "persistent"):
         return None
 
     budgets = _budget_presets_for_spec(spec)
@@ -235,11 +245,24 @@ def _spec_allows_toggle_disable(spec: ReasoningEffortSpec) -> bool:
     )
 
 
+PERSISTENT_REQUIREMENT = (
+    "Persistent reasoning requires responses.gpt-6.3-astra or codexresponses.gpt-6.3-astra."
+)
+
+
+def persistent_budget_label(provider: Provider) -> str:
+    if provider is Provider.RESPONSES:
+        return "OpenAI API billing · 24h deadline"
+    return "Codex subscription · rolling 24h budget"
+
+
 def validate_reasoning_setting(
     setting: ReasoningEffortSetting,
     spec: ReasoningEffortSpec,
 ) -> ReasoningEffortSetting:
     """Validate a reasoning setting against a model spec."""
+    if setting.value == "persistent" and "persistent" not in (spec.allowed_efforts or ()):
+        raise ValueError(PERSISTENT_REQUIREMENT)
     if setting.kind == "toggle" and setting.value is False:
         if not _spec_allows_toggle_disable(spec):
             raise ValueError("Reasoning disable is not supported for this model.")
@@ -277,6 +300,8 @@ def format_reasoning_setting(setting: ReasoningEffortSetting | None) -> str:
         return "unset"
     if is_auto_reasoning(setting):
         return "auto"
+    if setting.value == "persistent":
+        return "persistent"
     if setting.kind == "effort":
         return f"effort={setting.value}"
     if setting.kind == "budget":

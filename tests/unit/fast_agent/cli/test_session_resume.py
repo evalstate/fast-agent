@@ -9,6 +9,8 @@ from fast_agent.cli.runtime.session_resume import emit_resume_assistant_preview
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 if TYPE_CHECKING:
+    import pytest
+
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.interfaces import AgentProtocol
 
@@ -38,8 +40,9 @@ def _message(role: Literal["user", "assistant"], text: str) -> PromptMessageExte
     )
 
 
-def test_resume_assistant_preview_uses_preferred_agent_history() -> None:
-    queued: list[tuple[str, str | None]] = []
+def test_resume_assistant_preview_uses_preferred_agent_history(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     preferred = _Agent("main", [_message("assistant", "main response")])
     other = _Agent("other", [_message("assistant", "other response")])
 
@@ -47,15 +50,14 @@ def test_resume_assistant_preview_uses_preferred_agent_history() -> None:
         cast("AgentApp", _AgentApp([preferred, other])),
         cast("AgentProtocol", preferred),
         {"other": Path("other.json")},
-        True,
-        lambda text, **kwargs: queued.append((text, kwargs.get("agent_name"))),
     )
 
-    assert queued == [("main response", "main")]
+    assert capsys.readouterr().err.splitlines() == ["Last assistant message:", "main response"]
 
 
-def test_resume_assistant_preview_falls_back_to_loaded_agent_history() -> None:
-    queued: list[tuple[str, str | None]] = []
+def test_resume_assistant_preview_falls_back_to_loaded_agent_history(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     preferred = _Agent("main", [_message("user", "last prompt")])
     loaded = _Agent("worker", [_message("assistant", "worker response")])
 
@@ -63,8 +65,6 @@ def test_resume_assistant_preview_falls_back_to_loaded_agent_history() -> None:
         cast("AgentApp", _AgentApp([preferred, loaded])),
         cast("AgentProtocol", preferred),
         {"worker": Path("worker.json")},
-        True,
-        lambda text, **kwargs: queued.append((text, kwargs.get("agent_name"))),
     )
 
-    assert queued == [("worker response", "worker")]
+    assert capsys.readouterr().err.splitlines() == ["Last assistant message:", "worker response"]

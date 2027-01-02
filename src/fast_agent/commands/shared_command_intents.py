@@ -31,6 +31,8 @@ HistoryAction = Literal[
     "clear_all",
     "clear_last",
     "rewind",
+    "branches",
+    "branch",
     "fix",
     "webclear",
     "unknown",
@@ -332,6 +334,8 @@ _EXPORT_FLAG_OPTIONS: dict[str, _ExportFlagName] = {
 }
 _SIMPLE_HISTORY_ACTIONS: dict[str, HistoryAction] = {
     "list": "overview",
+    "branches": "branches",
+    "branch": "branch",
     "show": "show",
     "save": "save",
     "load": "load",
@@ -449,6 +453,8 @@ HISTORY_COMMAND_COMPLETION_DESCRIPTIONS: Final[dict[str, str]] = {
     "load": "Load history from a file",
     "clear": "Clear history (all or last)",
     "rewind": "Rewind to a previous user turn",
+    "branches": "List saved branches (v9)",
+    "branch": "Preview or switch a saved branch (v9): show|switch <id>",
     "fix": "Remove the last pending tool call",
     "webclear": "Strip web tool/citation metadata channels",
 }

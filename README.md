@@ -20,7 +20,7 @@
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
-# Install or upgrade the CLI
+# Install the CLI
 uv tool install -U fast-agent-mcp
 
 # Verify providers, OAuth, and terminal capabilities
@@ -29,6 +29,8 @@ fast-agent check
 # Start an interactive coding session with shell access
 fast-agent -x
 ```
+
+To upgrade the CLI later, run `fast-agent update`.
 
 Common launch flags:
 
@@ -97,6 +99,8 @@ Explore interactive leaderboards, model comparisons, and raw trial traces at **[
 
 `fast-agent go` opens **Live fullscreen** on supported terminals. Press **?** at an empty prompt for shortcuts, or type `/` to browse commands. **F3** cycles the View Mode through **Clean → Compact → Standard → Detailed** (default: **Clean**). **Shift+F3** cycles backwards. **F4** opens the inspector for timing, token usage, costs and MCP activity.
 
+Run [`fast-agent go --model`](https://fast-agent.ai/models/#selecting-a-model) to choose a model. Type to filter, press **Tab** for **My Models** or **Not ready**, and **Enter** to select. In a chat, use **Ctrl+x** then **m** to switch models or **Ctrl+x** then **i** to insert a name into your draft.
+
 Press **Shift+↑** to focus the transcript. On an assistant reply, press **c** to copy the full message as Markdown. To inspect a call without leaving **Clean**, use **↑** or **↓** to select a tool group, then **Enter** to open it. Press **Esc** to return to your draft.
 
 <p align="center">
@@ -108,9 +112,9 @@ Press **Shift+↑** to focus the transcript. On an assistant reply, press **c** 
   <sub>One question, two steps: find the profile tool, then call it. <a href="https://fast-agent.ai/guides/tui/#inspect-an-mcp-call">Watch the walkthrough</a>.</sub>
 </p>
 
-Prefer your terminal's native history and mouse selection? Press **Ctrl+O** to switch between fullscreen and scrollback, or start with `fast-agent go --live-mode scrollback`. One-shot prompts use scrollback automatically on capable terminals.
+For native history and mouse selection on POSIX terminals, press **Ctrl+O** in chat to switch between fullscreen and scrollback, or start with `fast-agent go --live-mode scrollback`. Windows uses fullscreen for chat. One-shot prompts use scrollback automatically on capable terminals.
 
-Live supports **OSC 133** prompt marks, **OSC 7501** lifecycle status and **DEC Mode 2026** synchronized output. Run `fast-agent check terminal` to check graphics and status support. See the [terminal guide](https://fast-agent.ai/guides/tui/) or [Migrating to 0.11](https://fast-agent.ai/guides/migrating-to-0-11/).
+Live supports **OSC 133** prompt marks, **OSC 7501** lifecycle status and **DEC Mode 2026** synchronized output. Run `fast-agent check terminal` to check graphics and status support. See the [terminal guide](https://fast-agent.ai/guides/tui/) or [Migrating to Live](https://fast-agent.ai/guides/migrating-to-0-11/).
 
 ---
 

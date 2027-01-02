@@ -13,7 +13,6 @@ from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, runtime_checkable
 
-from fast_agent.core.agent_app import InteractiveTurnFailure
 from fast_agent.core.queued_input import queued_input_source
 from fast_agent.human_input.tool_review_prompt import (
     ToolReviewDecision,
@@ -26,6 +25,7 @@ from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import BackgroundWakeCapable
 from fast_agent.mcp.background_wake import is_mcp_wake_message
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.trace import current_capture
 from fast_agent.ui.live.background_monitor import IdleCacheWarming
 from fast_agent.ui.live.background_monitor import (
     idle_cache_and_wake_status_pump as idle_cache_and_wake_status_pump,
@@ -34,11 +34,9 @@ from fast_agent.ui.live.command_io import (
     LiveCommandIO,
     LiveSlashOutcome,
     dispatch_live_slash_command,
-    format_elicitation_result,
-    is_leading_file_mention,
-    parse_elicitation_schema,
 )
 from fast_agent.ui.live.display_adapter import record_message_images
+from fast_agent.ui.live.draft_tokens import is_leading_file_mention
 from fast_agent.ui.live.model import (
     BoundWakePayload,
     ElicitationResponsePayload,
@@ -46,6 +44,7 @@ from fast_agent.ui.live.model import (
     LivePhase,
     QueuedInputMessage,
     SessionActivityStore,
+    SheetKind,
 )
 from fast_agent.ui.live.plugin_keymap import PluginKeymap, build_plugin_keymap
 from fast_agent.ui.live.reducer import _resolve_provider_agent
@@ -55,8 +54,9 @@ from fast_agent.ui.prompt.attachment_tokens import append_attachment_tokens
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from fast_agent.human_input.types import HumanInputRequest
     from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
+    from fast_agent.mcp.server_config import McpServerConfig
+    from fast_agent.ui.live.harness_sheet import HarnessSheet
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.live.styles import DisclosureLevel
 
@@ -67,6 +67,7 @@ class ShortcutCallbacks(TypedDict):
     on_cycle_service_tier: Callable[[], str | None]
     on_cycle_agent_mode: Callable[[], str | None]
     on_cycle_reasoning: Callable[[], str | None]
+    on_toggle_persistent: Callable[[], str | None]
     on_cycle_verbosity: Callable[[], str | None]
     on_cycle_web_search: Callable[[], str | None]
     on_cycle_web_fetch: Callable[[], str | None]
@@ -102,7 +103,7 @@ class LiveFrontendView(Protocol):
         sheet: Any,
         *,
         on_receipt: Callable[[str], None] | None = None,
-        kind: Literal["user", "blocking"] = "user",
+        kind: SheetKind = "user",
     ) -> Any: ...
     def copy_text(self, text: str) -> bool: ...
     async def edit_text_externally(
@@ -120,11 +121,8 @@ def _current_session_meta(
     if session_manager is not None:
         cur = getattr(session_manager, "current_session", None)
         if cur is not None:
-            info = getattr(cur, "info", None)
-            sid = getattr(info, "name", None)
-            meta = getattr(info, "metadata", None) or {}
-            title = meta.get("title") if isinstance(meta, dict) else None
-            return (str(sid) if sid else None, str(title) if title else None)
+            snapshot = getattr(cur, "snapshot", None)
+            return cur.session_id, snapshot.metadata.title if snapshot is not None else None
     if harness_session is not None:
         hm = getattr(harness_session, "session_manager", None)
         if hm is not None:
@@ -190,7 +188,7 @@ async def resolve_live_turn_input(
     """
     from pathlib import Path
 
-    from fast_agent.mcp.helpers.content_helpers import _extract_name_from_url
+    from fast_agent.mcp.helpers.resource_links import resource_name_from_url
     from fast_agent.ptc.mentions import TOOL_MENTION_SERVER
     from fast_agent.ui.prompt.attachment_tokens import FILE_MENTION_SERVER, URL_MENTION_SERVER
     from fast_agent.ui.prompt.resource_mentions import (
@@ -237,7 +235,7 @@ async def resolve_live_turn_input(
             )
             labels.append(label)
         elif mention.server_name == URL_MENTION_SERVER:
-            labels.append(_extract_name_from_url(mention.resource_uri))
+            labels.append(resource_name_from_url(mention.resource_uri))
         else:
             labels.append(f"{mention.server_name}:{mention.resource_uri}")
 
@@ -255,15 +253,12 @@ def build_live_shortcut_callbacks(
     session_manager: Any | None = None,
     harness_session: Any | None = None,
 ) -> ShortcutCallbacks:
-    """Build classic fast-agent model/session shortcut callbacks synced to ``store.world``."""
+    """Build model and session shortcuts synced to ``store.world``."""
+
+    eff_sm = session_manager or getattr(harness_session, "session_manager", None)
 
     def _sync() -> None:
         sid, stitle = _current_session_meta(session_manager, harness_session)
-        eff_sm = session_manager or (
-            getattr(harness_session, "session_manager", None)
-            if harness_session is not None
-            else None
-        )
         reducer.sync_world_from_provider(
             prompt_provider,
             get_agent_name(),
@@ -279,7 +274,7 @@ def build_live_shortcut_callbacks(
             resolve_service_tier_supported,
             set_service_tier,
         )
-        from fast_agent.ui.prompt.status_bar.service_tier import cycle_service_tier
+        from fast_agent.ui.model_shortcuts import cycle_service_tier
 
         _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
         if llm is None or not resolve_service_tier_supported(llm):
@@ -294,19 +289,6 @@ def build_live_shortcut_callbacks(
         return f"service tier: {next_tier or 'standard'}"
 
     def on_cycle_agent_mode() -> str | None:
-        from fast_agent.core.agent_capabilities import cycle_agent_capability_mode
-        from fast_agent.core.exceptions import AgentConfigError
-
-        agent, _ = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
-        if agent is not None:
-            try:
-                mode = cycle_agent_capability_mode(agent)
-                _sync()
-                return f"mode: {getattr(mode, 'value', mode)}"
-            except AgentConfigError:
-                pass
-            except Exception:
-                pass
         agents = list(available_agents or reducer.store.world.available_agents)
         if len(agents) > 1 and set_agent_name is not None:
             cur = get_agent_name()
@@ -317,27 +299,56 @@ def build_live_shortcut_callbacks(
             return f"agent: {nxt}"
         return None
 
-    def on_cycle_reasoning() -> str | None:
+    def change_reasoning(*, toggle_persistent: bool = False) -> str | None:
         from fast_agent.commands.model_capabilities import (
             resolve_reasoning_effort,
             resolve_reasoning_effort_spec,
             set_reasoning_effort,
         )
+        from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, persistent_budget_label
         from fast_agent.ui.model_shortcuts import cycle_reasoning_setting
 
-        _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
+        agent_name = get_agent_name()
+        _, llm = _resolve_active_agent_and_llm(prompt_provider, agent_name)
         if llm is None:
             return None
-        next_setting = cycle_reasoning_setting(
-            resolve_reasoning_effort(llm),
-            resolve_reasoning_effort_spec(llm),
-        )
+        session = getattr(eff_sm, "current_session", None)
+        spec = resolve_reasoning_effort_spec(llm)
+        current = resolve_reasoning_effort(llm)
+        if spec is None:
+            return "reasoning not configurable"
+
+        previous = reducer.store.effort_before_persistent
+        key = None
+        if "persistent" in (spec.allowed_efforts or ()):
+            session_id = session.session_id if session is not None else None
+            key = (session_id, agent_name, llm.provider, llm.model_name)
+
+        if not toggle_persistent:
+            next_setting = cycle_reasoning_setting(current, spec)
+        elif key is None:
+            return "persistent reasoning not supported"
+        elif current is not None and current.value == "persistent":
+            next_setting = previous.get(key, spec.default)
+        else:
+            next_setting = ReasoningEffortSetting(kind="effort", value="persistent")
         if next_setting is None:
             return "reasoning not configurable"
-        with suppress(ValueError):
+        try:
             set_reasoning_effort(llm, next_setting)
+        except ValueError as exc:
+            return str(exc)
+        if key is not None:
+            if next_setting.value == "persistent" and current is not None:
+                previous[key] = current
+            else:
+                previous.pop(key, None)
+        if session is not None:
+            session.remember_reasoning(agent_name, llm)
         _sync()
         label = reducer.store.world.reasoning_effort or "default"
+        if label == "persistent":
+            return f"{persistent_budget_label(llm.provider)} · higher usage possible · Esc to stop"
         return f"reasoning: {'adaptive' if label == 'auto' else label}"
 
     def on_cycle_verbosity() -> str | None:
@@ -363,35 +374,40 @@ def build_live_shortcut_callbacks(
         return f"verbosity: {reducer.store.world.text_verbosity or 'medium'}"
 
     def on_cycle_web_search() -> str | None:
-        from fast_agent.ui.model_binary_toggles import (
-            WEB_SEARCH_TOGGLE,
-            cycle_model_binary_toggle,
+        from fast_agent.commands.model_capabilities import (
+            resolve_web_search_enabled,
+            resolve_web_search_supported,
+            set_web_search_enabled,
         )
 
         _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
-        if llm is None or not WEB_SEARCH_TOGGLE.resolve_supported(llm):
+        if llm is None or not resolve_web_search_supported(llm):
             return "web search not supported"
-        cycle_model_binary_toggle(llm, WEB_SEARCH_TOGGLE)
+        with suppress(ValueError):
+            set_web_search_enabled(llm, not resolve_web_search_enabled(llm))
         _sync()
         return f"web search: {'on' if reducer.store.world.web_search_enabled else 'off'}"
 
     def on_cycle_web_fetch() -> str | None:
-        from fast_agent.ui.model_binary_toggles import (
-            WEB_FETCH_TOGGLE,
-            cycle_model_binary_toggle,
+        from fast_agent.commands.model_capabilities import (
+            resolve_web_fetch_enabled,
+            resolve_web_fetch_supported,
+            set_web_fetch_enabled,
         )
 
         _, llm = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
-        if llm is None or not WEB_FETCH_TOGGLE.resolve_supported(llm):
+        if llm is None or not resolve_web_fetch_supported(llm):
             return "web fetch not supported"
-        cycle_model_binary_toggle(llm, WEB_FETCH_TOGGLE)
+        with suppress(ValueError):
+            set_web_fetch_enabled(llm, not resolve_web_fetch_enabled(llm))
         _sync()
         return f"web fetch: {'on' if reducer.store.world.web_fetch_enabled else 'off'}"
 
     return {
         "on_cycle_service_tier": on_cycle_service_tier,
         "on_cycle_agent_mode": on_cycle_agent_mode,
-        "on_cycle_reasoning": on_cycle_reasoning,
+        "on_cycle_reasoning": change_reasoning,
+        "on_toggle_persistent": lambda: change_reasoning(toggle_persistent=True),
         "on_cycle_verbosity": on_cycle_verbosity,
         "on_cycle_web_search": on_cycle_web_search,
         "on_cycle_web_fetch": on_cycle_web_fetch,
@@ -466,13 +482,6 @@ async def background_wake_pump(
                 await warm_task
 
 
-def _extract_legacy_system_error_detail(response: str) -> str:
-    return next(
-        (ln.strip() for ln in response.splitlines() if ln.strip().startswith("Error details:")),
-        "Agent failed after repeated attempts.",
-    )
-
-
 class LiveSessionController:
     """Owns shared live session state, turn execution, slash outcome application, and queuing."""
 
@@ -497,12 +506,16 @@ class LiveSessionController:
         self.idle_cache_warming = IdleCacheWarming()
         self.session_manager = session_manager
         self.harness_session = harness_session
+        # Snapshot the run handle in the interactive owner, not in a frontend callback
+        # whose task may not inherit the capture context.
+        self._trace_capture = current_capture()
         self.current_agent: str = current_agent
         self.available_agents: list[str] = (
             list(available_agents) if available_agents else [current_agent]
         )
         if self.current_agent not in self.available_agents:
             self.available_agents.insert(0, self.current_agent)
+        self.exit_requested = False
         self.last_response: str = ""
         self.last_response_turn_id: str | None = None
         self.active_view: LiveFrontendView | None = None
@@ -606,7 +619,7 @@ class LiveSessionController:
         return Path.cwd()
 
     def set_available_agents(self, agents: Sequence[str]) -> None:
-        self.available_agents = list(agents)
+        self.available_agents[:] = agents  # Keep the shortcut callbacks on the live roster.
         self.reducer.set_available_agents(self.available_agents)
         if self.active_view is not None:
             self.active_view.set_agents(
@@ -646,6 +659,108 @@ class LiveSessionController:
 
     def pop_next_queued_input(self, *, notify: bool = True) -> Any:
         return self.reducer.pop_next_queued_input(notify=notify)
+
+    def build_harness_sheet(
+        self,
+        command_io: LiveCommandIO,
+        is_turn_active: Callable[[], bool],
+        *,
+        from_mcp: bool = False,
+    ) -> HarnessSheet:
+        from fast_agent.ui.live.command_io import build_live_skill_capability_sheet
+        from fast_agent.ui.live.harness_sheet import HarnessSheet
+        from fast_agent.ui.live.skill_sheet import SkillSheetResult
+
+        view = self.active_view
+        name = self.current_agent
+        agent = _resolve_provider_agent(self.prompt_provider, name)
+
+        def is_current() -> bool:
+            return (
+                view is self.active_view
+                and name == self.current_agent
+                and _resolve_provider_agent(self.prompt_provider, name) is agent
+            )
+
+        async def open_skills() -> bool:
+            """Open the /skills picker without submitting the draft. Staging exits both sheets."""
+            if view is None or not is_current():
+                return False
+            sheet = await build_live_skill_capability_sheet(
+                command_io.command_context(self.prompt_provider, name, self.session_manager),
+                prompt_provider=self.prompt_provider,
+                agent_name=name,
+                reducer=self.reducer,
+                is_turn_active=lambda: is_turn_active() or not is_current(),
+                in_subview=True,
+            )
+            if not is_current():
+                return False
+            result = await view.run_sheet(sheet, kind="nested")
+            if (
+                not isinstance(result, SkillSheetResult)
+                or not result.buffer_prefill
+                or not is_current()
+            ):
+                return False
+            prefix = result.buffer_prefill
+            view.set_buffer_with_caret(prefix + view.get_buffer(), len(prefix) + view.get_caret())
+            return True
+
+        async def connect(server: McpServerConfig) -> str:
+            from fast_agent.commands.handlers.mcp_runtime import handle_mcp_connect_selected
+            from fast_agent.mcp.failures import MCPFailure
+
+            # /mcp already owns the foreground lease; standalone F5 must acquire it.
+            scope = nullcontext() if from_mcp else self.idle_cache_warming.foreground()
+            async with scope:
+                if not is_current():
+                    raise ValueError("Agent changed. Reopen the harness.")
+                if is_turn_active():
+                    raise ValueError("Wait for the active turn to finish.")
+                outcome = await handle_mcp_connect_selected(
+                    command_io.command_context(self.prompt_provider, name, self.session_manager),
+                    manager=self.prompt_provider.mcp_runtime,
+                    agent_name=name,
+                    server=server,
+                )
+                for message in outcome.messages:
+                    if isinstance(failure := message.metadata.get("mcp_failure"), MCPFailure):
+                        # The full diagnostic can include a private command line or URL.
+                        raise ValueError(f"{failure.summary} {failure.remediation or ''}".strip())
+                    await command_io.emit(message)
+                return outcome.messages[0].plain_text()
+
+        manager = self.session_manager or getattr(self.harness_session, "session_manager", None)
+        sheet = HarnessSheet(
+            name,
+            agent,
+            session=getattr(manager, "current_session", None),
+            capture=self._trace_capture,
+            is_turn_active=is_turn_active,
+            is_current=is_current,
+            on_change=self.sync_world,
+            open_skills=open_skills,
+            connect=connect if getattr(self.prompt_provider, "mcp_runtime", None) else None,
+        )
+        if self.store.inspector_open and self.store.inspector_tab == "mcp":
+            sheet.focus_mcp()
+        return sheet
+
+    async def open_mcp_config(
+        self,
+        command_io: LiveCommandIO,
+        is_turn_active: Callable[[], bool],
+        server_key: str | None,
+    ) -> str | None:
+        """Keep the calling /mcp inspector and composer intact under the harness."""
+        view = self.active_view
+        if view is None:
+            return None
+        sheet = self.build_harness_sheet(command_io, is_turn_active, from_mcp=True)
+        sheet.focus_mcp(server_key, in_subview=True)
+        await view.run_sheet(sheet, kind="nested")
+        return sheet.selected_mcp_key
 
     def build_shortcut_callbacks(
         self,
@@ -687,46 +802,20 @@ class LiveSessionController:
             self.reducer.set_phase(phase, detail=detail)
 
     async def handle_elicitation(
-        self,
-        request: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        view = self.active_view
-        if view is None:
-            return "__CANCELLED__"
-        raw = dict(schema or {})
-        meta_raw = getattr(request, "metadata", None)
-        meta = meta_raw if isinstance(meta_raw, dict) else {}
-        raw_mode = str(meta.get("mode") or raw.get("mode") or "form")
-        mode: Literal["form", "url"] = "url" if raw_mode == "url" else "form"
-        url_val = str(meta.get("url") or raw.get("url") or "") or None
-        can_disable_server = server_name not in ("", "__human_input__", "Unknown Server")
-        fields = (
-            []
-            if mode == "url"
-            else parse_elicitation_schema(schema, default_prompt=request.prompt or "")
-        )
-        sheet_req = ElicitationSheetRequest(
-            request_id=request.request_id or f"elicit-{uuid.uuid4().hex[:8]}",
-            server_name=server_name,
-            agent_name=agent_name,
-            message=request.prompt or "Input requested",
-            mode=mode,
-            url=url_val,
-            fields=fields,
-            raw_schema=raw,
-            can_disable_server=can_disable_server,
-        )
+        self, request: ElicitationSheetRequest
+    ) -> ElicitationResponsePayload:
         async with self._blocking_prompt_lock:
+            view = self.active_view
+            if view is None:
+                return ElicitationResponsePayload(action="cancel")
             token = object()
-            self._push_modal_waiter(token, f"{server_name} needs input")
+            self._push_modal_waiter(
+                token, f"{request.server_name or request.agent_name} needs input"
+            )
             try:
-                payload = await view.request_elicitation(sheet_req)
+                return await view.request_elicitation(request)
             finally:
                 self._pop_modal_waiter(token)
-        return format_elicitation_result(payload, has_schema=schema is not None)
 
     async def handle_oauth_callback_prompt(
         self,
@@ -850,6 +939,7 @@ class LiveSessionController:
                 view.set_toast("interrupting…")
             return None
         if outcome.should_exit:
+            self.exit_requested = True
             if view is not None:
                 view.request_exit()
             return None
@@ -861,6 +951,9 @@ class LiveSessionController:
             view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, self.current_agent)
             )
+        if outcome.history_navigated:
+            self.last_response = ""
+            self.last_response_turn_id = None
         prev_session_id = self.store.world.session_id
         self.sync_world()
         if outcome.clear_review_rules or (
@@ -892,9 +985,16 @@ class LiveSessionController:
                     removed=staging.removed,
                 )
                 view.set_buffer_with_caret(new_draft, new_caret)
+        if outcome.clear_attachments and view is not None:
+            from fast_agent.ui.prompt.attachment_tokens import strip_local_attachment_tokens
+
+            view.set_buffer(strip_local_attachment_tokens(view.get_buffer()))
         if outcome.buffer_prefill is not None and view is not None:
             prefill = str(outcome.buffer_prefill)
-            if outcome.append_prefill:
+            if outcome.history_navigated and view.get_buffer():
+                # The editor stays live while the branch checkout is in progress.
+                view.set_toast("Kept your newer draft.")
+            elif outcome.append_prefill:
                 view.set_buffer(append_attachment_tokens(view.get_buffer(), [prefill]))
             else:
                 view.set_buffer(prefill)
@@ -916,7 +1016,6 @@ class LiveSessionController:
         self,
         raw_cmd: str,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         is_turn_active: bool = False,
         is_turn_active_fn: Callable[[], bool] | None = None,
@@ -925,7 +1024,11 @@ class LiveSessionController:
         # Immediate mid-turn controls must not wait on their own turn's lease.
         scope = nullcontext() if is_turn_active else self.idle_cache_warming.foreground()
         async with scope:
-            return await dispatch_live_slash_command(
+            session = getattr(self.session_manager, "current_session", None)
+            journal = getattr(session, "journal", None)
+            agent = self.current_agent
+            before = journal.view.agents.get(agent) if journal is not None else None
+            command = dispatch_live_slash_command(
                 raw_cmd,
                 prompt_provider=self.prompt_provider,
                 current_agent=self.current_agent,
@@ -937,23 +1040,39 @@ class LiveSessionController:
                 quiet_send_func=self.quiet_send_func,
                 is_turn_active=is_turn_active,
                 is_turn_active_fn=is_turn_active_fn,
-                mode=mode,
                 review_rules=self.review_rules,
                 plugin_keymap=self.plugin_keymap,
             )
+            try:
+                return await command
+            except asyncio.CancelledError:
+                # Session.navigate defers cancellation across publication and install.
+                # Only a committed move needs repainting; cancelling a sheet is inert.
+                if (
+                    journal is not None
+                    and before is not None
+                    and getattr(self.session_manager, "current_session", None) is session
+                    and self.current_agent == agent
+                    and journal.view.agents[agent].selected != before.selected
+                ):
+                    self.reducer.rehydrate_from_agent(self.prompt_provider, agent)
+                    self.apply_slash_outcome(
+                        LiveSlashOutcome(history_navigated=True, clear_review_rules=True),
+                        command_io=command_io,
+                        from_mid_turn=False,
+                    )
+                raise
 
     async def dispatch_slash(
         self,
         raw_cmd: str,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         is_turn_active: bool = False,
         is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> tuple[LiveSlashOutcome, str | None]:
         outcome = await self._invoke_slash_command(
             raw_cmd,
-            mode=mode,
             command_io=command_io,
             is_turn_active=is_turn_active,
             is_turn_active_fn=is_turn_active_fn,
@@ -970,13 +1089,11 @@ class LiveSessionController:
         self,
         raw_cmd: str,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         is_turn_active_fn: Callable[[], bool] | None = None,
     ) -> LiveSlashOutcome:
         outcome, _ = await self.dispatch_slash(
             raw_cmd,
-            mode=mode,
             command_io=command_io,
             is_turn_active=True,
             is_turn_active_fn=is_turn_active_fn,
@@ -987,7 +1104,6 @@ class LiveSessionController:
         self,
         raw_input: Any,
         *,
-        mode: Literal["scrollback", "fullscreen"],
         command_io: LiveCommandIO,
         cancel_uncancels_task: bool = False,
         is_turn_active: bool = False,
@@ -1030,7 +1146,6 @@ class LiveSessionController:
             ):
                 outcome = await self._invoke_slash_command(
                     stripped,
-                    mode=mode,
                     command_io=command_io,
                     is_turn_active=is_turn_active,
                     is_turn_active_fn=is_turn_active_fn,
@@ -1055,6 +1170,7 @@ class LiveSessionController:
                     self.store.notify()
                     return int(outcome.shell_exit_code or 0)
                 if forwarded is not None:
+                    target_agent_name = self.current_agent
                     raw_input = forwarded
                 elif outcome.handled:
                     self.store.world.phase = "idle"
@@ -1070,6 +1186,7 @@ class LiveSessionController:
         authored_text: str | None = None
         if not is_wake and isinstance(raw_input, str):
             authored_text = raw_input
+            raw_input = command_io.prepare_prompt(raw_input)
             try:
                 (
                     send_payload,
@@ -1123,13 +1240,20 @@ class LiveSessionController:
                         target_agent.background_wake.record_wake_turn()
                     elif authored_text is not None and not is_hc_message(authored_text):
                         target_agent.background_wake.reset_wake_budget()
+                # The turn, not an individual inference or tool call, owns this input path.
+                turn.accepts_mid_turn_input = (
+                    target_agent is not None and target_agent_name == self.current_agent
+                )
+                if turn.accepts_mid_turn_input:
+                    self.store.notify()
                 input_source = (
                     queued_input_source(
                         target_agent,
                         self.reducer.take_mid_turn_messages,
                         on_background_wake=self.reducer.record_mcp_wake_delivery,
+                        reserve_steer=self.reducer.reserve_steer,
                     )
-                    if target_agent is not None
+                    if turn.accepts_mid_turn_input
                     else nullcontext()
                 )
                 sig = inspect.signature(self.send_func)
@@ -1141,11 +1265,7 @@ class LiveSessionController:
                             res = await self.send_func(send_payload, target_agent_name)
                         else:
                             res = await self.send_func(send_payload)
-                if isinstance(res, str) and res.startswith("▲ **System Error:**"):
-                    error_summary = _extract_legacy_system_error_detail(res)
-                    exit_code = 1
-                    self.reducer.add_notice("error", error_summary)
-                elif isinstance(res, str):
+                if isinstance(res, str):
                     self.last_response = res
                     self.last_response_turn_id = turn.turn_id
         except asyncio.CancelledError:
@@ -1159,10 +1279,6 @@ class LiveSessionController:
                 cancelled = True
                 exit_code = 130
                 raise
-        except InteractiveTurnFailure as exc:
-            error_summary = exc.detail
-            exit_code = 1
-            self.reducer.add_notice("error", error_summary)
         except Exception as exc:
             error_summary = str(exc)
             exit_code = 1

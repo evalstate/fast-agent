@@ -33,7 +33,7 @@ from fast_agent.auth.credentials import (
     load_oauth_credential,
     save_oauth_credential,
 )
-from fast_agent.core.exceptions import ProviderKeyError
+from fast_agent.core.exceptions import ProviderCredentialRejectedError, ProviderKeyError
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.ui import console
@@ -203,6 +203,20 @@ def _tokens_from_response(payload: dict[str, Any]) -> CodexOAuthTokens:
     )
 
 
+def _refresh_was_rejected(response: httpx.Response) -> bool:
+    if response.status_code == 401:
+        return True
+    if response.status_code != 400:
+        return False
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else error
+    return code == "invalid_grant"
+
+
 def _token_request(payload: dict[str, Any]) -> CodexOAuthTokens:
     try:
         with httpx.Client(timeout=30.0) as client:
@@ -210,10 +224,23 @@ def _token_request(payload: dict[str, Any]) -> CodexOAuthTokens:
             response.raise_for_status()
             data = response.json()
     except httpx.HTTPError as exc:
-        raise ProviderKeyError(
-            "Codex OAuth request failed",
-            "Unable to exchange tokens with auth.openai.com. Please retry the login flow.",
-        ) from exc
+        refreshing = payload.get("grant_type") == "refresh_token"
+        if (
+            refreshing
+            and isinstance(exc, httpx.HTTPStatusError)
+            and _refresh_was_rejected(exc.response)
+        ):
+            raise ProviderCredentialRejectedError(
+                "Codex OAuth refresh credential rejected",
+                "Sign in to Codex again before retrying.",
+                status_code=exc.response.status_code,
+            ) from None
+        detail = (
+            "Unable to refresh the Codex OAuth token. Retry later."
+            if refreshing
+            else "Unable to exchange tokens with auth.openai.com. Please retry the login flow."
+        )
+        raise ProviderKeyError("Codex OAuth request failed", detail) from exc
     return _tokens_from_response(data)
 
 
@@ -541,9 +568,8 @@ def login_codex_browser_oauth(timeout_seconds: int = 300) -> CodexOAuthTokens:
         )
         console.ensure_blocking_console()
         from fast_agent.integrations.herdr_lifecycle import herdr_blocked
-        from fast_agent.ui.prompt.turn_input import suspend_turn_input
 
-        with herdr_blocked(kind="auth"), suspend_turn_input():
+        with herdr_blocked(kind="auth"):
             pasted = console.console.input("Callback URL: ")
         parsed = urlparse(pasted)
         params = parse_qs(parsed.query)

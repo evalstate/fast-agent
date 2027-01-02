@@ -7,6 +7,8 @@ import pytest
 
 from fast_agent.human_input import elicitation_handler
 from fast_agent.human_input.types import HumanInputRequest
+from fast_agent.ui import elicitation_form
+from fast_agent.ui.live.model import ElicitationResponsePayload, ElicitationSheetRequest
 
 
 @pytest.mark.asyncio
@@ -21,23 +23,16 @@ async def test_elicitation_reports_blocked_only_while_waiting(monkeypatch) -> No
         finally:
             events.append("working")
 
-    @contextmanager
-    def suspend_scope():
-        events.append("suspend")
-        try:
-            yield
-        finally:
-            events.append("resume")
-
-    async def prompt_for_elicitation(**_kwargs) -> str:
+    async def prompt_for_elicitation(
+        _request: ElicitationSheetRequest,
+    ) -> ElicitationResponsePayload:
         events.append("waiting")
-        return "answer"
+        return ElicitationResponsePayload(action="accept", data={"response": "answer"})
 
     monkeypatch.setattr(elicitation_handler, "herdr_blocked", blocked_scope)
-    monkeypatch.setattr(elicitation_handler, "suspend_turn_input", suspend_scope)
     monkeypatch.setattr(
-        elicitation_handler,
-        "_prompt_for_elicitation",
+        elicitation_form,
+        "run_standalone_elicitation",
         prompt_for_elicitation,
     )
 
@@ -46,8 +41,7 @@ async def test_elicitation_reports_blocked_only_while_waiting(monkeypatch) -> No
     )
 
     assert response.response == "answer"
-    # The form owns the terminal: queued turn input is suspended around it.
-    assert events == ["blocked:question", "suspend", "waiting", "resume", "working"]
+    assert events == ["blocked:question", "waiting", "working"]
 
 
 @pytest.mark.asyncio
@@ -81,7 +75,9 @@ async def test_concurrent_elicitations_prompt_one_at_a_time(monkeypatch) -> None
     overlapped = False
     prompted: list[str] = []
 
-    async def prompt_for_elicitation(*, request: HumanInputRequest, server_name: str, **_kw) -> str:
+    async def prompt_for_elicitation(
+        request: ElicitationSheetRequest,
+    ) -> ElicitationResponsePayload:
         nonlocal active, overlapped
         active += 1
         overlapped |= active > 1
@@ -90,10 +86,10 @@ async def test_concurrent_elicitations_prompt_one_at_a_time(monkeypatch) -> None
         active -= 1
         if request.request_id == "second":
             # The user picks "disable server" in the second form.
-            elicitation_handler.elicitation_state.disable_server(server_name)
-        return "answer"
+            elicitation_handler.elicitation_state.disable_server(request.server_name)
+        return ElicitationResponsePayload(action="accept", data={"response": "answer"})
 
-    monkeypatch.setattr(elicitation_handler, "_prompt_for_elicitation", prompt_for_elicitation)
+    monkeypatch.setattr(elicitation_form, "run_standalone_elicitation", prompt_for_elicitation)
 
     try:
         responses = await asyncio.gather(

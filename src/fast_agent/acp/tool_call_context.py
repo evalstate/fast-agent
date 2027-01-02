@@ -41,6 +41,15 @@ def get_acp_tool_call_meta() -> dict[str, Any] | None:
     return ctx.to_meta() if ctx else None
 
 
+type ToolUseKey = tuple[str | None, str]
+
+
+def scoped_tool_use_key(tool_use_id: str) -> ToolUseKey:
+    """Use the parent ACP call to disambiguate provider IDs in child invocations."""
+    context = _acp_tool_call_context.get()
+    return (context.parent_tool_call_id if context else None, tool_use_id)
+
+
 @contextmanager
 def acp_tool_call_context(
     *,

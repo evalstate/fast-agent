@@ -16,7 +16,6 @@ from mcp_types import (
     InputResponses,
     TextContent,
 )
-from prompt_toolkit.document import Document
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.mcp_agent import McpAgent
@@ -35,7 +34,7 @@ from fast_agent.mcp.tasks_extension import (
 )
 from fast_agent.mcp.tasks_manager import McpTaskManager
 from fast_agent.mcp.url_elicitation_required import URLElicitationDisplayItem
-from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.completer import CompletionEngine
 
 
 class _FakeAggregator:
@@ -188,21 +187,21 @@ async def test_tasks_slash_handler_and_completer() -> None:
     assert "tsk_secret_cmd" not in str(list_outcome.messages[0].text)
 
     # Completer suggests subcommands and opaque task handles
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["main"],
         agent_provider=cast("Any", provider),
         current_agent="main",
     )
     sub_completions = [
         c.text
-        for c in completer.get_completions(Document("/tasks "), None)  # type: ignore[arg-type]
+        for c in completer.complete("/tasks ")  # type: ignore[arg-type]
     ]
     assert {"list", "status", "wait", "input", "cancel", "wake", "clear"}.issubset(
         set(sub_completions)
     )
     handle_completions = [
         c.text
-        for c in completer.get_completions(Document("/tasks input "), None)  # type: ignore[arg-type]
+        for c in completer.complete("/tasks input ")  # type: ignore[arg-type]
     ]
     assert handle_completions == [entry.handle]
 

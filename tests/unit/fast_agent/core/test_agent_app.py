@@ -1,18 +1,15 @@
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Literal, cast
-from unittest.mock import AsyncMock
+from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 
 from fast_agent.agents.agent_types import AgentType
-from fast_agent.core.agent_app import AgentApp, _format_interactive_final_error
+from fast_agent.core.agent_app import AgentApp
 
 if TYPE_CHECKING:
-    from fast_agent.core.harness import HarnessSession
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.session import SessionManager
-    from fast_agent.types import RequestParams
-    from fast_agent.ui.interactive_prompt import PromptLoopResult
 
 
 class _Agent:
@@ -22,35 +19,25 @@ class _Agent:
         self.agent_type = AgentType.BASIC
 
 
-class _PromptAgentApp(AgentApp):
-    async def interactive(
-        self,
-        agent_name: str | None = None,
-        default_prompt: str = "",
-        pretty_print_parallel: bool = False,
-        request_params: "RequestParams | None" = None,
-        session_manager: "SessionManager | None" = None,
-        harness_session: "HarnessSession | None" = None,
-        live: bool | None = None,
-        live_mode: Literal["fullscreen", "scrollback"] | None = None,
-    ) -> "PromptLoopResult":
-        del (
-            agent_name,
-            default_prompt,
-            pretty_print_parallel,
-            request_params,
-            session_manager,
-            harness_session,
-            live,
-            live_mode,
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persisted", [False, True])
+async def test_interactive_failure_preserves_the_type_without_returning_a_reply(
+    monkeypatch, persisted: bool
+) -> None:
+    app = AgentApp(agents={"main": cast("AgentProtocol", _Agent("main", default=True))})
+    send = AsyncMock(side_effect=ValueError("   "))
+    from fast_agent.core.harness import HarnessSession
+
+    harness = create_autospec(HarnessSession, instance=True) if persisted else None
+    if harness is not None:
+        harness.send = send
+    else:
+        monkeypatch.setattr(app, "send", send)
+    with pytest.raises(RuntimeError, match="ValueError"):
+        await app._send_interactive_message(
+            "hello", "main", request_params=None, record_turn=False, harness_session=harness
         )
-        return cast("PromptLoopResult", "done")
-
-
-def test_format_interactive_final_error_uses_type_when_message_is_blank() -> None:
-    text = _format_interactive_final_error(ValueError("   "))
-
-    assert "Error details: ValueError" in text
+    send.assert_awaited_once()
 
 
 def test_get_default_agent_name_prefers_explicit_non_tool_default() -> None:
@@ -127,9 +114,11 @@ def test_no_home_mode_defaults_false_and_can_be_updated() -> None:
 
 
 @pytest.mark.asyncio
-async def test_prompt_warns_and_delegates_to_interactive() -> None:
-    app = _PromptAgentApp(agents={"main": cast("AgentProtocol", _Agent("main", default=True))})
+async def test_prompt_warns_and_delegates_to_interactive(monkeypatch) -> None:
+    app = AgentApp(agents={"main": cast("AgentProtocol", _Agent("main", default=True))})
 
+    interactive = AsyncMock(return_value="done")
+    monkeypatch.setattr(app, "interactive", interactive)
     with pytest.warns(
         DeprecationWarning,
         match=r"AgentApp\.prompt\(\) is deprecated; use interactive\(\) instead",
@@ -137,6 +126,7 @@ async def test_prompt_warns_and_delegates_to_interactive() -> None:
         result = await app.prompt(agent_name="main", default_prompt="hello")
 
     assert result == "done"
+    interactive.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -161,11 +151,7 @@ async def test_interactive_uses_startup_config_for_renderer(monkeypatch, configu
         assert settings is bound_settings
         return live_mode
 
-    def unexpected_prompt(**_kwargs):
-        pytest.fail("Live rendering must not construct the legacy prompt")
-
     monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", run_live)
-    monkeypatch.setattr("fast_agent.ui.interactive_prompt.InteractivePrompt", unexpected_prompt)
 
     assert await app.interactive() == ("scrollback" if configured else "fullscreen")
     assert await app.interactive(live_mode="fullscreen") == "fullscreen"
@@ -173,28 +159,24 @@ async def test_interactive_uses_startup_config_for_renderer(monkeypatch, configu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stdin_isatty,term", [(False, "xterm"), (True, "dumb")])
-async def test_interactive_live_opt_out_and_default_non_tty_fallback(
+async def test_interactive_plain_fallback_and_explicit_live_requirement(
     monkeypatch, stdin_isatty: bool, term: str
 ) -> None:
-    from fast_agent.config import Settings, TUISettings
+    from fast_agent.config import Settings
 
-    settings = Settings(tui=TUISettings(live=True))
     app = AgentApp(agents={"main": cast("AgentProtocol", _Agent("main", default=True))})
-    monkeypatch.setattr("fast_agent.config.get_settings", lambda: settings)
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
-    monkeypatch.setenv("TERM", "xterm")
-    monkeypatch.setattr(
-        "fast_agent.ui.interactive_prompt.InteractivePrompt.prompt_loop",
-        AsyncMock(return_value="legacy"),
-    )
-    assert await app.interactive(live=False) == "legacy"
-
+    monkeypatch.setattr("fast_agent.config.get_settings", Settings)
     monkeypatch.setattr("sys.stdin.isatty", lambda: stdin_isatty)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setenv("TERM", term)
-    assert await app.interactive() == "legacy"
+    runner = AsyncMock(return_value="done")
+    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", runner)
+    assert await app.interactive() == "done"
+    assert runner.await_args is not None and runner.await_args.kwargs["plain"]
     with pytest.raises(ValueError, match="requires a non-dumb TTY"):
         await app.interactive(live=True)
+    with pytest.raises(ValueError, match="requires a non-dumb TTY"):
+        await app.interactive(live_mode="scrollback")
 
 
 @pytest.mark.asyncio
@@ -211,20 +193,16 @@ async def test_prompt_records_and_reports_user_text_before_sending(monkeypatch) 
     )
     manager = SimpleNamespace(current_session=session)
 
-    class _InteractivePrompt:
-        def __init__(self, **_kwargs) -> None:
-            pass
-
-        async def prompt_loop(self, *, send_func, **_kwargs):
-            return await send_func(" latest\nprompt ", "main")
+    async def run_live(*, send_func, **_kwargs):
+        return await send_func(" latest\nprompt ", "main")
 
     async def send_message(*_args, **_kwargs) -> str:
         events.append(("send", "latest prompt"))
         return "done"
 
     monkeypatch.setattr(
-        "fast_agent.ui.interactive_prompt.InteractivePrompt",
-        _InteractivePrompt,
+        "fast_agent.ui.live.runner.run_live_interactive",
+        run_live,
     )
     monkeypatch.setattr(app, "_send_interactive_message", AsyncMock(side_effect=send_message))
     monkeypatch.setattr(
@@ -232,7 +210,7 @@ async def test_prompt_records_and_reports_user_text_before_sending(monkeypatch) 
         lambda reported_session, *, agent: events.append(("report", (reported_session, agent))),
     )
 
-    result = await app.interactive(live=False, session_manager=cast("SessionManager", manager))
+    result = await app.interactive(session_manager=cast("SessionManager", manager))
 
     assert result == "done"
     assert events == [

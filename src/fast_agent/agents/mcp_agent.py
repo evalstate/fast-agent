@@ -12,9 +12,9 @@ import fnmatch
 import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import (
@@ -65,6 +65,7 @@ from fast_agent.agents.mcp_tool_presentation import (
 from fast_agent.agents.subagent_directive import resolve_subagent_directive
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.agents.tool_call_planning import PlannedToolCall, plan_tool_calls
+from fast_agent.agents.tool_loop_progress import notify_tool_start
 from fast_agent.command_actions.runtime import PluginRuntime, PluginRuntimeFacade
 from fast_agent.constants import (
     HUMAN_INPUT_TOOL_NAME,
@@ -72,6 +73,7 @@ from fast_agent.constants import (
 )
 from fast_agent.core.exceptions import AgentConfigError, PromptExitError
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.turn_scope import record_tool_completion
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.aggregator_status import visible_server_status
@@ -99,6 +101,8 @@ from fast_agent.mcp.provider_management import (
     build_provider_managed_mcp_state,
     split_managed_server_names,
 )
+from fast_agent.mcp.runtime import AgentMcpRuntime
+from fast_agent.mcp.tool_permission_handler import correlate_tool_use_id
 from fast_agent.mcp.tool_result_metadata import (
     ProcessPreviewResult,
     ToolResultDisplayMetadata,
@@ -111,11 +115,13 @@ from fast_agent.mcp.tool_result_truncation import (
     tool_result_budget_text,
 )
 from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
+from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.ptc.catalog import (
     PtcBindings,
     ToolRoute,
     unavailable_tool_message,
 )
+from fast_agent.ptc.literals import LITERAL_PREFIX
 from fast_agent.ptc.store import SandboxStore  # noqa: TC001 - runtime type hints
 from fast_agent.ptc.vocabulary import is_builtin_function_metadata, is_builtin_tool
 from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
@@ -137,6 +143,7 @@ from fast_agent.tools.file_read_access import (
     TOOL_FILE_READS,
     FileReadAccess,
 )
+from fast_agent.tools.filesystem_runtime_base import text_result
 from fast_agent.tools.image_gen import (
     IMAGE_GEN_AUTO_SPEC,
     ImageGenModelOption,
@@ -172,6 +179,13 @@ TOOL_DISPLAY_NAMES: dict[str, str] = {
 }
 
 
+def _may_contain_ptc_literals(arguments: Mapping[str, object]) -> bool:
+    raw = arguments.get("input")
+    return "literals" in arguments or (
+        isinstance(raw, str) and (raw.startswith(LITERAL_PREFIX) or "\n" + LITERAL_PREFIX in raw)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _ManagedMcpSetup:
     provider_state: ProviderManagedMCPState
@@ -180,6 +194,8 @@ class _ManagedMcpSetup:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from a2a.types import AgentCard, AgentSkill
     from fastmcp.tools import FunctionTool
     from rich.text import Text
@@ -191,6 +207,8 @@ if TYPE_CHECKING:
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
+    from fast_agent.mcp.server_lifecycle import ServerInventory
+    from fast_agent.skills.mcp_registry import McpSkillRegistry
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
@@ -243,8 +261,6 @@ class McpAgent(ABC, ToolAgent):
         configured_servers = _effective_configured_servers(self.config, context)
         managed_mcp = self._managed_mcp_setup(configured_servers, context)
         self._provider_managed_mcp_state = managed_mcp.provider_state
-        self._configured_server_names = tuple(configured_servers)
-        self._provider_managed_server_keys = tuple(managed_mcp.provider_managed_servers)
 
         # Create aggregator with composition
         self._aggregator = MCPAggregator(
@@ -257,11 +273,8 @@ class McpAgent(ABC, ToolAgent):
             agent_sampling_target_resolver=self._active_sampling_target,
         )
         self._aggregator.display = self.display
-        self._provider_managed_server_names = tuple(
-            self._aggregator.server_display_name(name)
-            for name in self._provider_managed_server_keys
-        )
-        self._aggregator.set_supplemental_attached_servers(self._provider_managed_server_keys)
+        self.mcp_config = self._aggregator.mcp_config
+        self._aggregator.set_supplemental_attached_servers(managed_mcp.provider_managed_servers)
 
         # Store the original template - resolved instruction set after build()
         self._instruction_template = self.config.instruction
@@ -300,6 +313,9 @@ class McpAgent(ABC, ToolAgent):
         self._planned_tool_start: ContextVar[tuple[str, float] | None] = ContextVar(
             "planned_tool_start", default=None
         )
+        self._legacy_cells: ContextVar[dict[str, object] | None] = ContextVar(
+            "legacy_cells", default=None
+        )
         self._ptc = McpPtcCoordinator(
             name=self._name,
             config=self.config,
@@ -311,6 +327,11 @@ class McpAgent(ABC, ToolAgent):
             call_unrouted_tool=self._call_unrouted_tool,
             llm_provider=lambda: self._llm,
             environment_supported=lambda: self._ptc_environment_supported(),
+            allow_direct_file_io=lambda: (
+                not getattr(
+                    self._aggregator.permission_handler, "requires_routed_file_access", False
+                )
+            ),
             on_canonical_changed=lambda llm, canonical: self._shell.configure_for_llm(
                 llm, canonical_ptc=canonical
             ),
@@ -523,7 +544,7 @@ class McpAgent(ABC, ToolAgent):
         server_settings_by_name = mcp.servers if mcp else {}
         auto_sampling = mcp.client.auto_sampling if mcp else True
 
-        for server_name in self._provider_managed_server_keys:
+        for server_name in self._aggregator.provider_server_keys:
             if server_name in status_map:
                 continue
             server_cfg = server_settings_by_name.get(server_name)
@@ -548,9 +569,10 @@ class McpAgent(ABC, ToolAgent):
                 ),
             )
 
-        for key, status in status_map.items():
-            status.server_name = self._aggregator.server_display_name(key)
-        return visible_server_status(status_map)
+        return visible_server_status(status_map, self.mcp_server_inventory())
+
+    def mcp_server_inventory(self) -> ServerInventory:
+        return self._aggregator.mcp_server_inventory()
 
     async def attach_mcp_server(
         self,
@@ -581,21 +603,14 @@ class McpAgent(ABC, ToolAgent):
         return await self._aggregator.detach_server(server_name)
 
     def list_attached_mcp_servers(self) -> list[str]:
-        return unique_preserving_order(self._aggregator.list_attached_servers())
+        return self._aggregator.list_attached_servers()
 
     def list_attached_mcp_server_configs(self) -> dict[str, MCPServerSettings]:
         return self._aggregator.attached_server_configs()
 
     async def list_servers(self) -> list[str]:
-        return unique_preserving_order(
-            [
-                *(
-                    self._aggregator.server_display_name(name)
-                    for name in self._aggregator.server_names
-                ),
-                *self._provider_managed_server_names,
-            ]
-        )
+        keys = (*self._aggregator.server_names, *self._aggregator.provider_server_keys)
+        return unique_preserving_order(self._aggregator.server_display_name(key) for key in keys)
 
     @property
     def aggregator(self) -> MCPAggregator:
@@ -645,10 +660,22 @@ class McpAgent(ABC, ToolAgent):
         mcp_clone = cast("McpAgent", clone)
         # Tool invocations can share names and context, but not search references.
         mcp_clone._codex_web_search.detached = True
-        attached = set(mcp_clone.list_attached_mcp_servers())
-        for server_name in self.list_attached_mcp_servers():
-            if server_name not in attached:
-                await mcp_clone.attach_mcp_server(server_name=server_name)
+        if (cwd := self._shell.session_working_directory) is not None:
+            mcp_clone.bind_session_working_directory(cwd)
+            mcp_clone.aggregator.set_permission_handler(self.aggregator.permission_handler)
+            # Inherit the parent's actual delegation choices, not just client capabilities.
+            # Let the clone build its own local fallback rather than sharing the parent's.
+            if self._external_runtime is not None:
+                mcp_clone.set_external_runtime(self._external_runtime)
+            acp = self._context.acp if self._context else None
+            if acp and acp.filesystem_runtime and self.uses_local_execution_environment:
+                mcp_clone.set_filesystem_runtime(acp.filesystem_runtime)
+        # Never replay a display alias as a registry key, or automatically retry
+        # a server that already failed during the clone's own initialization.
+        existing = {s.key for s in mcp_clone.mcp_server_inventory().reconnectable}
+        for key in self._aggregator.attached_server_keys:
+            if key not in existing:
+                await mcp_clone.attach_mcp_server(server_name=key)
         if self._discovery_tools_override is not None:
             mcp_clone.set_discovery_tools_enabled(self._discovery_tools_override)
         mcp_clone.set_plugin_tools(
@@ -745,7 +772,7 @@ class McpAgent(ABC, ToolAgent):
             )
             if formatted_skills and formatted_skills not in new_instruction:
                 warning_message = f"[dim]Agent '{self._name}' skills are configured but no {{{{agentSkills}}}} in system prompt.[/dim]"
-                self._record_warning(warning_message, surface="startup_once")
+                self._record_warning(warning_message)
 
         self.logger.debug(f"Applied instruction templates for agent {self._name}")
 
@@ -956,23 +983,12 @@ class McpAgent(ABC, ToolAgent):
     def _filesystem_runtime(self, runtime: FilesystemRuntime | None) -> None:
         self._shell.filesystem_runtime = runtime
 
-    def _record_warning(
-        self,
-        message: str,
-        *,
-        surface: Literal["runtime_toolbar", "startup_once"] = "runtime_toolbar",
-    ) -> None:
+    def _record_warning(self, message: str) -> None:
         if message in self._warning_messages_seen:
             return
         self._warning_messages_seen.add(message)
         self._warnings.append(message)
         self.logger.warning(message)
-        try:
-            from fast_agent.ui import notification_tracker
-
-            notification_tracker.add_warning(message, surface=surface)
-        except Exception:
-            pass
 
     @property
     def warnings(self) -> list[str]:
@@ -1091,6 +1107,13 @@ class McpAgent(ABC, ToolAgent):
             self.config.tools, get_server_name(packed_name), get_resource_name(packed_name)
         )
 
+    @property
+    def uses_local_execution_environment(self) -> bool:
+        return self._shell.shell_targets_host(external_runtime=None)
+
+    def bind_session_working_directory(self, cwd: Path) -> None:
+        self._shell.bind_session_working_directory(cwd)
+
     def set_external_runtime(self, runtime: ExternalRuntime | None) -> None:
         """
         Set an external runtime (e.g., ACPTerminalRuntime) to replace ShellRuntime.
@@ -1168,6 +1191,7 @@ class McpAgent(ABC, ToolAgent):
         *,
         request_params: RequestParams | None = None,
     ) -> CallToolResult:
+        tool_use_id = correlate_tool_use_id(tool_use_id, self._aggregator.permission_handler)
         if (route := self._ptc.alias_route(name)) is not None:
             return await self._call_tool_route(
                 name,
@@ -1262,11 +1286,15 @@ class McpAgent(ABC, ToolAgent):
         return self._ptc.enabled
 
     def restore_ptc(self, enabled: bool) -> None:
-        """Resume a session's PTC setting; falls back to direct tools where it cannot be served."""
+        """Start restoring this session, even if it falls back to direct tools."""
+        # Runtime-only hydration need not replace the transcript. Don't carry
+        # values or callable definitions across sessions, even in a dormant runtime.
+        self._ptc.reset_conversation()
         self._ptc.restore(enabled)
 
     async def clear_session_ptc(self, *, refresh_instruction: bool) -> None:
-        """Drop the previous session's override when starting a new conversation."""
+        """Drop the previous session's PTC state when starting a new conversation."""
+        self._ptc.reset_conversation()
         if not self._ptc.clear_session_override():
             return
         if refresh_instruction:
@@ -1285,6 +1313,12 @@ class McpAgent(ABC, ToolAgent):
         return self._ptc.batching_instruction
 
     @property
+    def ptc_session_helpers_enabled(self) -> bool:
+        """Whether @persist is available for the current model and session."""
+        runtime = self._ptc.runtime()
+        return runtime is not None and runtime.session_helpers
+
+    @property
     def ptc_search_enabled(self) -> bool:
         """Whether PTC may defer function definitions behind ``search_tools``.
 
@@ -1295,7 +1329,7 @@ class McpAgent(ABC, ToolAgent):
 
     def _ptc_environment_supported(self) -> bool:
         """Do not route another environment's paths into the local PTC pass-through."""
-        return self._shell.supports_local_posix_ptc(external_runtime=self._external_runtime)
+        return self._shell.supports_local_ptc(external_runtime=self._external_runtime)
 
     @property
     def ptc_bindings(self) -> PtcBindings:
@@ -1400,9 +1434,15 @@ class McpAgent(ABC, ToolAgent):
             )
             if target is None:
                 return unsupported_filesystem_tool_result(name)
+            try:
+                arguments, permission_arguments = self._shell.filesystem_call_arguments(
+                    target, name, arguments
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                return text_result(f"Error resolving file path: {exc}", is_error=True)
             source = self._filesystem_permission_source(target)
             denial = await self._local_permission_denial(
-                name, source, arguments, tool_use_id, request_params, runtime=target
+                name, source, permission_arguments, tool_use_id, request_params, runtime=target
             )
             if denial is not None:
                 return denial
@@ -1425,18 +1465,48 @@ class McpAgent(ABC, ToolAgent):
                 if self._shell.shell_targets_host(external_runtime=None)
                 else "environment_shell"
             )
+            permission_arguments = arguments
+            if self._shell.session_working_directory is not None:
+                try:
+                    permission_arguments = shell_runtime.permission_arguments(
+                        name, arguments, tool_use_id
+                    )
+                except (OSError, RuntimeError, ValueError) as exc:
+                    return text_result(f"Error resolving shell cwd: {exc}", is_error=True)
             denial = await self._local_permission_denial(
-                name, source, arguments, tool_use_id, request_params
+                name, source, permission_arguments, tool_use_id, request_params
             )
             if denial is not None:
                 return denial
-            return await shell_runtime.call_tool(
-                name,
-                arguments,
-                tool_use_id,
-                show_tool_call_id=self._show_shell_tool_call_id,
-                defer_display_to_tool_result=self._defer_shell_display_to_tool_result,
+            acp_context = self._context.acp if self._context else None
+            tool_handler = acp_context.progress_manager if acp_context else None
+            tool_call_id = (
+                await notify_tool_start(
+                    tool_handler, name, source, permission_arguments, tool_use_id
+                )
+                if tool_handler is not None
+                else None
             )
+            try:
+                result = await shell_runtime.call_tool(
+                    name,
+                    arguments,
+                    tool_use_id,
+                    show_tool_call_id=self._show_shell_tool_call_id,
+                    defer_display_to_tool_result=self._defer_shell_display_to_tool_result,
+                )
+            except (Exception, asyncio.CancelledError) as exc:
+                if tool_handler is not None and tool_call_id is not None:
+                    await tool_handler.on_tool_complete(
+                        tool_call_id, False, error=str(exc) or "Shell execution cancelled"
+                    )
+                raise
+
+            if tool_handler is not None and tool_call_id is not None:
+                await tool_handler.on_tool_complete(
+                    tool_call_id, not result.is_error, content=result.content
+                )
+            return result
 
         image_gen_runtime = self._image_gen_runtime
         if image_gen_runtime and image_gen_runtime.owns_tool(name):
@@ -2081,6 +2151,21 @@ class McpAgent(ABC, ToolAgent):
                 if display_request is not None:
                     self._show_tool_result_display_request(display_request)
 
+    def _unsafe_literal_replay(self, call: PlannedMcpToolCall, *, dispatch: bool = False) -> bool:
+        if call.execution_tool_name != PTC_TOOL_NAME:
+            return False
+        runtime = self._ptc.runtime()
+        if runtime is None or runtime.catalog.literal_blocks:
+            return False
+        # A raw block body can itself be valid Python. Only the exact live call
+        # may use legacy semantics, never a deserialized or copied request.
+        fresh = self._legacy_cells.get()
+        if fresh is not None and fresh.get(call.correlation_id) is call.tool_args:
+            if dispatch:
+                del fresh[call.correlation_id]
+            return False
+        return _may_contain_ptc_literals(call.tool_args)
+
     async def _execute_mcp_planned_tool_call(
         self,
         call: PlannedMcpToolCall,
@@ -2093,6 +2178,8 @@ class McpAgent(ABC, ToolAgent):
         # nested functions from the filtered tool list.
         if self._model_call_blocked(call.execution_tool_name):
             hint = f"Tool '{call.tool_name}' is not available."
+        elif self._unsafe_literal_replay(call, dispatch=True):
+            hint = "Cannot replay a sandbox call with possible literal data while literals are off."
         else:
             hint = self._unavailable_tool_hint(call.execution_tool_name)
 
@@ -2209,6 +2296,7 @@ class McpAgent(ABC, ToolAgent):
             display_tool_name=call.display_tool_name,
             tool_args=call.tool_args,
         )
+        record_tool_completion(self, call.correlation_id, result)
         return result, tool_result_display_metadata(result)
 
     @staticmethod
@@ -2363,7 +2451,7 @@ class McpAgent(ABC, ToolAgent):
             display_name_overrides=TOOL_DISPLAY_NAMES,
         )
         active_namespaced = route.active_namespaced_tool
-        return PlannedMcpToolCall(
+        planned = PlannedMcpToolCall(
             correlation_id=call.correlation_id,
             route=route,
             tool_args=tool_args,
@@ -2380,6 +2468,11 @@ class McpAgent(ABC, ToolAgent):
             ),
             metadata=metadata,
         )
+        # Don't label a replay with today's legacy display policy: text from
+        # another session must not become copyable Python even if we refuse it.
+        if self._unsafe_literal_replay(planned):
+            return replace(planned, metadata=None)
+        return planned
 
     def _is_external_runtime_tool(self, tool_name: str) -> bool:
         return self._external_runtime is not None and tool_name == self._external_runtime.tool.name
@@ -2660,6 +2753,37 @@ class McpAgent(ABC, ToolAgent):
             tools=tools,
         )
 
+    def _fresh_tool_scope(
+        self, reply: PromptMessageExtended, tools: list[Tool]
+    ) -> AbstractContextManager[None] | None:
+        """Only fresh legacy replies may treat literal-looking blocks as Python."""
+        runtime = self._ptc.current_runtime
+        if runtime is None or runtime.catalog.literal_blocks:
+            return None
+        cells: dict[str, object] = {
+            cid: args
+            for cid, call in (reply.tool_calls or {}).items()
+            if call.params.name.casefold() == PTC_TOOL_NAME
+            and (args := call.params.arguments)
+            and _may_contain_ptc_literals(args)
+        }
+        if not cells:
+            return None
+        sandbox = next((tool for tool in tools if tool.name == PTC_TOOL_NAME), None)
+        if sandbox is None or (sandbox.meta or {}).get("literal_blocks"):
+            return None
+
+        @contextmanager
+        def scope() -> Generator[None]:
+            token = self._legacy_cells.set(cells)
+            try:
+                yield
+            finally:
+                cells.clear()  # Invalidate inherited task contexts too.
+                self._legacy_cells.reset(token)
+
+        return scope()
+
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)
         self._ptc.reset_conversation()
@@ -2919,51 +3043,18 @@ class McpAgent(ABC, ToolAgent):
                 return self._shell.shell_environment.working_directory()
         return (self.config.cwd or Path.cwd()).resolve()
 
-    def _ensure_plugin_runtime_target(self, target_agent_name: str) -> None:
+    def _resolve_plugin_runtime_agent(self, target_agent_name: str) -> McpAgent:
         if target_agent_name != self.name:
             raise RuntimeError(
                 f"Plugin tool runtime is scoped to agent '{self.name}' "
                 f"and cannot target '{target_agent_name}'."
             )
+        return self
 
     def _build_plugin_tool_runtime(self) -> PluginRuntime:
-        from fast_agent.core.instruction_refresh import rebuild_agent_instruction
-
-        async def _attach(
-            target_agent_name: str,
-            server_name: str,
-            server_config: MCPServerSettings | None,
-            options: MCPAttachOptions | None,
-        ) -> MCPAttachResult:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            result = await self.attach_mcp_server(
-                server_name=server_name,
-                server_config=server_config,
-                options=options,
-            )
-            await rebuild_agent_instruction(self)
-            return result
-
-        async def _detach(target_agent_name: str, server_name: str) -> MCPDetachResult:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            result = await self.detach_mcp_server(server_name)
-            await rebuild_agent_instruction(self)
-            return result
-
-        async def _list_attached(target_agent_name: str) -> list[str]:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            return self.list_attached_mcp_servers()
-
-        async def _list_detached(target_agent_name: str) -> list[str]:
-            self._ensure_plugin_runtime_target(target_agent_name)
-            return self._aggregator.list_configured_detached_servers()
-
         return PluginRuntimeFacade(
             current_agent_name=self.name,
-            attach_mcp_server_callback=_attach,
-            detach_mcp_server_callback=_detach,
-            list_attached_mcp_servers_callback=_list_attached,
-            list_configured_detached_mcp_servers_callback=_list_detached,
+            mcp_runtime=AgentMcpRuntime(self._resolve_plugin_runtime_agent),
         )
 
     def _make_plugin_tool_context_factory(
@@ -3106,7 +3197,6 @@ class McpAgent(ABC, ToolAgent):
                 self._record_warning(
                     "Ignoring the legacy herdr plugin tools. Use herdr.enabled to configure "
                     "native Herdr tools instead.",
-                    surface="startup_once",
                 )
                 continue
             desired[spec.name] = spec
@@ -3263,6 +3353,12 @@ class McpAgent(ABC, ToolAgent):
     def events_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Events support (cached only)."""
         return self._aggregator.events_capable_servers()
+
+    def runtime_mcp_skill_registries(self) -> list[McpSkillRegistry]:
+        """Cached MCP skills available to this agent after agent and server policy."""
+        if not self._mcp_skills_enabled():
+            return []
+        return self._aggregator.mcp_skills.runtime_skill_registries()
 
     def skills_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Skills support (cached only)."""

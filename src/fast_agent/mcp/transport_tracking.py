@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -259,7 +259,6 @@ class TransportChannelMetrics:
             "stdio": self._handle_stdio_event,
         }
 
-        self._response_channel_by_id: OrderedDict[RequestId, ChannelName] = OrderedDict()
         self._ping_request_ids: set[RequestId] = set()
         self._discovery_state: Literal["pending", "modern", "legacy-fallback", "failed"] | None = (
             None
@@ -304,10 +303,6 @@ class TransportChannelMetrics:
         with self._lock:
             self._channel_event_handlers[event.channel](event, now)
 
-    def register_ping_request(self, request_id: RequestId) -> None:
-        with self._lock:
-            self._ping_request_ids.add(request_id)
-
     def record_discovery_response(self, status_code: int) -> None:
         with self._lock:
             self._discovery_status_code = status_code
@@ -332,7 +327,6 @@ class TransportChannelMetrics:
                 state.count += 1
                 state.counts.increment(classification)
                 state.message(summary, now)
-            self._record_response_channel(event)
             if classification is not ActivityState.PING:
                 self._record_history(event.channel, classification, now)
         elif event.event_type == "error":
@@ -359,7 +353,6 @@ class TransportChannelMetrics:
                 channel.counts.increment(classification)
             channel.message(_summarise_classified_message(classification, event.message), now)
             channel.mark("ping" if classification is ActivityState.PING else "message", now)
-            self._record_response_channel(event)
             self._record_history("get", classification, now)
         elif event.event_type == "error":
             channel.error(event.detail, now, event.status_code)
@@ -411,7 +404,6 @@ class TransportChannelMetrics:
             classification = self._classify_exchange(event.message)
             channel.counts.increment(classification)
             channel.message(_summarise_classified_message(classification, event.message), now)
-            self._record_response_channel(event)
             self._record_history("resumption", classification, now)
         elif event.event_type == "error":
             channel.error(event.detail, now)
@@ -429,7 +421,6 @@ class TransportChannelMetrics:
                 # Real message event with JSON-RPC content
                 classification = self._classify_exchange(event.message)
                 summary = _summarise_classified_message(classification, event.message)
-                self._record_response_channel(event)
             else:
                 # Synthetic event from MCP operation activity (ServerStats)
                 classification = ActivityState.REQUEST
@@ -441,23 +432,6 @@ class TransportChannelMetrics:
         elif event.event_type == "error":
             channel.error(event.detail, now)
             self._record_history("stdio", ActivityState.ERROR, now)
-
-    def _record_response_channel(self, event: ChannelEvent) -> None:
-        if (
-            isinstance(event.message, (JSONRPCResponse, JSONRPCError))
-            and event.message.id is not None
-        ):
-            self._response_channel_by_id[event.message.id] = event.channel
-            self._response_channel_by_id.move_to_end(event.message.id)
-            # Channel attribution is transient; diagnostics may never look it up.
-            if len(self._response_channel_by_id) > 1024:
-                self._response_channel_by_id.popitem(last=False)
-
-    def consume_response_channel(self, request_id: RequestId | None) -> ChannelName | None:
-        if request_id is None:
-            return None
-        with self._lock:
-            return self._response_channel_by_id.pop(request_id, None)
 
     def _classify_exchange(self, message: JSONRPCMessage) -> ActivityState:
         """Classify a message, treating responses to tracked ping requests as pings."""

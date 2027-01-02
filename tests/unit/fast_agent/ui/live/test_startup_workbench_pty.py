@@ -196,16 +196,20 @@ class _PtyEnv:
             f"Missing {name!r}; tail={self.text()[-400:]!r}"
         )
 
-    def wait_for(self, marker: bytes | str, timeout: float = 15.0) -> None:
+    def wait_for(self, marker: bytes | str, timeout: float = 15.0, *, after: int = 0) -> None:
+        def seen() -> bool:
+            if isinstance(marker, bytes):
+                return self.out.find(marker, after) != -1
+            return marker in strip_ansi(self.out[after:].decode("utf-8", errors="replace"))
+
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            if (marker in self.out) if isinstance(marker, bytes) else (marker in self.text()):
+            if seen():
                 return
             self.drain(0.08)
             if self.proc and self.proc.poll() is not None:
                 break
-        hit = (marker in self.out) if isinstance(marker, bytes) else (marker in self.text())
-        assert hit, f"Missing {marker!r}; tail={self.text()[-400:]!r}"
+        assert seen(), f"Missing {marker!r}; tail={self.text()[-400:]!r}"
 
     def wait_exit(self, timeout: float = 10.0) -> int:
         assert self.proc is not None
@@ -222,6 +226,13 @@ class _PtyEnv:
     def assert_one_screen(self) -> None:
         assert self.out.count(ENTER_ALT) == 1
         assert LEAVE_ALT not in self.out and CLEAR not in self.out
+
+    def quit_workbench(self) -> None:
+        assert self.master is not None
+        # A response can render before the turn is idle. Confirm the exit if
+        # the Workbench is still busy.
+        os.write(self.master, b"\x04\x04")
+        assert self.wait_exit() == 0
 
     def wait_connecting(self) -> None:
         self.wait_event("initialize_blocked")
@@ -347,23 +358,24 @@ main()
         (env.ctl / "release").touch()
         env.wait_for("workbench commands")
         env.assert_one_screen()
-        os.write(env.master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
 
 
 def _seed_resume_history(tmp_path: Path) -> None:
     """Seed the isolated CLI home without launching a second agent."""
+    import asyncio
+
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.mcp.prompt import Prompt
-    from fast_agent.mcp.prompt_serialization import save_json
     from fast_agent.session.session_manager import SessionManager
 
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     with closing(manager):
         session = manager.create_session()
-        save_json(
-            [Prompt.user("earlier-seed"), Prompt.assistant("earlier-reply")],
-            str(session.directory / "history_agent.json"),
-        )
+        agent = LlmAgent(AgentConfig("agent", model="passthrough"))
+        agent.load_message_history([Prompt.user("earlier-seed"), Prompt.assistant("earlier-reply")])
+        asyncio.run(session.save_history(agent))
 
 
 @pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
@@ -396,10 +408,8 @@ def test_startup_workbench_queues_and_dispatches_once(tmp_path: Path, resume: bo
         env.assert_one_screen()
         os.write(env.master, b"-draft\r")
         env.wait_for("continued-draft")
-        env.drain(0.4)
-        os.write(env.master, b"\x04")
-        env.wait_for(LEAVE_ALT)
-        assert env.wait_exit() == 0
+        env.quit_workbench()
+        assert LEAVE_ALT in env.out
         calls = [e for e in env.events() if e.get("event") == "tools_call"]
         assert [call["args"]["msg"] for call in calls] == [tag, "follow-up"]
         assert _wait_dead(env.pids()) == []
@@ -419,24 +429,212 @@ def test_startup_workbench_ctrl_c_cancels_hung_and_cleans_children(tmp_path: Pat
         assert _wait_dead(pids) == []
 
 
-def test_startup_workbench_failure_preserves_draft_until_manual_exit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("interactive", [True, False], ids=["workbench", "one-shot"])
+def test_uvx_crash_allows_interactive_retry_but_fails_one_shot(
+    tmp_path: Path, interactive: bool
+) -> None:
+    env = _PtyEnv(tmp_path, "unused", *([] if interactive else ["--message", "hello"]))
+    env.servers = ["--uvx", "concierge"]
+    # Reproduce a failing package import without fetching or running a third-party package.
+    launcher = tmp_path / "uvx"
+    launcher.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[1:] == ['concierge']\n"
+        "print('Traceback (most recent call last):', file=sys.stderr)\n"
+        "print('    import pkg_resources', file=sys.stderr)\n"
+        "print(\"ModuleNotFoundError: No module named 'pkg_resources'\", file=sys.stderr)\n"
+        "sys.exit(1)\n"
+    )
+    launcher.chmod(0o700)
+    env.env["PATH"] = str(tmp_path) + os.pathsep + env.env["PATH"]
+    env.env["UV_OFFLINE"] = "1"
+    with env:
+        assert env.master is not None and env.proc is not None
+        if not interactive:
+            assert env.wait_exit() == 1
+            assert "ModuleNotFoundError: No module named 'pkg_resources'" in env.text()
+            assert ENTER_ALT not in env.out
+            return
+
+        env.wait_for("ModuleNotFoundError: No module named 'pkg_resources'")
+        env.wait_for("/mcp for")
+        assert "MCP server 'concierge' failed to start" in env.text()
+        assert "import pkg_resources" not in env.text()
+        env.assert_one_screen()
+
+        # Merely looking at the diagnostics must not run the launcher again.
+        launcher.write_text(launcher.read_text().replace("pkg_resources", "another_dependency"))
+        os.write(env.master, b"/mcp\r")
+        env.wait_for("0/1 connected")
+        env.wait_for("r retry")
+        os.write(env.master, b"\r")
+        env.wait_for("import pkg_resources")
+        assert "another_dependency" not in env.text()
+        os.write(env.master, b"r")
+        env.wait_for("import another_dependency")
+
+        # Fix the launcher and use the newly discovered tool without restarting.
+        launcher.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.argv = ['peer', {str(env.ctl)!r}, 'barrier']\n"
+            + FAKE_MCP
+        )
+        (env.ctl / "release").touch()
+        os.write(env.master, b"r")
+        env.wait_for("concierge reconnected")
+        os.write(env.master, b"\x1b")
+        env.wait_for("1/1 connected")
+        os.write(env.master, b"\x1b")
+        env.drain()
+        os.write(env.master, b'***CALL_TOOL concierge__ping {"msg":"retry-ok"}\r')
+        env.wait_for("PONG:retry-ok")
+        env.assert_one_screen()
+        env.quit_workbench()
+        assert env.out.count(LEAVE_ALT) == 1
+        assert b"ModuleNotFoundError" not in env.out.split(LEAVE_ALT)[-1]
+        assert _wait_dead(env.pids()) == []
+
+
+@pytest.mark.parametrize("mode", ["fullscreen", "scrollback"])
+def test_mcp_f5_connects_without_leaving_the_picker(tmp_path: Path, mode: str) -> None:
+    # A headless WorkbenchApp doesn't exercise the CLI's startup controller handoff.
+    env = _PtyEnv(tmp_path, "barrier", "--live-mode", mode)
+    env.servers = []
+    if mode == "scrollback":
+        config = tmp_path / "fastagent.config.yaml"
+        config.write_text(config.read_text() + "logger:\n  enable_prompt_marks: true\n")
+    with env:
+        assert env.master is not None
+        env.wait_for("F3 view mode")
+        os.write(env.master, b"/mcp")
+        env.wait_for("/mcp")
+        os.write(env.master, b"\r")
+        env.wait_for("f5 MCP Config")
+        os.write(env.master, b"\x1b[15~")
+        env.wait_for("c connect now")
+        assert not env.events()
+
+        os.write(env.master, b"c")
+        env.wait_event("initialize_blocked")
+        env.wait_for("Connecting to delayed")
+        (env.ctl / "release").touch()
+        env.wait_for("delayed connected")
+        env.wait_for("State: attached")
+        os.write(env.master, b"\x1b")
+        env.wait_for("1/1 connected")
+        os.write(env.master, b"\x1b")
+        env.drain()
+        os.write(env.master, b'***CALL_TOOL delayed__ping {"msg":"from-f5"}')
+        env.wait_for("from-f5")
+        submitted_at = len(env.out)
+        os.write(env.master, b"\r")
+        env.wait_for("PONG:from-f5")
+        assert len(env.pids()) == 1
+        if mode == "scrollback":
+            # Scrollback ignores Ctrl+D while busy. Wait for the next input
+            # prompt, not just the response or an earlier prompt in the PTY.
+            turn_start = b"\x1b]133;C\x07"
+            env.wait_for(turn_start, after=submitted_at)
+            env.wait_for(b"\x1b]133;A\x07", after=env.out.index(turn_start, submitted_at))
+            os.write(env.master, b"\x04")
+            assert env.wait_exit() == 0
+        else:
+            env.quit_workbench()
+        assert _wait_dead(env.pids()) == []
+
+
+def test_configured_server_can_be_detached_attached_and_reconnected(tmp_path: Path) -> None:
+    with _PtyEnv(tmp_path, "barrier") as env:
+        (env.ctl / "release").touch()
+        env.wait_for("delayed connected")
+        master = env.master
+        assert master is not None
+
+        def command(text: str, expected: str) -> None:
+            os.write(master, (text + "\r").encode())
+            env.wait_for(expected)
+
+        command("/mcp disconnect delayed", "Disconnected MCP server 'delayed'")
+        command("/mcp reconnect delayed", "is configured but not attached")
+        command("/mcp attach delayed", "delayed attached")
+        command('***CALL_TOOL delayed__ping {"msg":"attached"}', "PONG:attached")
+        command("/mcp reconnect delayed", "delayed reconnected")
+        command('***CALL_TOOL delayed__ping {"msg":"reconnected"}', "PONG:reconnected")
+
+        calls = [e for e in env.events() if e["event"] == "tools_call"]
+        assert [call["args"]["msg"] for call in calls] == ["attached", "reconnected"]
+        assert calls[0]["pid"] != calls[1]["pid"]
+        env.assert_one_screen()
+        env.quit_workbench()
+        assert _wait_dead(env.pids()) == []
+
+
+def test_failed_cli_target_can_be_dismissed_and_replaced(tmp_path: Path) -> None:
+    env = _PtyEnv(tmp_path, "barrier")
+    env.servers = ["--stdio", str(tmp_path / "missing")]
+    (env.ctl / "release").touch()
+    with env:
+        assert env.master is not None
+        env.wait_for("MCP server 'missing' failed to start")
+        os.write(env.master, b"/mcp\r")
+        env.wait_for("d dismiss")
+        os.write(env.master, b"d")
+        env.wait_for("Dismissed failed MCP server 'missing'")
+        os.write(
+            env.master,
+            f"/mcp connect --name missing {sys.executable} {env.script} {env.ctl} barrier\r".encode(),
+        )
+        env.wait_for("missing connected")
+        os.write(env.master, b'***CALL_TOOL missing__ping {"msg":"replacement"}\r')
+        env.wait_for("PONG:replacement")
+        env.assert_one_screen()
+        env.quit_workbench()
+        assert _wait_dead(env.pids()) == []
+
+
+def test_failed_startup_retry_keeps_healthy_server_and_queued_tool_call(tmp_path: Path) -> None:
+    env = _PtyEnv(tmp_path, "barrier")
+    missing = tmp_path / "missing"
+    env.servers.extend(["--stdio", str(missing)])
+    with env:
+        env.wait_connecting()
+        assert env.master is not None
+        os.write(env.master, b'***CALL_TOOL delayed__ping {"msg":"queued"}\r')
+        env.wait_for("queued")
+        (env.ctl / "release").touch()
+        env.wait_for("MCP server 'missing' failed to start")
+        env.wait_for("PONG:queued")
+
+        missing.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.argv = ['peer', {str(env.ctl)!r}, 'barrier']\n"
+            + FAKE_MCP
+        )
+        missing.chmod(0o700)
+        os.write(env.master, b"/mcp reconnect missing\r")
+        env.wait_for("missing reconnected")
+        os.write(env.master, b'***CALL_TOOL delayed__ping {"msg":"after-retry"}\r')
+        env.wait_for("PONG:after-retry")
+        calls = [e for e in env.events() if e["event"] == "tools_call"]
+        assert [c["args"]["msg"] for c in calls] == ["queued", "after-retry"]
+        assert calls[0]["pid"] == calls[1]["pid"]
+        env.assert_one_screen()
+        env.quit_workbench()
+        assert _wait_dead(env.pids()) == []
+
+
+def test_startup_workbench_can_submit_draft_after_server_failure(tmp_path: Path) -> None:
     with _PtyEnv(tmp_path, "barrier") as env:
         env.wait_connecting()
-        assert env.master is not None and env.proc is not None
+        assert env.master is not None
         os.write(env.master, b"precious-draft-42")
         env.wait_for("precious-draft-42")
-        (env.ctl / "fail").write_text("fail\n", encoding="utf-8")
+        (env.ctl / "fail").touch()
         env.wait_event("fail_exit")
-        env.wait_for("Startup failed")
-        assert env.proc.poll() is None and "precious-draft-42" in env.text()
+        env.wait_for("MCP server 'delayed' failed to start")
+        os.write(env.master, b"-sent\r")
+        env.wait_for("precious-draft-42-sent")
         env.assert_one_screen()
-        for _ in range(4):
-            if env.proc.poll() is not None:
-                break
-            os.write(env.master, b"\x03")
-            env.drain(0.25)
-        assert env.wait_exit() != 0
-        assert LEAVE_ALT in env.out
+        env.quit_workbench()
         assert _wait_dead(env.pids()) == []
 
 
@@ -455,11 +653,10 @@ def test_disconnect_during_discovery_restores_terminal(tmp_path: Path) -> None:
         env.wait_connecting()
         (env.ctl / "release").touch()
         env.wait_event("disconnect")
-        # Some configurations allow startup without an unavailable server.
-        env.drain(0.5)
-        assert env.master is not None and env.proc is not None
-        if env.proc.poll() is None:
-            os.write(env.master, b"\x04")
-        env.wait_exit()
+        env.wait_for("MCP server 'delayed' failed to start")
+        env.assert_one_screen()
+        assert env.master is not None
+        os.write(env.master, b"\x04")
+        assert env.wait_exit() == 0
         assert env.out.count(LEAVE_ALT) == 1
         assert _wait_dead(env.pids()) == []

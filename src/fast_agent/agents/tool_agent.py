@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -11,6 +11,7 @@ from fastmcp.tools import FunctionTool, ToolResult
 from mcp_types import CallToolResult, ContentBlock, ListToolsResult, Tool
 
 from fast_agent import trace
+from fast_agent.acp.tool_call_context import acp_tool_call_context
 from fast_agent.agents.current_user_message import (
     reset_current_user_message,
     set_current_user_message,
@@ -653,6 +654,12 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             after_turn_complete=merge(base.after_turn_complete, extra.after_turn_complete),
         )
 
+    def _fresh_tool_scope(
+        self, reply: PromptMessageExtended, tools: list[Tool]
+    ) -> AbstractContextManager[None] | None:
+        """Optionally capture fresh-call state before hooks, scoped to one dispatch."""
+        return None
+
     async def _tool_runner_llm_step(
         self,
         messages: list[PromptMessageExtended],
@@ -1263,10 +1270,13 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             token = _tool_progress_context.set((tool_handler, tool_call_id))
 
         try:
-            with local_tool_invocation_context(
-                tool_name=name,
-                arguments=arguments or {},
-                tool_use_id=tool_use_id,
+            with (
+                acp_tool_call_context(parent_tool_call_id=tool_call_id),
+                local_tool_invocation_context(
+                    tool_name=name,
+                    arguments=arguments or {},
+                    tool_use_id=tool_use_id,
+                ),
             ):
                 native_result = await fast_tool.run(arguments or {})
             tool_result = self._native_tool_result_to_mcp_result(native_result)

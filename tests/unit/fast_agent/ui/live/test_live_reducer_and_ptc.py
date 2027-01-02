@@ -6,8 +6,8 @@ import asyncio
 import base64
 import io
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 
+import pytest
 from mcp.types import CallToolResult, TextContent
 
 from fast_agent.llm.stream_types import StreamChunk
@@ -28,12 +28,10 @@ from fast_agent.ui.live.model import (
     ToolRowItem,
     UserPromptItem,
 )
-from fast_agent.ui.live.reducer import ActivityReducer, _extract_streaming_code
+from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.styles import sanitize_display_text
-
-if TYPE_CHECKING:
-    import pytest
+from fast_agent.ui.sandbox_display import SandboxStream
 
 
 class _FakeTty:
@@ -473,6 +471,29 @@ def test_concurrent_ptc_parent_routing_and_freeform_and_reconciliation() -> None
     assert cells["A"].calls[0].state == "completed"
 
 
+@pytest.mark.parametrize("name", ["web_search", "web_fetch"])
+@pytest.mark.parametrize(
+    "status,expected", [("cancelled", "cancelled"), ("incomplete", "failed"), ("failed", "failed")]
+)
+def test_hosted_web_call_keeps_terminal_outcome(name: str, status: str, expected: str) -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    display = LiveDisplay(store, reducer)
+    turn = reducer.begin_turn("browse")
+    payload = {
+        "tool_use_id": "web",
+        "tool_name": name,
+        "provider_hosted": True,
+        "presentation_family": "web_search" if name == "web_search" else "tool",
+    }
+    with display.streaming_assistant_message(name="dev") as handle:
+        handle.handle_tool_event("start", payload)
+        handle.handle_tool_event("stop", {**payload, "status": status})
+        handle.finalize("done")
+    (row,) = [item for item in turn.items if isinstance(item, ToolRowItem)]
+    assert row.tool_name == name and row.state == expected
+
+
 def test_stream_rollback_removes_only_this_attempt_across_channels_and_tools() -> None:
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
@@ -692,9 +713,7 @@ def test_incremental_sandbox_code_decoding_matches_full_buffer_across_splits() -
                 chunk = payload[pos : pos + step]
                 acc += chunk
                 cell = reducer.stream_sandbox_code_delta("call-eq", chunk, agent_name="dev")
-                expected = sanitize_display_text(
-                    _extract_streaming_code(acc), preserve_newlines=True
-                )
+                expected = sanitize_display_text(SandboxStream().feed(acc), preserve_newlines=True)
                 assert cell.code == expected, (
                     f"payload[{idx}] step={step} pos={pos}: {cell.code!r} != {expected!r}"
                 )

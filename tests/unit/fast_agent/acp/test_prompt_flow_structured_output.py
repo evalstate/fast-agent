@@ -36,7 +36,6 @@ from fast_agent.ui.prompt.resource_mentions import (
 
 if TYPE_CHECKING:
     from fast_agent.agents.tool_runner import ToolRunnerHooks
-    from fast_agent.core.exceptions import ProviderKeyError
     from fast_agent.core.fastagent import AgentInstance
     from fast_agent.interfaces import AgentProtocol
 
@@ -130,14 +129,13 @@ class FakePromptFlowHost(ACPPromptFlowHost):
         _ = session_id, agent, turn_start_index
         return None
 
-    def _build_auth_required_data(
-        self,
-        error: ProviderKeyError,
-        *,
-        agent: AgentProtocol | object | None = None,
-    ) -> dict[str, Any]:
-        _ = error, agent
-        return {}
+    async def _provider_auth_required(
+        self, agent_name: str | None, agent: object, *, rejected: bool
+    ) -> RequestError:
+        raise AssertionError("Unexpected provider authentication error")
+
+    async def _provider_prompt_succeeded(self, agent_name: str | None, agent: object) -> None:
+        pass
 
 
 class CapturingConnection:
@@ -159,6 +157,22 @@ class DummyStructuredStreamResult:
 
     def last_text(self) -> str:
         return '{"answer":"ok"}'
+
+
+@pytest.mark.asyncio
+async def test_unknown_agent_exception_does_not_cross_acp_boundary(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class BrokenAgent(EmptyStructuredAgent):
+        async def generate(self, *args: Any, **kwargs: Any) -> PromptMessageExtended:
+            raise RuntimeError("private-provider-response")
+
+    flow = ACPPromptFlow(FakePromptFlowHost(BrokenAgent()))
+    with pytest.raises(RequestError) as exc:
+        await flow.prompt_locked(prompt=[TextContentBlock(text="hello")], session_id="session-1")
+    assert exc.value.code == -32603
+    assert "private-provider-response" not in str(exc.value)
+    assert "private-provider-response" not in capsys.readouterr().err
 
 
 @pytest.mark.asyncio
@@ -213,7 +227,11 @@ async def test_pending_stream_updates_on_prompt_cancellation(
             send_started.set()
             try:
                 await release_send.wait()
-                events.append(update.content.text if stream == "text" else update.sessionUpdate)
+                events.append(
+                    update.content.text
+                    if stream == "text"
+                    else f"{update.sessionUpdate}:{update.status}"
+                )
             finally:
                 send_stopped.set()
 
@@ -270,7 +288,11 @@ async def test_pending_stream_updates_on_prompt_cancellation(
         await asyncio.wait_for(task, timeout=1.0)
 
     if not shutdown:
-        expected = ["thinking", "answer"] if stream == "text" else [stream]
+        expected = {
+            "text": ["thinking", "answer"],
+            "tool_call": ["tool_call:pending", "tool_call_update:failed"],
+            "tool_call_update": ["tool_call_update:None", "tool_call_update:failed"],
+        }[stream]
         assert events == [*expected, "cancelled"]
 
 

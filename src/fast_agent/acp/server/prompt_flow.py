@@ -24,11 +24,12 @@ from fast_agent.acp.server.common import (
     clear_current_task_cancellation_requests,
     map_llm_stop_reason_to_acp,
 )
+from fast_agent.acp.server.provider_auth import provider_prompt_error, provider_request_failed
 from fast_agent.agents.tool_runner import ToolRunnerHooks
-from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.integrations.herdr_lifecycle import herdr_working
 from fast_agent.interfaces import AgentProtocol, StreamingAgentProtocol, ToolRunnerHookCapable
+from fast_agent.llm.provider.error_utils import protect_provider_error_details
 from fast_agent.llm.repetition import prevent_repetition_replay
 from fast_agent.llm.structured_schema import validate_json_schema_definition
 from fast_agent.mcp.helpers.content_helpers import is_text_content
@@ -59,14 +60,6 @@ def _is_fatal_tool_error_text(response_text: str) -> bool:
         or response_text.startswith("Tool '")
         and " is not available" in response_text
     )
-
-
-async def _expand_tool_mentions(agent: object, message: PromptMessageExtended) -> None:
-    """Rewrite ``^tool:`` mentions and add their definitions when the agent uses PTC."""
-    try:
-        await expand_agent_tool_mentions(agent, message)
-    except ToolMentionError as exc:
-        raise RequestError.invalid_params({"reason": str(exc)}) from exc
 
 
 @dataclass(frozen=True)
@@ -150,12 +143,11 @@ class PromptFlowHost(Protocol):
         self, session_id: str, agent: Any, turn_start_index: int | None
     ) -> None: ...
 
-    def _build_auth_required_data(
-        self,
-        error: ProviderKeyError,
-        *,
-        agent: AgentProtocol | object | None = None,
-    ) -> dict[str, Any]: ...
+    async def _provider_auth_required(
+        self, agent_name: str | None, agent: object, *, rejected: bool
+    ) -> RequestError: ...
+
+    async def _provider_prompt_succeeded(self, agent_name: str | None, agent: object) -> None: ...
 
 
 class ACPPromptFlow:
@@ -182,6 +174,8 @@ class ACPPromptFlow:
     async def get_prompt_lock(self, session_id: str) -> asyncio.Lock:
         """Get/create the lock used to serialize prompts for a session."""
         async with self._host._session_lock:
+            if session_id not in self._host._live_sessions.sessions:
+                raise RequestError.session_not_found(session_id)
             prompt_locks = self._host._live_sessions.prompt_locks
             lock = prompt_locks.get(session_id)
             if lock is None:
@@ -232,14 +226,6 @@ class ACPPromptFlow:
 
             try:
                 turn = await self._prepare_prompt_turn(prompt, session_id)
-                if turn is None:
-                    logger.error(
-                        "ACP prompt error: session not found",
-                        name="acp_prompt_error",
-                        session_id=session_id,
-                    )
-                    return PromptResponse(stop_reason=REFUSAL)
-
                 if prompt and not turn.mcp_content_blocks:
                     logger.info(
                         "ACP prompt contained no assistant-visible content blocks",
@@ -307,17 +293,24 @@ class ACPPromptFlow:
         self,
         prompt: list[ACPContentBlock],
         session_id: str,
-    ) -> PromptTurn | None:
+    ) -> PromptTurn:
         async with self._host._session_lock:
             instance = self._host._live_sessions.sessions.get(session_id)
 
-        if not instance:
-            return None
+        if instance is None:
+            raise RequestError.session_not_found(session_id)
+
+        session_state = self._host._live_sessions.session_state.get(session_id)
+        if session_state is not None and session_state.session_manager is not None:
+            persisted = session_state.persisted_session
+            if persisted is None or not session_state.session_manager.owns_session(persisted):
+                # The live address pins this handle, not any later journal that
+                # happens to take its local name.
+                raise RequestError.session_not_found(session_id)
 
         processed_prompt = inline_resources_for_slash_command(prompt)
         mcp_content_blocks = convert_acp_prompt_to_mcp_content_blocks(processed_prompt)
         prompt_message = PromptMessageExtended(role="user", content=mcp_content_blocks)
-        session_state = self._host._live_sessions.session_state.get(session_id)
         current_agent_name = self._resolve_current_agent_name(session_state, instance)
         return PromptTurn(
             instance=instance,
@@ -394,41 +387,48 @@ class ACPPromptFlow:
             if turn.current_agent_name:
                 agent = turn.instance.agents[turn.current_agent_name]
                 active_agent = agent
-                await _expand_tool_mentions(agent, turn.prompt_message)
-                acp_stop_reason, status_line_meta = await self._send_prompt_to_agent(
-                    agent=agent,
-                    agent_name=turn.current_agent_name,
-                    agent_app=turn.instance.app,
-                    session_id=session_id,
-                    session_state=turn.session_state,
-                    prompt_message=turn.prompt_message,
-                    structured_output=structured_output,
-                )
+                await expand_agent_tool_mentions(agent, turn.prompt_message)
+                auth_log_policy = protect_provider_error_details.set(True)
+                try:
+                    acp_stop_reason, status_line_meta = await self._send_prompt_to_agent(
+                        agent=agent,
+                        agent_name=turn.current_agent_name,
+                        agent_app=turn.instance.app,
+                        session_id=session_id,
+                        session_state=turn.session_state,
+                        prompt_message=turn.prompt_message,
+                        structured_output=structured_output,
+                    )
+                finally:
+                    protect_provider_error_details.reset(auth_log_policy)
             else:
                 logger.error("No primary agent available")
-        except ProviderKeyError as e:
-            logger.info(
-                "ACP prompt requires provider authentication",
-                name="acp_prompt_auth_required",
-                session_id=session_id,
-                agent=turn.current_agent_name,
-                error=e.message,
-            )
-            raise RequestError.auth_required(
-                self._host._build_auth_required_data(e, agent=active_agent)
-            ) from e
         except Exception as e:
+            provider_failure = provider_prompt_error(e)
+            if provider_failure is not None:
+                status, needs_credentials = provider_failure
+                logger.info(
+                    "ACP prompt failed at provider",
+                    name="acp_prompt_provider_error",
+                    session_id=session_id,
+                    status=status,
+                    needs_credentials=needs_credentials,
+                )
+                if needs_credentials:
+                    raise await self._host._provider_auth_required(
+                        turn.current_agent_name, active_agent, rejected=status is not None
+                    ) from None
+                raise provider_request_failed(status) from None
             logger.error(
-                f"Error processing prompt: {e}",
+                "Error processing ACP prompt",
                 name="acp_prompt_error",
-                exc_info=True,
+                session_id=session_id,
+                error_type=type(e).__name__,
             )
-            import sys
-            import traceback
-
-            print(f"ERROR processing prompt: {e}", file=sys.stderr)
-            traceback.print_exc(file=sys.stderr)
-            raise
+            if isinstance(e, ToolMentionError):
+                raise RequestError.invalid_params({"reason": str(e)}) from None
+            # The SDK includes str(exc) in the reply for unhandled exceptions.
+            raise RequestError.internal_error() from None
 
         return PromptResponse(
             stop_reason=acp_stop_reason,
@@ -497,8 +497,12 @@ class ACPPromptFlow:
                 remove_listener=stream_context["remove_listener"],
             )
             manager = session_state.progress_manager if session_state else None
-            tool_updates = manager.pending_stream_updates() if manager else []
-            await self._drain_stream_updates([*stream_context["streaming_tasks"], *tool_updates])
+            streaming_tasks = list(stream_context["streaming_tasks"])
+            if manager is not None:
+                tool_updates = manager.pending_stream_updates()
+                streaming_tasks.extend(tool_updates)
+                streaming_tasks.append(asyncio.create_task(manager.finish_turn(tool_updates)))
+            await self._drain_stream_updates(streaming_tasks)
 
         await self._finalize_prompt_delivery(
             session_id=session_id,
@@ -508,6 +512,8 @@ class ACPPromptFlow:
             status_line_meta=status_line_meta,
         )
         agent_app.complete_user_turn(agent_name, user_turn_start)
+        if acp_stop_reason not in {REFUSAL, CANCELLED}:
+            await self._host._provider_prompt_succeeded(agent_name, agent)
         return acp_stop_reason, status_line_meta
 
     @staticmethod
@@ -619,12 +625,6 @@ class ACPPromptFlow:
         prompt_text: str,
         message_id: str | None,
     ) -> PromptResponse:
-        logger.info(
-            "Processing slash command",
-            name="acp_slash_command",
-            session_id=session_id,
-            prompt_text=prompt_text[:100],
-        )
         slash_handler.set_current_agent(current_agent_name or "default")
         command_name, arguments = slash_handler.parse_command(prompt_text)
         response_text = await slash_handler.execute_command(command_name, arguments)

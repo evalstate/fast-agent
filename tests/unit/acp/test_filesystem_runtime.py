@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -93,7 +94,7 @@ class _RecordingToolHandler:
         tool_use_id: str | None = None,
     ) -> str:
         self.starts.append((tool_name, server_name, arguments, tool_use_id))
-        return "tool-call-1"
+        return f"ensured-{tool_use_id}" if tool_use_id else "tool-call-1"
 
     async def on_tool_complete(
         self,
@@ -158,6 +159,34 @@ def _runtime(
         tool_handler=tool_handler,
         logger_instance=logger,
     )
+
+
+@pytest.mark.asyncio
+async def test_session_paths_reach_delegated_approval_and_rpc(tmp_path: Path) -> None:
+    connection = _RecordingConnection()
+    permission = _RecordingPermissionHandler()
+    permission.events = connection.events
+    runtime = ACPFilesystemRuntime(
+        connection,
+        "test-session",
+        "test",
+        permission_handler=permission,
+        session_cwd=str(tmp_path / "workspace"),
+    )
+    relative = {"path": "link/../marker.txt", "line": 1, "limit": 1}
+    absolute = {"path": str(tmp_path / "outside.txt"), "content": "new"}
+    resolved = str(tmp_path / "workspace" / "link" / ".." / "marker.txt")
+
+    assert not (await runtime.call_tool("read_text_file", relative)).is_error
+    assert not (await runtime.call_tool("write_text_file", absolute)).is_error
+    permission.allowed = False
+    assert (await runtime.call_tool("write_text_file", {"path": "denied", "content": ""})).is_error
+    assert connection.events == ["permission", "read", "permission", "read", "write", "permission"]
+    read, write, denied = (args for _, _, args, _ in permission.calls)
+    assert read is not None and write is not None and denied is not None
+    assert connection.reads[0]["path"] == read["path"] == resolved
+    assert connection.writes[0]["path"] == write["path"] == absolute["path"]
+    assert denied["path"] == str(tmp_path / "workspace" / "denied")
 
 
 @pytest.mark.asyncio
@@ -304,7 +333,7 @@ async def test_write_text_file_sends_diff_before_write_after_permission() -> Non
             {"path": "target.txt", "content_length": 3},
         )
     ]
-    assert tool_handler.starts == []
+    assert len(tool_handler.starts) == 1
     assert tool_handler.completions == [("ensured-tool-1", True, None, None)]
 
 

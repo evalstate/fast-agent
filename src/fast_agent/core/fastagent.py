@@ -77,7 +77,6 @@ if TYPE_CHECKING:
     from fast_agent.core.agent_card_types import AgentCardData
     from fast_agent.core.harness import AgentHarness
     from fast_agent.interfaces import AgentProtocol, ModelFactoryFunctionProtocol
-    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
     from fast_agent.session.hydrator import SessionHydrationPolicy
     from fast_agent.session.terminal_pointers import HcParentSessionTarget
     from fast_agent.tools.environment_registry import EnvironmentRegistry, EnvironmentSelection
@@ -152,14 +151,8 @@ class RuntimeCallbacks:
     detach_agent_tools_and_refresh: Callable[[str, Sequence[str]], Awaitable[list[str]]]
     attach_agent_tools_source: Callable[[str, Sequence[str]], Awaitable[list[str]]]
     detach_agent_tools_source: Callable[[str, Sequence[str]], Awaitable[list[str]]]
-    attach_mcp_server: Callable[
-        [str, str, MCPServerSettings | None, MCPAttachOptions | None],
-        Awaitable[MCPAttachResult],
-    ]
-    detach_mcp_server: Callable[[str, str], Awaitable[MCPDetachResult]]
-    list_attached_mcp_servers: Callable[[str], Awaitable[list[str]]]
-    list_configured_detached_mcp_servers: Callable[[str], Awaitable[list[str]]]
     dump_agent_card: Callable[[str], Awaitable[str]]
+    get_registry_version: Callable[[], int]
 
     def instance_factory(self) -> CallableAgentInstanceFactory:
         return CallableAgentInstanceFactory(
@@ -312,11 +305,6 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
             action="store_true",
             help="Disable progress display, tool and message logging for cleaner output",
         )
-        parser.add_argument(
-            "--tui",
-            action="store_true",
-            help="Use the legacy interactive TUI (removed in 0.12.0)",
-        )
         parser.add_argument("--version", action="store_true", help="Show version and exit")
         parser.add_argument(
             "--transport",
@@ -458,10 +446,8 @@ class FastAgent(AgentCardRuntimeMixin, ManagedRuntimeMixin, FastAgentRunMixin, D
         return instance_settings
 
     def _apply_constructor_config_overrides(self, settings: config.Settings) -> None:
-        if getattr(self.args, "tui", False) or getattr(self.args, "quiet", False):
-            settings.tui.live = False
-
-        if self._programmatic_quiet:
+        settings._quiet = bool(getattr(self.args, "quiet", False))
+        if settings._quiet:
             settings.logger.progress_display = False
             settings.logger.show_chat = False
             settings.logger.show_tools = False
@@ -1321,15 +1307,20 @@ class AgentInstance:
     app: AgentApp
     agents: dict[str, "AgentProtocol"]
     registry_version: int = 0
+    owned_shell_environment: ShellEnvironment | None = None
 
     async def shutdown(self) -> None:
-        for agent in self.agents.values():
-            try:
-                shutdown = getattr(agent, "shutdown", None)
-                if shutdown is None:
-                    continue
-                result = shutdown()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception:
-                block_fast_exit("agent.shutdown.failed")
+        try:
+            for agent in self.agents.values():
+                try:
+                    shutdown = getattr(agent, "shutdown", None)
+                    if shutdown is None:
+                        continue
+                    result = shutdown()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    block_fast_exit("agent.shutdown.failed")
+        finally:
+            if self.owned_shell_environment is not None:
+                await self.owned_shell_environment.close()

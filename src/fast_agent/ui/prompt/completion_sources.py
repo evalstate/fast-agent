@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -14,6 +15,7 @@ from fast_agent.commands.command_catalog import (
     get_command_spec,
 )
 from fast_agent.commands.mcp_command_intents import (
+    MCP_CONFIG_FLAGS,
     MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
 )
 from fast_agent.commands.session_export_help import build_session_export_action_detail
@@ -24,9 +26,10 @@ from fast_agent.commands.shared_command_intents import (
 )
 from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
-from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
+from fast_agent.mcp.connect_targets import connect_flag_name, mcp_connect_flag_descriptions
+from fast_agent.mcp.server_config import McpConfig
+from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.types.view_mode import VIEW_MODES
-from fast_agent.ui.prompt.command_help import HELP_TOPIC_DESCRIPTIONS
 from fast_agent.utils.commandline import join_commandline, split_commandline
 from fast_agent.utils.text import starts_with_casefold, strip_casefold
 
@@ -42,6 +45,7 @@ class Completion:
     start_position: int = 0
     display: str | None = None
     display_meta: str | None = None
+    compact_display: str = ""
 
     @property
     def display_text(self) -> str:
@@ -139,11 +143,6 @@ def _hint_completion(display: str, display_meta: str) -> Completion:
     network fetches). Selecting the hint is a no-op; its only purpose is
     to surface the signature and guidance in the completion menu.
 
-    Note: prompt-toolkit drops the completion menu when a single
-    completion would "do nothing" (buffer.completion_does_nothing). Callers
-    yielding hints for otherwise-empty argument slots should emit at least
-    two entries (see :func:`_signature_hints`) or pair a hint with real
-    completions.
     """
     return Completion(
         "",
@@ -154,11 +153,7 @@ def _hint_completion(display: str, display_meta: str) -> Completion:
 
 
 def _signature_hints(kind: str, *, empty_arg_list: bool = True) -> list[Completion]:
-    """Build several hint completions describing an argument signature.
-
-    Two or more entries are returned so the prompt-toolkit menu renders
-    them; a single no-op completion is culled by the buffer.
-    """
+    """Describe the choices for an argument slot, including an optional empty value."""
     hints = []
     if empty_arg_list:
         hints.append(
@@ -288,17 +283,27 @@ def _attached_mcp_servers_for_completion(completer: "AgentCompleter") -> list[st
     return []
 
 
-def _complete_attached_mcp_servers(completer: "AgentCompleter", partial: str) -> list[Completion]:
-    attached = _attached_mcp_servers_for_completion(completer)
+def _complete_mcp_connections(
+    completer: "AgentCompleter", partial: str, *, include_failed: bool = True
+) -> list[Completion]:
+    inventory = server_inventory_for(completer._current_agent_object())
+    if inventory is not None:
+        targets = [
+            (server.label, server.key, server.failure is not None)
+            for server in inventory.reconnectable
+            if include_failed or not server.failure
+        ]
+    else:
+        targets = [(name, name, False) for name in _attached_mcp_servers_for_completion(completer)]
     return [
         Completion(
-            server,
+            join_commandline([label], syntax="posix"),
             start_position=-len(partial),
-            display=server,
-            display_meta="attached mcp server",
+            display=label,
+            display_meta="connection failed" if failed else "attached mcp server",
         )
-        for server in attached
-        if starts_with_casefold(server, partial)
+        for label, key, failed in targets
+        if starts_with_casefold(label, partial) or starts_with_casefold(key, partial)
     ]
 
 
@@ -308,38 +313,55 @@ def _mcp_connect_completions(
     *,
     include_configured: bool = False,
 ) -> list[Completion]:
-    connect_context = completer._mcp_connect_context(remainder)
-
-    if connect_context.context in {"target", "new_token"} and connect_context.target_count == 0:
-        partial = connect_context.partial
+    state = completer._mcp_connect_context(remainder)
+    partial = state.partial
+    # These options define a new target instead of attaching a saved one.
+    ad_hoc = {"--name", "--auth", "--protocol"}
+    allow_saved = include_configured and not state.flags.intersection(ad_hoc)
+    if state.context in {"target", "new_token"} and not state.target_count:
         configured = (
-            list(completer._complete_configured_mcp_servers(partial)) if include_configured else []
+            list(completer._complete_configured_mcp_servers(partial)) if allow_saved else []
         )
-        # Live treats an empty insertion as a ghost hint, not a Tab candidate.
-        hint = completer._mcp_connect_target_hint(
-            "" if configured and completer.live_mode else partial
-        )
+        # Live hides a single exact match, but keeps a non-inserting next-step hint.
+        if len(configured) == 1 and configured[0].text == partial:
+            return [*configured, Completion("", display="Space for flags · Enter to connect")]
+        hint = completer._mcp_connect_target_hint("" if configured else partial)
         return [hint, *configured]
 
-    if connect_context.context == "new_token" and connect_context.target_count > 0:
-        return _mcp_connect_flag_completions("", start_position=0)
+    if state.context == "flag_value" and not partial:
+        hint = {
+            "--timeout": "Startup timeout in seconds, e.g. 30",
+            "--name": "Name for this connection",
+            "--auth": "Bearer token from an environment variable, e.g. ${TOKEN}",
+            "--protocol": "auto, modern or legacy",
+        }.get(state.value_flag or "")
+        return [Completion("", display=hint)] if hint else []
+    if not state.target_count or state.context not in {"new_token", "flag"}:
+        return []
 
-    if connect_context.context == "flag" and connect_context.target_count > 0:
-        return _mcp_connect_flag_completions(connect_context.partial)
-
-    return []
-
-
-def _mcp_connect_flag_completions(
-    partial: str,
-    *,
-    start_position: int | None = None,
-) -> list[Completion]:
-    return _flag_completions(
-        partial,
-        mcp_connect_flag_descriptions(),
-        start_position=start_position,
+    mode = (
+        completer._configured_mcp_auth_mode(state.first_target)
+        if allow_saved and state.target_count == 1
+        else None
     )
+    exclude = set(state.flags)
+    if mode is not None:
+        exclude.update(ad_hoc)
+        oauth = mode in {"auto", "headers_auto", "oauth"}
+    else:
+        oauth = state.first_target.lower().startswith(("http://", "https://"))
+        if not oauth:
+            exclude.add("--auth")
+    if not oauth or state.flags.intersection({"--oauth", "--no-oauth", "--auth"}):
+        exclude.update(("--oauth", "--no-oauth"))
+    if "--oauth" in state.flags:
+        exclude.add("--auth")
+    flags = {
+        flag: description
+        for flag, description in mcp_connect_flag_descriptions().items()
+        if connect_flag_name(flag) not in exclude
+    }
+    return _flag_completions(partial, flags)
 
 
 def _subcommand_completions(
@@ -502,16 +524,44 @@ def _history_command_completions(
     text: str,
     text_lower: str,
 ) -> list[Completion] | None:
+    if not text_lower.startswith("/history "):
+        return None
+
+    subcommands = dict(HISTORY_COMMAND_COMPLETION_DESCRIPTIONS)
+    manager = completer.session_manager
+    if manager is not None:
+        # The visible rows can include wakes or omit compacted turns. Only the
+        # pinned in-memory projection supplies rewind indices; never read disk on Tab.
+        session = manager.current_session
+        journal = session.journal if session is not None else None
+        agent = journal.view.agents.get(completer.current_agent or "") if journal else None
+        if text_lower.startswith("/history rewind "):
+            count = len(agent.turns()) if agent else 0
+            return _value_completions(
+                text[len("/history rewind ") :],
+                (str(n) for n in range(count, 0, -1)),
+                display_meta="Typed turn · /history to preview",
+            )
+        for prefix in ("/history branch show ", "/history branch switch "):
+            if text_lower.startswith(prefix):
+                return _value_completions(
+                    text[len(prefix) :], agent.tips if agent else (), display_meta="Saved branch"
+                )
+        if text_lower.startswith("/history branch "):
+            return _subcommand_completions(
+                text[len("/history branch ") :],
+                {"show": "Preview a branch", "switch": "Select a branch"},
+            )
+    else:
+        subcommands.pop("branch")
+        subcommands.pop("branches")
+
     for prefix, handler in _HISTORY_PREFIX_COMPLETION_HANDLERS:
         if text_lower.startswith(prefix):
             partial = text[len(prefix) :]
             return handler(completer, partial)
 
-    if not text_lower.startswith("/history "):
-        return None
-
     partial = text[len("/history ") :]
-    subcommands = dict(HISTORY_COMMAND_COMPLETION_DESCRIPTIONS)
     if not completer._current_agent_has_web_tools_enabled():
         subcommands.pop("webclear", None)
     return _subcommand_completions(partial, subcommands)
@@ -804,11 +854,7 @@ def _catalog_hint_action(
             results.extend(completer._complete_registry_paths(cur_tok))
             return results
         option_completions = _catalog_option_completions(command_name, action_name, argument)
-        if (
-            completer.live_mode
-            and command_name == "skills"
-            and action_name in ("available", "search")
-        ):
+        if command_name == "skills" and action_name in ("available", "search"):
             hidden_flags = {"--page", "--limit", "--compact", "--full"}
             option_completions = [
                 comp for comp in option_completions if comp.text not in hidden_flags
@@ -1211,6 +1257,29 @@ def _model_command_completions(
     )
 
 
+def _mcp_config_completions(completer: "AgentCompleter", partial: str) -> list[Completion]:
+    config = getattr(completer._current_agent_object(), "mcp_config", None)
+    if not isinstance(config, McpConfig):
+        return []
+    selector, space, flag = partial.rpartition(" ")
+    if space and (not flag or flag.startswith("-")):
+        try:
+            if len(split_commandline(selector, syntax="posix")) == 1:
+                return _flag_completions(flag, MCP_CONFIG_FLAGS)
+        except ValueError:
+            return []
+    return [
+        Completion(
+            join_commandline([server.label], syntax="posix"),
+            start_position=-len(partial),
+            display=server.label,
+            display_meta=completer._format_mcp_server_meta(server.description) or "No description",
+        )
+        for server in config.servers()
+        if starts_with_casefold(server.label, partial) or starts_with_casefold(server.key, partial)
+    ]
+
+
 def _mcp_cache_completions(completer: "AgentCompleter", remainder: str) -> list[Completion]:
     action, space, partial = remainder.partition(" ")
     if not space:
@@ -1230,7 +1299,7 @@ def _mcp_cache_completions(completer: "AgentCompleter", remainder: str) -> list[
             )
     elif action.casefold() not in ("refresh", "clear"):
         return []
-    return _complete_attached_mcp_servers(completer, partial)
+    return _complete_mcp_connections(completer, partial, include_failed=False)
 
 
 def _mcp_prefix_completion(
@@ -1239,10 +1308,14 @@ def _mcp_prefix_completion(
     text_lower: str,
 ) -> list[Completion] | None:
     for prefix, completion_fn in (
-        ("/mcp attach ", lambda owner, partial: owner._complete_configured_mcp_servers(partial)),
+        (
+            "/mcp attach ",
+            lambda owner, partial: owner._complete_configured_mcp_servers(partial, use_labels=True),
+        ),
         ("/mcp cache ", _mcp_cache_completions),
-        ("/mcp disconnect ", _complete_attached_mcp_servers),
-        ("/mcp reconnect ", _complete_attached_mcp_servers),
+        ("/mcp config ", _mcp_config_completions),
+        ("/mcp disconnect ", _complete_mcp_connections),
+        ("/mcp reconnect ", _complete_mcp_connections),
         ("/mcp connect ", _mcp_connect_completions),
         (
             "/connect ",
@@ -1266,11 +1339,9 @@ def _mcp_subcommand_completions(
     if not text_lower.startswith("/mcp "):
         return None
 
-    subcommands = (
-        {k: v for k, v in MCP_TOP_LEVEL_ACTION_DESCRIPTIONS.items() if k not in ("status", "list")}
-        if completer.live_mode
-        else MCP_TOP_LEVEL_ACTION_DESCRIPTIONS
-    )
+    subcommands = {
+        k: v for k, v in MCP_TOP_LEVEL_ACTION_DESCRIPTIONS.items() if k not in ("status", "list")
+    }
     _parts, _remainder, results, _needs_subcommand_only = _command_completion_context(
         completer,
         command_name="mcp",
@@ -1571,6 +1642,33 @@ def _tools_command_completions(
     return _subcommand_completions(partial, subcommands)
 
 
+def _helpers_command_completions(
+    completer: "AgentCompleter", text: str, text_lower: str
+) -> list[Completion] | None:
+    if not text_lower.startswith("/helpers "):
+        return None
+    tail = text[len("/helpers ") :].lstrip()
+    action, space, arguments = tail.partition(" ")
+    if not space:
+        return _subcommand_completions(action, _catalog_subcommands("helpers"))
+    action = action.casefold()
+    if action not in {"show", "diff", "log", "export"}:
+        return []
+    previous, _, partial = arguments.rpartition(" ")
+    if len(previous.split()) >= (2 if action == "diff" else 1):
+        return []
+    store = getattr(completer._current_agent_object(), "ptc_store", None)
+    if store is None:
+        return []
+    items = store.helpers.summaries()
+    counts = Counter(item.name for item in items)
+    choices = {
+        (item.ref if counts[item.name] > 1 or "@" in partial else item.name): item.signature
+        for item in items
+    }
+    return _subcommand_completions(partial, choices)
+
+
 def _help_command_completions(
     _completer: "AgentCompleter",
     text: str,
@@ -1579,7 +1677,7 @@ def _help_command_completions(
     if not text_lower.startswith("/help "):
         return None
     partial = text[len("/help ") :]
-    return _subcommand_completions(partial, HELP_TOPIC_DESCRIPTIONS)
+    return _subcommand_completions(partial, {"status": "Explain the interactive status bar"})
 
 
 def _process_command_completions(
@@ -1668,7 +1766,7 @@ def command_completions(
     text_lower: str,
 ) -> list[Completion] | None:
     """Return command-specific completions or ``None`` when unhandled."""
-    if text_lower.startswith("/view ") and completer.live_mode:
+    if text_lower.startswith("/view "):
         return _value_completions(text[len("/view ") :], VIEW_MODES, display_meta="View Mode")
 
     providers: tuple[
@@ -1679,6 +1777,7 @@ def command_completions(
         _image_gen_command_completions,
         _process_command_completions,
         _tools_command_completions,
+        _helpers_command_completions,
         _history_command_completions,
         _compact_command_completions,
         _warm_command_completions,

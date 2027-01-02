@@ -18,7 +18,7 @@ from pydantic_monty import NOT_HANDLED, MontyFileHandle
 from pydantic_monty.os_access import AbstractOS, OsFunction, StatResult, path_from_arg
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 MAX_BINARY_READ_BYTES = 512 * 1024
 MAX_TEXT_READ_BYTES = 4 * 1024 * 1024
@@ -43,7 +43,15 @@ _WRITE_OPERATIONS = frozenset(
 class SandboxFilesystem(AbstractOS):
     """Forward Monty's file callbacks to local Python, without caches or deferred writes."""
 
-    def __init__(self, *, read: bool, write: bool, environ: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        read: bool,
+        write: bool,
+        environ: dict[str, str] | None = None,
+        check_active: Callable[[], None] | None = None,
+    ) -> None:
+        self._check_active = check_active
         self._environ = dict(environ or {})
         if read:
             self._environ["HOME"] = Path.home().as_posix()  # os.path.expanduser("~")
@@ -80,6 +88,8 @@ class SandboxFilesystem(AbstractOS):
         async with self._lock:
             if self._closed:
                 raise asyncio.CancelledError
+            if self._check_active is not None:
+                self._check_active()
             task = asyncio.create_task(asyncio.to_thread(self.dispatch, name, args, kwargs))
             try:
                 return await asyncio.shield(task)

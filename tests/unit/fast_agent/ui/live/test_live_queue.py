@@ -31,6 +31,96 @@ PEER = '<hc from="peer">peer report</hc>'
 FALLBACK = "<hc>content that only looks like herdr</hc>"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "head",
+    [
+        QueuedInputMessage("c", "user", None, "/model"),
+        QueuedInputMessage("a", "user", None, "Look at ^picture.png"),
+        QueuedInputMessage("n", "user", None, "Later", new_turn_only=True),
+        QueuedInputMessage("p", "hc_peer", "peer", PEER),
+        QueuedInputMessage("w", "mcp_wake", None, "wake"),
+    ],
+)
+async def test_live_steering_waits_for_plain_text_at_queue_head(head: QueuedInputMessage) -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    draft = QueuedInputMessage("d", "user", None, "Go left")
+    reducer.enqueue_input(draft)
+    # Restoring an earlier draft must not let this steer skip the head.
+    reducer.insert_queued_input(0, head)
+    waiting = asyncio.create_task(reducer.reserve_steer())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    assert reducer.remove_queued_input(0) == head
+    message = await asyncio.wait_for(waiting, timeout=2)
+    assert message.text == "Go left"
+    assert not store.can_steer
+    assert store.queued_inputs == [draft]
+    assert reducer.remove_queued_input_by_id("d") is None
+    message.restore()
+    assert store.queued_inputs == [draft]
+    assert reducer.remove_queued_input_by_id("d") == draft
+
+
+@pytest.mark.asyncio
+async def test_queue_choice_survives_tool_results_and_later_toggles() -> None:
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    assert reducer.toggle_steering() is None
+    turn = reducer.begin_turn("Start", agent_name="coder")
+    turn.accepts_mid_turn_input = True
+    assert store.steering_choice == "steer"
+    reducer.enqueue_input(QueuedInputMessage("first", "user", None, "After the tool"))
+    reducer.toggle_steering()
+    assert store.steering_choice == "queue"
+    reducer.enqueue_input(QueuedInputMessage("next", "user", None, "After the turn"))
+
+    assert reducer.take_mid_turn_messages() == ["After the tool"]
+    assert reducer.take_mid_turn_messages() == []
+    # Dropping and restoring a queued draft must preserve its original policy.
+    saved = reducer.remove_queued_input(0)
+    assert saved is not None
+    reducer.toggle_steering()
+    assert store.steering_choice == "steer"
+    reducer.insert_queued_input(0, saved)
+    waiting = asyncio.create_task(reducer.reserve_steer())
+    try:
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        assert reducer.take_mid_turn_messages() == []
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+    reducer.end_turn()
+    assert reducer.pop_next_queued_text() == "After the turn"
+    assert not store.queued_inputs
+
+
+def test_removing_a_blocker_cannot_promote_a_followup_to_a_steer() -> None:
+    reducer = ActivityReducer(SessionActivityStore())
+    reducer.begin_turn("Start").accepts_mid_turn_input = True
+    reducer.enqueue_input(QueuedInputMessage("cmd", "user", None, "/model"))
+    assert reducer.store.steering_choice is None
+    reducer.enqueue_input(QueuedInputMessage("later", "user", None, "Later"))
+    reducer.remove_queued_input(0)
+    assert reducer.take_mid_turn_messages() == []
+    assert reducer.pop_next_queued_text() == "Later"
+    assert reducer.store.steering_choice == "steer"
+
+
+def test_unapplied_updates_do_not_steer_an_unrelated_followup() -> None:
+    reducer = ActivityReducer(SessionActivityStore())
+    reducer.begin_turn("Start").accepts_mid_turn_input = True
+    reducer.enqueue_input(QueuedInputMessage("a", "user", None, "First"))
+    reducer.enqueue_input(QueuedInputMessage("b", "user", None, "Second"))
+    reducer.end_turn()
+    assert reducer.pop_next_queued_text() == "First"
+    reducer.begin_turn("First").accepts_mid_turn_input = True
+    assert reducer.take_mid_turn_messages() == []
+    assert reducer.pop_next_queued_text() == "Second"
+
+
 def _fallback_wake() -> PromptMessageExtended:
     return PromptMessageExtended(role="user", content=[TextContent(type="text", text=FALLBACK)])
 

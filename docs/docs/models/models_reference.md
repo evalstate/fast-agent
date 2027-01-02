@@ -10,12 +10,12 @@ social:
 
 # Models Reference
 
-This page lists models that expose structured output, reasoning, text
-verbosity, tokenization modality support, and built-in Anthropic web tools
-(`web_search` / `web_fetch`) where available. Model names prefer aliases where
-available; otherwise the table shows the minimal model string (including
-provider prefix when required). The provider column reflects the default
-provider used by fast-agent (models may become available with multiple
-providers in the future).
+This table describes fast-agent's **catalog profiles**, not live availability.
+It includes older profiles that can still be used with custom endpoints even
+when a hosted route has been retired.
+
+The provider column shows which route the displayed name selects with the
+built-in presets. For `hf`, see [Hugging Face models and aliases](huggingface-models.md#model-aliases)
+to check the serving backend. Capabilities and limits can vary by backend.
 
 --8<-- "_generated/models_reference.md"

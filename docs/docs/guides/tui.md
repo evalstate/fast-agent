@@ -9,24 +9,40 @@ social:
 
 # Using the TUI
 
+Run `fast-agent go` in a terminal. It opens **Live fullscreen** by default. If you haven't
+set a model, the [model picker](../models/index.md#selecting-a-model) opens first.
+At an empty prompt, press **?** for shortcuts or **/** to browse commands.
+
+## Find the right screen
+
+| I want to… | Start here |
+| --- | --- |
+| Pick a model before chatting | Run [`fast-agent go --model`](../models/index.md#selecting-a-model). Type to search, **Tab** to browse tabs, **Enter** to choose. **Ctrl+O** opens saved sessions here. |
+| Switch models or mention one | **Ctrl+x** then **m** opens `/model switch` for a fresh conversation. **Ctrl+x** then **i** [inserts a name](../ref/terminal.md#mention-a-model-without-switching-chats) into your draft. |
+| Change a model's defaults | Press **F3** in the [model picker](../models/index.md#customise-and-save-a-model). Use `/model references` to see [which model a name points to](../models/index.md#set-a-model-reference). |
+| Review a tool or answer a question | Check the request at the top and the choices at the bottom. In a [form](../mcp/elicitations.md#form-controls), use **Tab** between fields, **Ctrl+S** to submit or **Esc** to cancel. |
+| See more or less detail | Press **F3** in chat or [expand a single tool call](#inspect-an-mcp-call). |
+| Check what this run saves | Press **F5** and look under [Runtime](#check-what-this-run-saves). |
+| Keep output in terminal history | On POSIX, **Ctrl+O** in chat switches to [scrollback](#choose-a-terminal-view). |
+
 ## Choose a terminal view
 
-`fast-agent go` starts in **Live fullscreen** with **Clean** View Mode on
-supported terminals. Press **F3** to cycle **Clean → Compact → Standard →
-Detailed**, or **Shift+F3** to cycle backwards. Use `/view standard` to select
-a mode directly. You can also [expand a single tool call](#inspect-an-mcp-call)
-without leaving Clean.
+**Fullscreen** keeps the transcript, prompt and inspector in one screen.
+**Scrollback** keeps output in your terminal history and supports native
+selection. On POSIX terminals, switch between them with **Ctrl+O** or
+start in scrollback with `fast-agent go --live-mode scrollback`. Windows
+uses fullscreen.
 
-- **Scrollback** keeps output in your terminal history. Switch with **Ctrl+O**
-  or start with `fast-agent go --live-mode scrollback`.
-- **Classic** is available with `fast-agent go --tui` [until 0.12.0](migrating-to-0-11.md).
-
-fast-agent waits for MCP startup and tool discovery to finish before sending
-your first message to the model.
+Both layouts start in **Clean** View Mode by default. Press **F3** to cycle
+**Clean → Compact → Standard → Detailed**, or **Shift+F3** to cycle backwards.
+Use `/view standard` to select a mode directly. See [Terminal display settings](../ref/config_file.md#terminal-display-settings)
+to change either default.
 
 ## Prompt shortcuts
 
-Press **?** at an empty prompt for shortcut hints. Press **Esc** to return.
+Press **?** at an empty prompt or **Ctrl+x** then **?** while drafting.
+Press **Esc** to return. In a picker or form, follow the keys at the bottom
+of that screen.
 
 ![Live shortcuts showing the View Mode, the current send key and navigation keys](../assets/tui/composer-shortcuts.png)
 
@@ -50,6 +66,25 @@ Type `^` to attach a file or insert a reference:
   your prompt. To change the model you're chatting with, use `/model switch` instead.
 - Inside Herdr, `^h:review` finds [live terminals](../ref/terminal.md#mention-or-visit-a-herdr-terminal).
   **Tab** inserts an address, **Ctrl+P** peeks and **Ctrl+G** goes to the terminal.
+
+## Steer this turn or queue the next one
+
+While the agent is working, press **Alt+S** (or **Ctrl+X**, then **A**) to
+switch how Live sends plain text. The prompt shows your choice in both layouts.
+It doesn't switch when the agent goes from reasoning to running a tool.
+
+| Prompt | When the agent gets your message | Example |
+| --- | --- | --- |
+| `type to steer…` (default) | In the current turn, immediately when supported or after the next tool results. | “Use SQLite instead.” |
+| `type to queue…` | In a new turn, after the current one finishes. | “Then update the README.” |
+
+You can switch while drafting. Live remembers the setting for this session
+and records it when you send. Changing it later won't redirect earlier messages.
+If the agent finishes before it can take a steer, the message starts a new turn.
+
+Messages keep their order. If a command, attachment or other input waiting for
+a new turn is ahead of you, the prompt shows only `type to queue…`. Use
+**Alt+Q** or `/queue` to review waiting messages.
 
 ## Navigate history
 
@@ -91,6 +126,21 @@ Cast asset:
 To inspect what the agent did instead, use **Shift+↑** to
 [move into the transcript](#inspect-an-mcp-call).
 
+## Check what this run saves
+
+Press **F5** and look under **Capabilities → Runtime**. **Session history**
+reports the session actually attached: **Journal v9** or
+**Not saved**. Select the row to see details such as the session's storage path.
+
+**ATIF v2** reports whether this run is recording a live trace, where it will
+write the output, and whether tool error output is included. It's separate
+from resumable [session history](sessions.md).
+
+Both rows are read-only. To change these choices, start a new run. Use
+`--atif2 PATH` to [record a trace](atif.md), or add `--atif2-with-session` to
+record a trace and save resumable history together. To start without saving a
+session, use `--no-home` or record with `--atif2 PATH` alone.
+
 ## Slash commands
 
 Type `/` to see commands, then keep typing to filter. Use **↑** and **↓** to
@@ -104,12 +154,16 @@ choose a match and **Tab** to complete it.
 | `/mcp` | Check connections or [connect a server](#inspect-an-mcp-call). |
 | `/tools` | Inspect a tool or [add its definition to a prompt](#choose-tools-for-a-prompt). |
 | `/skills` | Browse [skills](skills.md) available to your agent. |
+| `/history` | [Review retained inputs, rewind or switch branches](sessions.md#rewind-and-switch). |
 | `/history review` | Read the last turn, including output shortened in the transcript. |
 | `/copy` | Copy the latest response or code. |
 | `/image-gen` | [Choose an image model](#generate-an-image-with-image-gen) or turn image tools on and off. |
 | `/help` | Show command help. |
 
 ## Inspect an MCP call
+
+fast-agent waits for MCP startup and tool discovery to finish before sending
+your first message. Use `/mcp` to check which servers are connected.
 
 To see how the model finds and calls a Hugging Face tool, start a session with
 [programmatic tool calling](ptc.md)

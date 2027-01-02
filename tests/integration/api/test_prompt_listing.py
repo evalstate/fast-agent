@@ -4,7 +4,9 @@ Test the prompt listing and selection functionality directly.
 
 import pytest
 
-from fast_agent.ui.interactive_prompt import InteractivePrompt
+from fast_agent.commands.context import CommandContext
+from fast_agent.commands.handlers.prompts import _get_all_prompts
+from fast_agent.ui.live.command_io import LiveCommandIO
 
 
 @pytest.mark.integration
@@ -18,12 +20,11 @@ async def test_multi_agent_prompt_listing(fast_agent):
     @fast.agent(name="agent3")
     async def agent_function():
         async with fast.run() as agent:
-            # Create instance of InteractivePrompt
-            prompt_ui = InteractivePrompt()
+            ctx = CommandContext(agent, "agent1", LiveCommandIO())
 
             # Test listing prompts for each agent separately
             # Agent1 should have prompts from "prompts" server (playback.md -> playback)
-            agent1_prompts = await prompt_ui._get_all_prompts(agent, "agent1")
+            agent1_prompts = await _get_all_prompts(ctx, "agent1")
             assert len(agent1_prompts) == 1
             assert agent1_prompts[0]["server"] == "prompts"
             assert agent1_prompts[0]["name"] == "playback"
@@ -31,7 +32,7 @@ async def test_multi_agent_prompt_listing(fast_agent):
             assert agent1_prompts[0]["arg_count"] == 0
 
             # Agent2 should have prompts from "prompts2" server (prompt.txt -> prompt)
-            agent2_prompts = await prompt_ui._get_all_prompts(agent, "agent2")
+            agent2_prompts = await _get_all_prompts(ctx, "agent2")
             assert len(agent2_prompts) == 1
             assert agent2_prompts[0]["server"] == "prompts2"
             assert agent2_prompts[0]["name"] == "prompt"
@@ -39,7 +40,7 @@ async def test_multi_agent_prompt_listing(fast_agent):
             assert agent2_prompts[0]["arg_count"] == 0
 
             # Agent3 should have no prompts (no servers configured)
-            agent3_prompts = await prompt_ui._get_all_prompts(agent, "agent3")
+            agent3_prompts = await _get_all_prompts(ctx, "agent3")
             assert len(agent3_prompts) == 0
 
     await agent_function()

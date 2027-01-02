@@ -59,7 +59,7 @@ class _FakeShellEnvironment:
 
 
 @pytest.mark.asyncio
-async def test_run_lifecycle_enter_performs_shared_setup_in_order(
+async def test_run_lifecycle_applies_loaded_skills_and_validates_before_startup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fast = FastAgent("test", parse_cli_args=False)
@@ -77,7 +77,8 @@ async def test_run_lifecycle_enter_performs_shared_setup_in_order(
             calls.append("app_exit")
 
     def prepare_settings(*, model_override: str | None = None, force_headless: bool = False):
-        calls.append(f"settings:{model_override}:{force_headless}")
+        assert model_override == "sonnet"
+        assert force_headless is True
         return RunSettings(
             quiet_mode=True,
             cli_model_override=model_override,
@@ -88,15 +89,17 @@ async def test_run_lifecycle_enter_performs_shared_setup_in_order(
             reload_enabled=False,
         )
 
+    skill = object()
+
     def load_skills() -> list[object]:
         calls.append("load_skills")
-        return []
+        return [skill]
 
     def before_apply() -> None:
         calls.append("before_apply")
 
     def apply_skills(default_skills: list[object]) -> None:
-        assert default_skills == []
+        assert default_skills == [skill]
         calls.append("apply_skills")
 
     def quiet_mode() -> None:
@@ -132,20 +135,15 @@ async def test_run_lifecycle_enter_performs_shared_setup_in_order(
         force_headless=True,
         before_apply_skills=before_apply,
     )
-    await lifecycle.exit(state, None, {}, had_error=False)
+    assert state.settings.cli_model_override == "sonnet"
+    assert calls.index("initialize") < calls.index("app_enter")
+    assert calls.index("load_skills") < calls.index("before_apply") < calls.index("apply_skills")
+    assert calls.index("apply_skills") < calls.index("validate") < calls.index("runtime")
+    assert calls.count("quiet") == 1
+    assert "app_exit" not in calls
 
-    assert calls == [
-        "initialize",
-        "settings:sonnet:True",
-        "app_enter",
-        "load_skills",
-        "before_apply",
-        "apply_skills",
-        "quiet",
-        "validate",
-        "runtime",
-        "app_exit",
-    ]
+    await lifecycle.exit(state, None, {}, had_error=False)
+    assert calls.count("app_exit") == 1
 
 
 @pytest.mark.asyncio

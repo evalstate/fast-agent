@@ -4,11 +4,7 @@ from __future__ import annotations
 
 from importlib.util import find_spec
 
-PRIVACY_EXTRA_REQUIREMENTS = {
-    "onnxruntime": "onnxruntime",
-    "tokenizers": "tokenizers",
-    "numpy": "numpy",
-}
+PRIVACY_EXTRA_REQUIREMENTS = ("onnxruntime", "numpy")
 
 PRIVACY_EXTRA_INSTALL_MESSAGE = (
     'Install fast-agent with the privacy extra, "fast-agent-mcp[privacy]", '
@@ -19,11 +15,7 @@ PRIVACY_EXTRA_INSTALL_MESSAGE = (
 def missing_privacy_dependencies() -> list[str]:
     """Return package names missing for privacy-filter inference."""
 
-    return [
-        package
-        for module, package in PRIVACY_EXTRA_REQUIREMENTS.items()
-        if find_spec(module) is None
-    ]
+    return [name for name in PRIVACY_EXTRA_REQUIREMENTS if find_spec(name) is None]
 
 
 def format_missing_privacy_dependencies(packages: list[str]) -> str:

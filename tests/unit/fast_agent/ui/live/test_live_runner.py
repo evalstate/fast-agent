@@ -60,8 +60,195 @@ def _make_fake_agent(name: str = "coder") -> Any:
     return agent
 
 
-def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
-    # A fresh interpreter makes this independent of other tests importing classic UI.
+@pytest.mark.asyncio
+async def test_plain_session_prints_each_reply_and_recovers_after_error(
+    monkeypatch, capsys
+) -> None:
+    from fast_agent.ui.live.runner import run_live_interactive
+    from fast_agent.ui.progress.display import RichProgressDisplay
+
+    progress = RichProgressDisplay()
+    progress.stop()
+    monkeypatch.setattr("fast_agent.ui.live.runner.progress_display", progress)
+    agent = _make_fake_agent()
+    original_display = agent.display
+    provider = SimpleNamespace(registered_agents=lambda: {"coder": agent}, _agent=lambda n: agent)
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO("fail\nexample\nsecond\nsecond\n/exit\nignored\n")
+    )
+
+    async def send(message: str, name: str) -> str:
+        assert name == "coder"
+        assert agent.display is original_display
+        if message == "fail":
+            raise RuntimeError("provider unavailable")
+        if message == "example":
+            return "▲ **System Error:** sample text"
+        return f"received {message}"
+
+    result = await run_live_interactive(
+        prompt_provider=provider,
+        send_func=send,
+        default_agent="coder",
+        available_agents=["coder"],
+        plain=True,
+        default_prompt="first",
+    )
+    output = capsys.readouterr()
+    assert result == "received second"
+    assert (
+        output.out
+        == "received first\n▲ **System Error:** sample text\nreceived second\nreceived second\n"
+    )
+    assert output.err == "provider unavailable\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("line", "target"),
+    [("Summarize this\n", "coder"), ("@other Summarize this\n", "other"), ("", None)],
+    ids=["prompt", "switch-and-prompt", "eof"],
+)
+async def test_plain_wake_keeps_pending_read_and_attachments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, line: str, target: str | None
+) -> None:
+    from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.ui.live import plain, runner
+    from tests.unit.fast_agent.mcp.test_background_wake import _FakeWakeSource
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "document.txt").write_text("staged data", encoding="utf-8")
+    agent = _make_fake_agent()
+    agent.background_wake = BackgroundWake()
+    source = _FakeWakeSource("event", "test")
+    agent.background_wake.register_source(source)
+    agents = {"coder": agent, "other": _make_fake_agent("other")}
+    provider = SimpleNamespace(registered_agents=lambda: agents, _agent=agents.get)
+    wake = Prompt.user("wake up")
+    sending = asyncio.Event()
+    sent = []
+    reads = 0
+
+    async def read() -> str:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            return ""
+        source.trigger(wake)
+        await sending.wait()
+        return line
+
+    async def send(message: Any, name: str) -> str:
+        sent.append((name, message))
+        sending.set()
+        await asyncio.sleep(0)  # Let the pending read finish during the wake turn.
+        return "ok"
+
+    monkeypatch.setattr(plain, "_read_plain_line", read)
+    async with asyncio.timeout(3):
+        await runner.run_live_interactive(
+            prompt_provider=provider,
+            send_func=send,
+            default_agent="coder",
+            default_prompt="/attach document.txt",
+            available_agents=list(agents),
+            plain=True,
+        )
+
+    assert sent[0] == ("coder", wake)
+    assert reads == len(sent) == (2 if target else 1)
+    if target:
+        assert sent[1][0] == target
+        text, attachment = sent[1][1].content
+        assert text.text == "Summarize this"
+        assert attachment.resource.text == "staged data"
+    assert agent.background_wake.consecutive_wakes == (0 if target == "coder" else 1)
+
+
+@pytest.mark.asyncio
+async def test_plain_interrupt_reuses_blocking_pipe_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from fast_agent.ui.live.runner import run_live_interactive
+
+    agent = _make_fake_agent()
+    provider = SimpleNamespace(registered_agents=lambda: {"coder": agent}, _agent=lambda n: agent)
+    loop = asyncio.get_running_loop()
+    blocked = asyncio.Event()
+    resume = threading.Event()
+    sent = []
+
+    class Pipe(io.StringIO):
+        def readline(self, size: int = -1) -> str:
+            value = super().readline(size)
+            loop.call_soon_threadsafe(blocked.set)
+            resume.wait(timeout=3)
+            return value
+
+    monkeypatch.setattr(sys, "stdin", Pipe("next line\n"))
+
+    async def send(message: str, name: str) -> str:
+        sent.append(message)
+        return "ok"
+
+    async def run() -> str:
+        return await run_live_interactive(
+            prompt_provider=provider,
+            send_func=send,
+            default_agent="coder",
+            available_agents=["coder"],
+            plain=True,
+        )
+
+    # The CLI restarts the session on the same task after a single Ctrl+C.
+    async def restart() -> None:
+        try:
+            await run()
+        except asyncio.CancelledError:
+            resume.set()
+            await run()
+
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(restart())
+        await blocked.wait()
+        task.cancel()
+        await task
+    assert sent == ["next line"]
+
+
+@pytest.mark.asyncio
+async def test_plain_startup_warnings_precede_input_and_survive_eof(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    from fast_agent.ui import startup_notices
+    from fast_agent.ui.live.runner import run_live_interactive
+
+    monkeypatch.setattr(startup_notices, "_startup_notices", [])
+    startup_notices.queue_startup_notice("ordinary startup info")
+    startup_notices.queue_startup_warning("Missing directory:\n - [literal]path")
+    agent = _make_fake_agent()
+    agent.warnings = ["[yellow]Agent warning[/yellow]"]
+    provider = SimpleNamespace(registered_agents=lambda: {"coder": agent}, _agent=lambda n: agent)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+
+    async def unexpected_send(message: Any, name: str) -> str:
+        pytest.fail("Unexpected turn at EOF")
+
+    await run_live_interactive(
+        prompt_provider=provider,
+        send_func=unexpected_send,
+        default_agent="coder",
+        available_agents=["coder"],
+        plain=True,
+    )
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == "Missing directory:\n - [literal]path\nAgent warning\n"
+
+
+def test_scrollback_completions_do_not_load_prompt_toolkit() -> None:
+    # A fresh interpreter makes this independent of other tests importing standalone pickers.
     script = dedent("""\
         import asyncio
         import io
@@ -76,7 +263,6 @@ def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
         from fast_agent.ui.prompt.completion_adapter import CompletionQuery
 
         async def exit_stream(self):
-            assert "fast_agent.ui.enhanced_prompt" not in sys.modules
             commands, _ = self._completion_adapter.query(CompletionQuery("/hel"))
             assert any(c.text == "/help " and c.start == 0 and c.end == 4 for c in commands)
             mentions, _ = self._completion_adapter.query(CompletionQuery("send @te"))
@@ -90,7 +276,9 @@ def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
         tty = io.StringIO()
         tty.isatty = lambda: True
         session = SimpleNamespace(
-            session_id="test-session", has_persisted_content=lambda: True
+            session_id="test-session",
+            snapshot=SimpleNamespace(schema_version=9, metadata=SimpleNamespace(title=None)),
+            has_persisted_content=lambda: True,
         )
         with (
             patch.object(sys, "stdout", tty),
@@ -108,10 +296,7 @@ def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
                 settings=Settings(_env_file=None),
             ))
 
-        assert "fast_agent.ui.interactive_prompt" not in sys.modules
-        assert "fast_agent.ui.prompt.input" not in sys.modules
         assert "prompt_toolkit" not in sys.modules
-        assert "fast_agent.ui.enhanced_prompt" not in sys.modules
         assert "Ctrl+D received; exiting fast-agent session." in tty.getvalue()
         assert "fast-agent --resume test-session" in tty.getvalue()
         """)
@@ -122,13 +307,11 @@ def test_scrollback_session_does_not_load_classic_prompt_ui() -> None:
 
 
 def test_live_startup_drains_notices_queued_by_cli(monkeypatch: pytest.MonkeyPatch) -> None:
-    from fast_agent.ui import enhanced_prompt
-    from fast_agent.ui.prompt import input as prompt_input
+    from fast_agent.ui import startup_notices
 
-    monkeypatch.setattr(enhanced_prompt, "_startup_notices", [])
-    monkeypatch.setattr(prompt_input, "_startup_notices", [])
-    enhanced_prompt.queue_startup_notice("[cyan]Restored session[/cyan]")
-    enhanced_prompt.queue_startup_notice(
+    monkeypatch.setattr(startup_notices, "_startup_notices", [])
+    startup_notices.queue_startup_notice("[cyan]Restored session[/cyan]")
+    startup_notices.queue_startup_notice(
         "fast-agent 1.2.3 is available (uv tool upgrade fast-agent)"
     )
     store = SessionActivityStore()
@@ -142,7 +325,50 @@ def test_live_startup_drains_notices_queued_by_cli(monkeypatch: pytest.MonkeyPat
     assert len(store.pre_turn_notices) == 1
     assert store.pre_turn_notices[0].message == "Restored session"
     assert store.pre_turn_notices[0].count == 1
-    assert enhanced_prompt._startup_notices == prompt_input._startup_notices == []
+    assert startup_notices._startup_notices == []
+
+
+@pytest.mark.asyncio
+async def test_styled_startup_line_matches_command_output_without_dismissing_splash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rich.text import Text
+
+    from fast_agent.commands.results import CommandMessage
+    from fast_agent.ui import startup_notices
+    from fast_agent.ui.live.command_io import LiveCommandIO
+    from fast_agent.ui.live.renderers import render_item_parts
+    from fast_agent.ui.live.widgets import ChromeStatic, PayloadStatic
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    summary = Text.assemble("clocks", (" connected · ", "dim"), ("38", "bold bright_cyan"))
+    monkeypatch.setattr(startup_notices, "_startup_notices", [summary])
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    _drain_queued_startup_notices(reducer)
+    assert store.show_startup_screen
+    [notice] = store.pre_turn_notices
+
+    app = WorkbenchApp(store=store, reducer=reducer)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        banner = app.query_one("#startup-screen")
+        header = app.query_one("#whisper-header", ChromeStatic)
+        assert header.content_region.x == 0
+        assert header.region.y == banner.region.bottom + 1
+
+        await LiveCommandIO(store=store, reducer=reducer).emit(CommandMessage(text=summary))
+        await pilot.pause()
+        assert not app.query("#startup-screen")
+        command_body = app.query_one("#prose-segments PayloadStatic", PayloadStatic)
+        assert header.content_region.x == command_body.content_region.x == 0
+        assert header.render() == command_body.render()
+
+    [command] = store.turns[-1].items
+    [expected] = render_item_parts(command, cols=80)
+    [scrollback] = render_item_parts(notice, cols=80)
+    assert scrollback.text == expected.text
+    assert scrollback.text.plain == summary.plain
 
 
 def test_attach_and_restore_displays_covers_agent_and_llm() -> None:
@@ -376,6 +602,56 @@ async def test_stream_mode_runner_executes_ptc_and_elicitation_end_to_end(
 
 
 @pytest.mark.asyncio
+async def test_native_worker_owner_follows_the_turn_not_the_agent_picker(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from fast_agent.integrations import hc_usage
+    from fast_agent.session.session_manager import SessionManager
+    from fast_agent.ui.live import runner
+
+    tty = io.StringIO()
+    monkeypatch.setattr(tty, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdout", tty)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("HC_TERMINAL_ID", "t1")
+    manager = SessionManager(
+        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+    )
+    session = manager.create_session()
+    agents = {name: _make_fake_agent(name) for name in ("coder", "reviewer")}
+    provider = SimpleNamespace(registered_agents=lambda: agents, _agent=agents.get)
+    get_owner = asyncio.get_running_loop().create_future()
+
+    async def monitor(owner, *args, **kwargs):
+        get_owner.set_result(owner)
+
+    async def drive(*, controller, **kwargs):
+        owner = await asyncio.wait_for(get_owner, timeout=2)
+        controller.reducer.begin_turn("delegate", agent_name="coder")
+        controller.set_active_agent("reviewer")
+        assert owner() == (session.directory, "coder")
+        controller.reducer.end_turn()
+        assert owner() == (session.directory, "reviewer")
+        return runner.HostHandoff(reason="ctrl_d")
+
+    monkeypatch.setattr(hc_usage, "monitor_native_usage", monitor)
+    monkeypatch.setattr(runner, "_run_stream_mode", drive)
+    try:
+        await runner.run_live_interactive(
+            prompt_provider=provider,
+            send_func=AsyncMock(),
+            default_agent="coder",
+            available_agents=list(agents),
+            session_manager=manager,
+            live_mode="scrollback",
+        )
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario", ["normal", "empty", "cleared", "hangup", "scrollback", "round_trip"]
 )
@@ -404,7 +680,7 @@ async def test_only_unseen_fullscreen_reply_survives_exit(
         if scenario == "empty" or app.controller.last_response:
             return "ctrl_d"
         for prompt in ("first", "second"):
-            await app.controller.execute_turn(prompt, mode="fullscreen", command_io=app.command_io)
+            await app.controller.execute_turn(prompt, command_io=app.command_io)
         assert not output.getvalue()
         if scenario == "cleared":
             app.reducer.clear_transcript()
@@ -816,13 +1092,38 @@ async def test_ctrl_o_mid_turn_handoff_preserves_inflight_turn_both_ways(
 
 
 @pytest.mark.asyncio
+async def test_live_status_displays_a_short_session_id() -> None:
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+
+    store = SessionActivityStore()
+    session_id = "fb12ac5f000000000000000000000000"
+    store.world.session_id = session_id
+    emitted = []
+    io = LiveCommandIO(emit_callback=emitted.append, store=store)
+
+    result = await dispatch_live_slash_command(
+        "/status",
+        prompt_provider=None,
+        current_agent="coder",
+        available_agents=["coder"],
+        io=io,
+        store=store,
+    )
+    assert result.handled
+    assert "**Session**: `jfb12ac`" in emitted[-1].text
+    assert session_id not in emitted[-1].text
+    assert store.world.session_id == session_id
+
+
+@pytest.mark.asyncio
 async def test_live_shell_command_contracts_active_turn_remote_and_headless_fallback() -> None:
     """Verify `!` / `!!` / `!!!` contracts across active-turn guard, remote runtime, and headless fallback."""
     from fast_agent.tools.execution_environment import ShellExecutionResult
     from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
 
     store = SessionActivityStore()
-    io = LiveCommandIO(store=store, agent_name="coder")
+    emitted = []
+    io = LiveCommandIO(emit_callback=emitted.append, store=store, agent_name="coder")
 
     # 1. Active turn guard refuses mid-turn shell execution
     res_active = await dispatch_live_slash_command(
@@ -835,7 +1136,7 @@ async def test_live_shell_command_contracts_active_turn_remote_and_headless_fall
         is_turn_active=True,
     )
     assert res_active.handled is True
-    assert "Wait for the active turn" in io.emitted_messages[-1].text
+    assert "Wait for the active turn" in emitted[-1].text
 
     # 2. Headless bare `!` warns cleanly without touching /dev/tty
     res_bare = await dispatch_live_slash_command(
@@ -847,7 +1148,7 @@ async def test_live_shell_command_contracts_active_turn_remote_and_headless_fall
         store=store,
     )
     assert res_bare.handled is True
-    assert "attached TTY" in io.emitted_messages[-1].text
+    assert "attached TTY" in emitted[-1].text
 
     # 3. Headless `!!!echo` captures output into prompt draft
     res_prefill = await dispatch_live_slash_command(
@@ -882,8 +1183,8 @@ async def test_live_shell_command_contracts_active_turn_remote_and_headless_fall
         io=io,
         store=store,
     )
-    assert "sandbox-ctr" in io.emitted_messages[-1].text
-    assert "!!" in io.emitted_messages[-1].text
+    assert "sandbox-ctr" in emitted[-1].text
+    assert "!!" in emitted[-1].text
 
     await dispatch_live_slash_command(
         "!uname -s",
@@ -894,7 +1195,7 @@ async def test_live_shell_command_contracts_active_turn_remote_and_headless_fall
         store=store,
     )
     assert remote_calls == ["uname -s"]
-    assert "from-container" in io.emitted_messages[-1].text
+    assert "from-container" in emitted[-1].text
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX PTY required")
@@ -1047,11 +1348,11 @@ def test_live_pty_interactive_subshell_and_fullscreen_app_in_stream_and_workbenc
         "    sess_ref = [None]\n"
         "    async def _run_shell(payload):\n"
         "        return await sess_ref[0].run_interactive_shell(payload)\n"
-        "    io = LiveCommandIO(store=store, interactive_shell_callback=_run_shell, agent_name='main')\n"
+        "    io = LiveCommandIO(live_mode='scrollback', store=store, interactive_shell_callback=_run_shell, agent_name='main')\n"
         "    async def _submit(raw):\n"
         "        out = await dispatch_live_slash_command(\n"
         "            raw.strip(), prompt_provider=None, current_agent='main',\n"
-        "            available_agents=['main'], io=io, store=store, reducer=reducer, mode='stream',\n"
+        "            available_agents=['main'], io=io, store=store, reducer=reducer,\n"
         "        )\n"
         "        if out.buffer_prefill is not None:\n"
         "            sess_ref[0].set_buffer(out.buffer_prefill)\n"

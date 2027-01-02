@@ -59,16 +59,18 @@ from fast_agent.llm.usage_tracking import (
 from fast_agent.mcp.helpers.content_helpers import get_text, text_content
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult
 from fast_agent.mcp.prompt import Prompt
+from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.session import (
     Session,
     SessionChildLinkSnapshot,
     SessionManager,
-    load_session_snapshot,
     reset_session_manager,
     set_session_manager,
+    summarize_session_histories,
 )
+from fast_agent.session.journal.application import read_messages
 from fast_agent.session.trace_export_atif import AtifRunSource, build_atif_trajectory
 from fast_agent.tools.execution_environment import TemporaryArtifact
 from fast_agent.tools.invocation_context import outer_tool_call_id
@@ -77,13 +79,23 @@ from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 from fast_agent.ui.console_display import ConsoleDisplay
 from fast_agent.ui.progress.display import RichProgressDisplay
 from fast_agent.ui.progress_display import progress_display
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from acp import AgentSideConnection
 
     from fast_agent.mcp.app_integrations import AppServerConfig
+    from fast_agent.session import StoredSession
     from fast_agent.tools.execution_environment import ShellEnvironment
     from fast_agent.ui.terminal_images.renderer import ImageRenderItem
+
+
+def _child_history(child: "StoredSession", agent: str) -> list[PromptMessageExtended]:
+    if child.snapshot.schema_version == 9:
+        return read_messages(child.directory, agent)
+    filename = child.snapshot.continuation.agents[agent].history_file
+    assert filename is not None
+    return load_messages(str(child.directory / filename))
 
 
 @contextmanager
@@ -507,10 +519,10 @@ class RecordingAttachmentMcpAgent(McpAgent):
         server_config: MCPServerSettings | None = None,
         options: MCPAttachOptions | None = None,
     ) -> MCPAttachResult:
-        del server_config, options
+        del options
         self.attachment_calls.append(server_name)
-        if server_name not in self.aggregator._attached_server_names:
-            self.aggregator._attached_server_names.append(server_name)
+        if not self.aggregator._servers.is_attached(server_name):
+            seed_attachment(self.aggregator, server_name, server_config)
         return MCPAttachResult(
             server_name=server_name,
             transport="stdio",
@@ -587,6 +599,34 @@ def inspecting_factory(created: list[InspectingLLM]) -> Callable[..., FastAgentL
         return llm
 
     return factory
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_detached_agent_merges_its_own_subagent_into_the_template_subtotal() -> None:
+    template = McpAgent(
+        AgentConfig("template", model="passthrough", subagents=True, instruction="Assist"),
+        context=Context(server_registry=ServerRegistry()),
+    )
+    try:
+        await template.attach_llm(inspecting_factory([]))
+        clone = await template.spawn_detached_instance(name="template[tool]")
+        try:
+            # Installing on the clone (rather than inheriting the template's
+            # tool) means the subagent records its usage on the clone.
+            await rebuild_agent_instruction(clone)
+            result = await clone.call_tool(SUBAGENT_TOOL_NAME, {"message": "inspect"})
+            assert not result.is_error
+            assert len(clone.subagent_usage_accumulator.turns) == 1
+        finally:
+            await ToolAgent._shutdown_agent_tool_clone(template, clone)
+
+        total = template.usage_accumulator
+        assert total is not None and len(total.turns) == 1
+        assert total.current_context_tokens is None
+        assert [a.total for a in template.subagent_usage_accumulator.turns] == [5]
+    finally:
+        await template.shutdown()
 
 
 @pytest.mark.unit
@@ -714,6 +754,36 @@ async def test_subagent_omits_transcript_without_model_visible_environment(tmp_p
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_ephemeral_acp_children_do_not_use_an_ambient_session(tmp_path: Path) -> None:
+    from fast_agent.acp.acp_context import ACPContext
+    from fast_agent.agents.workflow.agents_as_tools_agent import AgentsAsToolsAgent
+
+    with _parent_session(tmp_path) as (manager, unrelated):
+        # Even a matching ID in an embedded application's manager does not give
+        # this ACP instance permission to persist anything there.
+        acp = ACPContext(
+            connection=cast("AgentSideConnection", object()),
+            session_id=unrelated.session_id,
+            session_cwd=str(tmp_path),
+        )
+        parent = AgentsAsToolsAgent(
+            AgentConfig("parent", model="passthrough", subagents=True),
+            agents=[],
+            context=Context(acp=acp, server_registry=ServerRegistry()),
+        )
+        try:
+            await parent.attach_llm(inspecting_factory([]))
+            assert install_subagent_tool(parent)
+            result = await parent.call_tool(SUBAGENT_TOOL_NAME, {"message": "ephemeral"})
+            assert not result.is_error, get_text(result.content[0])
+            assert not manager.list_child_sessions(unrelated)
+            assert parent._resolve_trajectory_session("child") is None
+        finally:
+            await parent.shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 @pytest.mark.parametrize("runtime_kind", ["filesystem", "terminal"])
 async def test_subagent_omits_server_transcript_for_acp_runtime(
     tmp_path,
@@ -831,6 +901,25 @@ async def test_cancellation_during_finalization_removes_unreturned_transcript(tm
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_protected_subagent_error_omits_upstream_detail() -> None:
+    from fast_agent.llm.provider.error_utils import protect_provider_error_details
+
+    parent = McpAgent(AgentConfig("parent", model="passthrough", subagents=True))
+    await parent.attach_llm(lambda agent, **kwargs: FailingLLM(name=agent.name, **kwargs))
+    assert install_subagent_tool(parent)
+
+    policy = protect_provider_error_details.set(True)
+    try:
+        result = await parent.call_tool(SUBAGENT_TOOL_NAME, {"message": "test"})
+        assert result.is_error
+        assert "simulated failure" not in str(result)
+    finally:
+        protect_provider_error_details.reset(policy)
+        await parent.shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_failed_subagent_still_returns_error_transcript(tmp_path) -> None:
     environment = LocalEnvironment(
         logger=get_logger(__name__),
@@ -916,12 +1005,15 @@ async def test_isolated_clone_preserves_environment_and_runtime_mcp_attachments(
     )
     await parent.initialize()
     await parent.attach_mcp_server(server_name="runtime")
+    await parent.attach_mcp_server(
+        server_name="card", server_config=MCPServerSettings(name="runtime", command="echo")
+    )
 
     clone = await parent.spawn_isolated_instance()
     try:
         assert clone._shell_environment is environment
-        assert clone.attachment_calls == ["runtime"]
-        assert clone.list_attached_mcp_servers() == ["runtime"]
+        assert clone.attachment_calls == ["runtime", "card"]
+        assert clone.list_attached_mcp_servers() == ["runtime", "card"]
     finally:
         await clone.shutdown()
         await parent.shutdown()
@@ -1432,9 +1524,7 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
         children = manager.list_child_sessions(parent_session)
         assert len(children) == 1
         child = children[0]
-        snapshot = load_session_snapshot(
-            json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-        )
+        snapshot = child.snapshot
 
         assert snapshot.execution.resumable is False
         assert snapshot.execution.child_link is not None
@@ -1448,16 +1538,15 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
         assert active_agent is not None
         agent_snapshot = snapshot.continuation.agents[active_agent]
         assert agent_snapshot.model == "passthrough"
-        assert agent_snapshot.history_file is not None
-        history = (child.directory / agent_snapshot.history_file).read_text(encoding="utf-8")
-        assert "persist this" in history
+        history = _child_history(child, active_agent)
+        assert any("persist this" in message.all_text() for message in history)
         assert snapshot.analysis.usage_summary is not None
         assert snapshot.analysis.usage_summary.total_tokens == 5
         assert result.meta is not None
         details = result.meta[FAST_AGENT_SUBAGENT_RESULT_METADATA]
         transcript_path = details["transcript_path"]
         assert isinstance(transcript_path, str)
-        session_payload = (child.directory / "session.json").read_text(encoding="utf-8")
+        session_payload = snapshot.model_dump_json()
         assert "transcript_path" not in session_payload
         assert transcript_path not in session_payload
         await parent.shutdown()
@@ -1469,7 +1558,7 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) -> None:
+async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path: Path) -> None:
     created: list[InspectingLLM] = []
     manager = SessionManager(
         cwd=tmp_path,
@@ -1502,15 +1591,11 @@ async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) ->
     assert clone.last_turn_messages
 
     child = manager.list_child_sessions(parent_session)[0]
-    snapshot = load_session_snapshot(
-        json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-    )
+    snapshot = child.snapshot
     active_agent = snapshot.continuation.active_agent
     assert active_agent is not None
-    history_file = snapshot.continuation.agents[active_agent].history_file
-    assert history_file is not None
-    history = (child.directory / history_file).read_text(encoding="utf-8")
-    assert "persist transient child turn" in history
+    history = _child_history(child, active_agent)
+    assert any("persist transient child turn" in message.all_text() for message in history)
 
     trajectory = build_atif_trajectory(
         AtifRunSource(
@@ -1527,12 +1612,8 @@ async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) ->
             parent_session_dir=parent_session.directory,
         )
     )
-    assert trajectory.subagent_trajectories is not None
-    assert len(trajectory.subagent_trajectories) == 1
-    assert any(
-        "persist transient child turn" in str(step.message)
-        for step in trajectory.subagent_trajectories[0].steps
-    )
+    # A reused call ID cannot establish branch ancestry for a live journal export.
+    assert trajectory.subagent_trajectories is None
 
 
 @pytest.mark.unit
@@ -1631,11 +1712,8 @@ async def test_isolated_subagent_does_not_persist_to_parent_session(tmp_path) ->
     clone = instances[-1]
     assert clone.session_history_persistence_enabled is False
 
-    root_snapshot = load_session_snapshot(
-        json.loads((parent_session.directory / "session.json").read_text(encoding="utf-8"))
-    )
-    assert clone.name not in root_snapshot.continuation.agents
-    assert list(parent_session.directory.glob("history_*.json")) == []
+    assert clone.name not in parent_session.load_snapshot().continuation.agents
+    assert summarize_session_histories(parent_session) == {}
     assert len(manager.list_child_sessions(parent_session)) == 1
 
 
@@ -1713,18 +1791,14 @@ async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> 
         children = manager.list_child_sessions(parent_session)
         statuses = {}
         for child in children:
-            snapshot = load_session_snapshot(
-                json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-            )
+            snapshot = child.snapshot
             assert snapshot.execution.child_link is not None
             call_id = snapshot.execution.child_link.parent_tool_call_id
             statuses[call_id] = snapshot.execution.status
             if call_id == "tool-cancelled":
                 active_agent = snapshot.continuation.active_agent
                 assert active_agent == "blocking[02_cancel]"
-                history_file = snapshot.continuation.agents[active_agent].history_file
-                assert history_file is not None
-                assert (child.directory / history_file).exists()
+                assert _child_history(child, active_agent)
                 assert snapshot.analysis.usage_summary is not None
                 assert snapshot.analysis.usage_summary.total_tokens == 5
         assert statuses == {"tool-failed": "failed", "tool-cancelled": "cancelled"}
@@ -1848,12 +1922,7 @@ async def test_parallel_subagent_live_display_keeps_call_and_session_identity(tm
         }
 
         children = manager.list_child_sessions(parent_session)
-        child_links = [
-            load_session_snapshot(
-                json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-            ).execution.child_link
-            for child in children
-        ]
+        child_links = [child.snapshot.execution.child_link for child in children]
         assert {link.parent_tool_call_id for link in child_links if link is not None} == {
             "call-a",
             "call-b",

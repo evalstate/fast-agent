@@ -419,6 +419,31 @@ async def test_run_elicitation_form_rejects_more_than_seven_fields() -> None:
         await run_elicitation_form({"fields": fields}, agent_name="planner")
 
 
+def test_first_standalone_form_preserves_registered_tool_callback() -> None:
+    script = dedent("""\
+        import asyncio
+        from fast_agent.human_input.simple_form import form_sync
+        from fast_agent.tools.elicitation import run_elicitation_form, set_elicitation_input_callback
+
+        async def answer(request, agent, server, info):
+            return f"{agent}: {request['prompt']}"
+
+        set_elicitation_input_callback(answer)
+        assert form_sync({"properties": {}}) is None
+        args = {"message": "Name?", "fields": [{"name": "name", "type": "text"}]}
+        assert asyncio.run(run_elicitation_form(args, "planner")) == "planner: Name?"
+        """)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        input="",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_registering_elicitation_and_building_schema_needs_no_ui_or_server() -> None:
     script = dedent("""\
         import sys

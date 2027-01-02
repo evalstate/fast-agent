@@ -13,14 +13,16 @@ import ast
 import asyncio
 import fnmatch
 import json
+import os
 import re
+import secrets
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from io import StringIO
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from mcp_types import CallToolResult, ContentBlock, TextContent, Tool
 
@@ -40,6 +42,7 @@ from fast_agent.ptc.catalog import (
     PTC_SEARCH_EXTRA_BYTE_THRESHOLD,
     PtcCatalog,
     PtcNameLedger,
+    PtcToolFormat,
     SourceRoster,
     ToolRoute,
     build_roster,
@@ -53,6 +56,8 @@ from fast_agent.ptc.definitions import (
     result_versions,
     visible_signatures,
 )
+from fast_agent.ptc.helper_history import HelperCell
+from fast_agent.ptc.literals import LITERAL_NAMES, decode_literals
 from fast_agent.ptc.output import (
     SHOW_HELPER,
     SLICE_FILE_HELPER,
@@ -64,6 +69,7 @@ from fast_agent.ptc.prompt import (
     PTC_TOOL_NAME,
     SEARCH_EXAMPLE_CALL,
     base_prelude,
+    literal_example,
     python_example,
     render_instructions,
     render_tool_description,
@@ -75,7 +81,24 @@ from fast_agent.ptc.search import (
     ToolSearchResult,
     run_tool_search,
 )
-from fast_agent.ptc.store import PROFILE_STORE_STUBS, STORE_STUBS, SandboxStore
+from fast_agent.ptc.session_helpers import (
+    HELPER_NAMES,
+    HELPER_NOTICE_META,
+    HELPER_STUBS,
+    HELPERS_META,
+    HelperCheckpoint,
+    HelperEnvironment,
+    HelperPlan,
+    SessionHelpers,
+)
+from fast_agent.ptc.store import (
+    BASE_STORE_STUBS,
+    PROFILE_STORE_STUBS,
+    STORE_FUNCTION_NAMES,
+    STORE_STUBS,
+    SandboxStore,
+)
+from fast_agent.ptc.stored_exec import inspect_stored_exec
 from fast_agent.ptc.stubs import PtcFunction, build_functions, render_stubs, tool_ptc_options
 from fast_agent.ptc.syntax import describe_syntax_error
 from fast_agent.ptc.transcript import SandboxResult
@@ -111,14 +134,14 @@ from fast_agent.utils.tool_names import (
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from pydantic_monty import AsyncMonty, AsyncMontySession
+    from pydantic_monty import AsyncMonty, AsyncMontySession, MontySyntaxError
 
     from fast_agent.config import ProgrammaticToolCallingSettings
     from fast_agent.mcp.url_elicitation_required import URLElicitationRequiredDisplayPayload
     from fast_agent.ptc.files import SandboxFilesystem
+    from fast_agent.ptc.stored_exec import StoredExec
 
 PTC_TOOL_META = {"variant": "code", "code_arg": "code", "language": "python"}
-PtcToolFormat = Literal["json", "freeform"]
 # Responses custom tool calls carry their raw input under this argument name.
 _FREEFORM_CODE_ARG = FREEFORM_TOOL_INPUT_FIELD
 _FREEFORM_TOOL_META = {
@@ -155,6 +178,7 @@ _MONTY_UNSUPPORTED_SYNTAX = re.compile(
 )
 _MONTY_UNSUPPORTED_SUBCLASS = re.compile(r"TypeError: Monty does not support subclassing\b")
 # A literal list inside `gather(*[... for x in [...]])` whose comprehension `]` was dropped.
+_NESTING_ERROR = "Source is too deeply nested"
 _GATHER_BRACKETS = re.compile(r"closing parenthesis '\)' does not match opening parenthesis '\['")
 _GATHER_HINT = (
     "\nHint: in `asyncio.gather(*[f(x) for x in [...]])` the comprehension needs its own `]` "
@@ -209,20 +233,40 @@ class _NestedCalls:
     # long since have discarded, so keeping them all would grow host memory with fetched data.
     tasks: set[asyncio.Task[CallToolResult]] = field(default_factory=set)
 
+    owner: asyncio.Task[Any] | None = None
+    closed: bool = False
+
+    def check_active(self) -> None:
+        # Monty schedules external callbacks separately. Cancelling the
+        # enclosing task cannot remove a callback already on the ready queue.
+        if self.closed or (self.owner is not None and self.owner.cancelling()):
+            raise asyncio.CancelledError
+
+    def guard(self, callback: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        async def guarded(*args: Any, **kwargs: Any) -> Any:
+            self.check_active()
+            return await callback(*args, **kwargs)
+
+        return guarded
+
     async def call(
         self, tool_name: str, arguments: dict[str, Any], *, function_name: str | None = None
     ) -> CallToolResult:
+        self.check_active()
         task = asyncio.create_task(self._run(tool_name, arguments, function_name or tool_name))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         # Own dispatch lifetime independently of Monty's callback tasks. Script errors
         # drain these tasks; turn cancellation explicitly cancels and settles them.
-        return await asyncio.shield(task)
+        result = await asyncio.shield(task)
+        self.check_active()  # Before translating results into this session's media handles.
+        return result
 
     @contextmanager
     def timed_call(
         self, tool_name: str, arguments: dict[str, Any], function_name: str | None = None
     ) -> Generator[tuple[str, dict[str, Any]]]:
+        self.check_active()
         function_name = function_name or tool_name
         stats = self.stats
         stats.started += 1
@@ -303,11 +347,16 @@ class ProgrammaticToolRuntime:
     """Owns the Monty pool, a fresh sandbox per run, and the store that runs share."""
 
     def __init__(
-        self, settings: ProgrammaticToolCallingSettings, *, ledger: PtcNameLedger | None = None
+        self,
+        settings: ProgrammaticToolCallingSettings,
+        *,
+        ledger: PtcNameLedger | None = None,
+        allow_direct_file_io: Callable[[], bool] | None = None,
     ) -> None:
         self._settings = settings
         # ptc-vocab-v0: route override can change without resetting the sandbox store.
         self.function_names = settings.function_names
+        self.session_helpers_default = True
         # The name avoids "python": models treat a Python-named tool as the machine's Python.
         self.tool_name = PTC_TOOL_NAME
         # Defer extra function definitions behind search_tools; the agent applies CLI overrides.
@@ -316,24 +365,141 @@ class ProgrammaticToolRuntime:
         self.search_forced = False
         self._direct_patterns = list(settings.direct_tools)
         self._warned_patterns: set[str] = set()
+        self._warned_literal_conflict = False
         self._ledger = ledger if ledger is not None else PtcNameLedger()
-        self._catalog = PtcCatalog(type_check_stubs=render_stubs({}))
+        self._catalog = PtcCatalog(
+            literal_blocks=self._literal_blocks_enabled(default=True),
+            type_check_stubs=render_stubs({}, store_stubs=self._store_stubs)
+            + ("\n" + HELPER_STUBS if self.helper_preview else ""),
+        )
         self._catalog_built = False
         self._sent_baseline: _DescriptionBaseline | None = None
         self._direct_shell_tool: str | None = None
-        self._tool_format: PtcToolFormat = "json"
         # Shell output guidance in effect: "off" unless sandbox code can run local shell commands.
         self._output_guidance: PtcOutputGuidance = "off"
         self._result_byte_limit = settings.output_byte_limit
         self._pool: AsyncMonty | None = None
         self._pool_stack = AsyncExitStack()
-        self._store = SandboxStore()
+        self._helpers = SessionHelpers(self._ledger)
+        self._helper_provider: str | None = None
+        self._provider: str | None = None
+        self._helper_epoch = 0
+        self._active_helper_cell: _NestedCalls | None = None
+        self._store = SandboxStore(
+            on_reset=self._reset_helpers if self.helper_preview else None,
+            on_restore_functions=self._restore_helpers if self.helper_preview else None,
+        )
         self._environment: Callable[[], dict[str, str]] | None = None
-        self._file_read = False
-        self._file_write = False
+        self._allow_direct_file_io = allow_direct_file_io
+        self._file_read_capable = False
+        self._file_write_capable = False
         self._lock = asyncio.Lock()
         self._executions = 0
         self._media = MediaStore()
+
+    def _direct_file_io_allowed(self) -> bool:
+        # The session can bind a consent handler after building the runtime or its catalog.
+        return os.name == "posix" and (
+            self._allow_direct_file_io is None or self._allow_direct_file_io()
+        )
+
+    @property
+    def _file_read(self) -> bool:
+        return self._file_read_capable and self._direct_file_io_allowed()
+
+    @property
+    def _file_write(self) -> bool:
+        return self._file_write_capable and self._direct_file_io_allowed()
+
+    @property
+    def helper_preview(self) -> bool:
+        """Whether the session feature is configured, even if temporarily dormant."""
+        if os.name == "nt":
+            # Windows has no local key for authenticating saved Python helpers.
+            return False
+        return self._settings.allows_session_helpers
+
+    @property
+    def _reserve_helper_names(self) -> bool:
+        if not self.helper_preview:
+            return False
+        if self._settings.function_persistence == "session":
+            return True
+        # Auto must not displace a tool called e.g. `helpers` in an older session.
+        return self.session_helpers_default and not any(
+            self._ledger.assigned(name) for name in HELPER_NAMES
+        )
+
+    @property
+    def session_helpers(self) -> bool:
+        """A different provider cannot activate the working copy via a model switch."""
+        return (
+            self._reserve_helper_names
+            and self.vocabulary == 1
+            and (not self._helpers.definitions or self._helper_provider == self._provider)
+        )
+
+    def set_helper_provider(self, provider: str | None) -> None:
+        self._invalidate_cell()
+        self._provider = provider
+
+    def _invalidate_cell(self) -> None:
+        # Clearing just the registry would still let the old caller write to
+        # the new store, fetch media or dispatch more tools after the reset.
+        self._helper_epoch += 1
+        if calls := self._active_helper_cell:
+            calls.closed = True
+            if calls.owner is not None:
+                calls.owner.cancel()
+
+    def helper_notice(self) -> TextContent | None:
+        if not self.session_helpers or not self._helpers.definitions:
+            return None
+        return TextContent(
+            type="text",
+            text=self._helpers.reminder(self._helper_environment(self._catalog)),
+            meta={HELPER_NOTICE_META: self._helper_epoch},
+        )
+
+    def _reset_helpers(self) -> None:
+        self._invalidate_cell()
+        self._helpers = SessionHelpers(self._ledger)
+        self._helper_provider = None
+        self._store.helpers.clear_native()
+
+    def _restore_helpers(self, state: str) -> None:
+        """Restore definitions, never a Monty session. Checking still precedes each use."""
+        checkpoint = HelperCheckpoint.model_validate_json(state)
+        self.check_literal_reservations(checkpoint.reserved)
+        self._helpers = checkpoint.rebuild(self._store.helpers, self._ledger)
+        if self._catalog.literal_blocks and not self._literal_blocks_enabled(default=True):
+            self._catalog = replace(self._catalog, literal_blocks=False)
+        self._helper_provider = checkpoint.provider
+        self._executions = max(self._executions, checkpoint.cell)
+        # A receipt in the old transcript must not suppress the first resume reminder.
+        self._helper_epoch = secrets.randbits(52)
+        self._refresh_helpers()
+
+    @property
+    def _forget_enabled(self) -> bool:
+        # Never reinterpret a call from an older session as a deletion.
+        return (
+            self.vocabulary == 1
+            and not self._ledger.assigned("forget")
+            and "forget" not in self._ledger.helper_names
+        )
+
+    @property
+    def _store_stubs(self) -> str:
+        if self.vocabulary == 0:
+            return PROFILE_STORE_STUBS
+        return STORE_STUBS if self._forget_enabled else BASE_STORE_STUBS
+
+    def _helper_environment(self, catalog: PtcCatalog) -> HelperEnvironment:
+        names = frozenset[str]().union(*(h.names for h in self._active_helpers()))
+        if self._forget_enabled:
+            names |= {"forget"}
+        return HelperEnvironment(catalog, names)
 
     @property
     def functions(self) -> Mapping[str, PtcFunction]:
@@ -362,11 +528,39 @@ class ProgrammaticToolRuntime:
             return self._settings.output_guidance
         return model_default or "helpers"
 
+    def check_literal_reservations(self, names: Collection[str]) -> None:
+        """Reject a forced activation before installing a conflicting session."""
+        if self._settings.literal_blocks == "on" and (
+            conflict := LITERAL_NAMES.intersection(names)
+        ):
+            raise ValueError(
+                f"Cannot enable PTC literals: `{min(conflict)}` was already assigned in this session. "
+                "Set ptc.literal_blocks: 'off' or start a new session."
+            )
+
+    def _literal_blocks_enabled(self, *, default: bool, pending: Collection[str] = ()) -> bool:
+        # The temporary profile arm deliberately preserves the old tool contract.
+        mode = self._settings.literal_blocks
+        if self.vocabulary == 0 or mode == "off" or (mode == "auto" and not default):
+            return False
+        # Never rebind a tool or helper on resume. Auto keeps old sessions usable.
+        for name in LITERAL_NAMES:
+            if self._ledger.assigned(name) or name in self._ledger.helper_names or name in pending:
+                self.check_literal_reservations({name})
+                if not self._warned_literal_conflict:
+                    self._warned_literal_conflict = True
+                    get_logger(__name__).warning(
+                        f"PTC literals disabled: `{name}` already belongs to a tool or helper."
+                    )
+                return False
+        return True
+
     def model_tools(
         self,
         tools: Sequence[Tool],
         *,
         tool_format: PtcToolFormat = "json",
+        literal_blocks_default: bool = True,
         output_guidance: PtcOutputGuidance = "off",
         result_byte_limit: int | None = None,
         environment: Callable[[], dict[str, str]] | None = None,
@@ -386,7 +580,11 @@ class ProgrammaticToolRuntime:
         loaded functions; ``routes`` (the tools' origins by listed name) is kept with the
         catalogue for dispatching its runs' calls.
         """
-        self._tool_format = tool_format
+        if self.vocabulary == 0 and self._settings.literal_blocks == "on":
+            raise ValueError("ptc.literal_blocks='on' requires canonical PTC function names.")
+        literal_blocks = self._literal_blocks_enabled(
+            default=literal_blocks_default, pending=self._helpers.pending
+        )
         names = {tool.name for tool in tools}
         builtin_names = {tool.name for tool in tools if is_builtin_tool(tool)}
         self._direct_patterns = []
@@ -413,11 +611,13 @@ class ProgrammaticToolRuntime:
             (tool.name for tool in direct if _returns_shell_output(tool)), None
         )
         self._environment = environment
-        self._file_read = file_read
-        self._file_write = file_write
+        self._file_read_capable = file_read
+        self._file_write_capable = file_write
         self._catalog = self._build_catalog(
             nested,
             direct_names={tool.name for tool in direct},
+            tool_format=tool_format,
+            literal_blocks=literal_blocks,
             sources=sources or {},
             unavailable_sources=unavailable_sources or {},
             events_sources=events_sources,
@@ -425,13 +625,28 @@ class ProgrammaticToolRuntime:
             routes=routes or {},
         )
         self._catalog_built = True
+        self._refresh_helpers()
         return [self.tool(), *direct]
+
+    def _refresh_helpers(self) -> None:
+        if self._helpers.definitions:
+            if self.session_helpers:
+                self._helpers.refresh(self._store.helpers, self._helper_environment(self._catalog))
+            else:
+                self._store.helpers.native_status(
+                    {
+                        name: "blocked: incompatible model context"
+                        for name in self._helpers.definitions
+                    }
+                )
 
     def _build_catalog(
         self,
         nested: Sequence[Tool],
         *,
         direct_names: set[str],
+        tool_format: PtcToolFormat,
+        literal_blocks: bool,
         sources: Mapping[str, str],
         unavailable_sources: Mapping[str, str],
         events_sources: Collection[str] = (),
@@ -441,6 +656,11 @@ class ProgrammaticToolRuntime:
         canonical = self.vocabulary == 1
         active_helpers = self._active_helpers()
         reserved = frozenset[str]().union(*(helper.names for helper in active_helpers))
+        reserved |= self._ledger.helper_names
+        if literal_blocks:
+            reserved |= LITERAL_NAMES
+        if self._reserve_helper_names:
+            reserved |= HELPER_NAMES | self._helpers.pending
         functions = build_functions(
             nested,
             profile_names=not canonical,
@@ -470,10 +690,15 @@ class ProgrammaticToolRuntime:
             and (self.search_forced or extra_stub_bytes > PTC_SEARCH_EXTRA_BYTE_THRESHOLD)
         )
         deferred = frozenset(extras) if search_active else frozenset()
-        stubs = render_stubs(functions) + "".join(helper.stubs for helper in active_helpers)
+        stubs = render_stubs(functions, store_stubs=self._store_stubs)
+        stubs += "".join(helper.stubs for helper in active_helpers)
         if search_active:
             stubs += SEARCH_STUBS
+        if self.session_helpers:
+            stubs += "\n" + HELPER_STUBS
         catalog = PtcCatalog(
+            tool_format=tool_format,
+            literal_blocks=literal_blocks,
             functions=functions,
             tools=tools,
             sources=function_sources,
@@ -521,13 +746,23 @@ class ProgrammaticToolRuntime:
         """Freeze ordinary function changes, not the sandbox's operating instructions."""
         return (
             self.vocabulary,
+            self._forget_enabled,
             catalog.search_active,
             self._file_read,
             self._file_write,
-            self._tool_format,
+            catalog.tool_format,
+            catalog.literal_blocks,
+            catalog.literal_writer,
+            self._settings.literal_example,
+            catalog.builtin_function_name(EDIT_FILE_TOOL_NAME)
+            if catalog.literal_blocks
+            and catalog.tool_format == "json"
+            and self._settings.literal_example == "multiline_edit"
+            else None,
             self._output_guidance,
             self._result_byte_limit,
             self._settings.type_check,
+            self.session_helpers,
             self._direct_shell_tool,
             catalog.shell_function,
         )
@@ -550,6 +785,9 @@ class ProgrammaticToolRuntime:
         # Old calls stay catchable after a refresh, without advertising missing tools.
         active_helpers = self._active_helpers()
         reserved_helpers = frozenset[str]().union(*(helper.names for helper in active_helpers))
+        reserved_helpers |= self._ledger.helper_names
+        if self._reserve_helper_names:
+            reserved_helpers |= HELPER_NAMES
         retired = catalog.retired - reserved_helpers
         unavailable = "".join(
             f"\nasync def {name}(*args, **kwargs):\n"
@@ -609,7 +847,7 @@ class ProgrammaticToolRuntime:
             programmatic=ProgrammaticSurface(
                 tool_name=self.tool_name,
                 vocabulary=self.vocabulary,
-                tool_format=self._tool_format,
+                tool_format=catalog.tool_format,
                 instructions=self._instructions(),
                 type_check=self._settings.type_check,
                 max_duration_seconds=self._settings.max_duration_seconds,
@@ -632,9 +870,11 @@ class ProgrammaticToolRuntime:
             result_byte_limit=self._result_byte_limit,
             file_read=self._file_read,
             file_write=self._file_write,
-            freeform=self._tool_format == "freeform",
+            freeform=self._catalog.tool_format == "freeform",
             direct_shell_tool=self._direct_shell_tool,
             type_check=self._settings.type_check,
+            literal_guidance=self._settings.literal_example,
+            session_helpers=self.session_helpers,
         )
 
     def _io_guidance(self, catalog: PtcCatalog) -> str:
@@ -662,6 +902,16 @@ class ProgrammaticToolRuntime:
             if self._direct_shell_tool:
                 return hint + f"Use the `{self._direct_shell_tool}` tool outside the sandbox."
             return hint + "Monty cannot launch processes itself. " + self._io_guidance(catalog)
+        if not self._direct_file_io_allowed() and "PermissionError: Local filesystem" in detail:
+            if os.name == "nt":
+                return (
+                    "\nHint: /workspace is virtual. On Windows use enabled file or shell tools "
+                    "with real paths instead of Python file APIs. "
+                ) + self._io_guidance(catalog)
+            return (
+                "\nHint: Direct filesystem access is disabled while tool approval is required. "
+                "Use the permission-checked file tools instead."
+            )
         unsupported = bool(missing & _IO_MODULES) or "Module `os` has no member" in detail
         if self._file_read or self._file_write:
             if not unsupported:
@@ -697,16 +947,22 @@ class ProgrammaticToolRuntime:
         )
         if function is None:
             return None
+        reason = f"`{name}` is not a direct tool; it is a function inside `{self.tool_name}`. "
+        if function.python_name == catalog.literal_writer:
+            example = literal_example(
+                function.python_name, freeform=catalog.tool_format == "freeform"
+            )
+            return f"{reason}Call `{self.tool_name}` with your own path and text, e.g.:\n{example}"
         return (
-            f"`{name}` is not a direct tool; it is a function inside `{self.tool_name}`. "
-            f"Call `{self.tool_name}` with code such as `r = {function.example_call()}` "
+            f"{reason}Call `{self.tool_name}` with code such as `r = {function.example_call()}` "
             "then `print(r)`."
         )
 
     def tool_meta(self) -> dict[str, Any]:
         """Display metadata for the code tool in its current input format."""
         return {
-            **(_FREEFORM_TOOL_META if self._tool_format == "freeform" else PTC_TOOL_META),
+            **(_FREEFORM_TOOL_META if self._catalog.tool_format == "freeform" else PTC_TOOL_META),
+            **({"literal_blocks": True} if self._catalog.literal_blocks else {}),
             PTC_VOCABULARY_META: self.vocabulary,
         }
 
@@ -720,13 +976,14 @@ class ProgrammaticToolRuntime:
             [
                 *(function.stub() for function in catalog.upfront),
                 *([SEARCH_STUBS.rstrip()] if catalog.search_active else []),
-                (STORE_STUBS if self.vocabulary == 1 else PROFILE_STORE_STUBS).rstrip(),
+                self._store_stubs.rstrip(),
+                *([HELPER_STUBS.rstrip()] if self.session_helpers else []),
             ]
         )
         return render_tool_description(self._instructions(), stubs=stubs)
 
     def tool(self) -> Tool:
-        freeform = self._tool_format == "freeform"
+        freeform = self._catalog.tool_format == "freeform"
         code_arg = _FREEFORM_CODE_ARG if freeform else "code"
         meta = self.tool_meta()
         if freeform:
@@ -735,17 +992,35 @@ class ProgrammaticToolRuntime:
                 "type": "custom",
                 "format": {"type": "grammar", "syntax": "lark", "definition": _FREEFORM_GRAMMAR},
             }
+        properties: dict[str, Any] = {
+            code_arg: {
+                "type": "string",
+                "description": "Python source to run. Not JSON, not markdown fenced.",
+            }
+        }
+        if (
+            freeform
+            and self._catalog.literal_blocks
+            and self._settings.literal_example in ("multiline", "multiline_edit")
+        ):
+            properties[code_arg]["description"] = (
+                "Python followed by optional raw literal blocks. Send as one string."
+            )
+        if self._catalog.literal_blocks and not freeform:
+            properties["literals"] = {
+                "type": "object",
+                "description": (
+                    "File contents, scripts or other multiline text. "
+                    "Read as literals['src']; keys are not variables."
+                ),
+                "additionalProperties": {"type": "string"},
+            }
         return Tool(
             name=self.tool_name,
             description=self._description(),
             input_schema={
                 "type": "object",
-                "properties": {
-                    code_arg: {
-                        "type": "string",
-                        "description": "Python source to run. Not JSON, not markdown fenced.",
-                    }
-                },
+                "properties": properties,
                 "required": [code_arg],
                 "additionalProperties": False,
             },
@@ -762,13 +1037,15 @@ class ProgrammaticToolRuntime:
         parent_call_started_at: float | None = None,
         cwd: str | None = None,
         on_search: SearchObserver | None = None,
+        model_name: str | None = None,
     ) -> CallToolResult:
         """Run model code; nested call ids derive from ``parent_call_id`` when it is known.
 
         ``catalog`` is the catalogue the run uses, by default the latest; a caller that routes
         nested calls by a catalogue's ``routes`` passes the one it captured. ``cwd`` is the
         tools' working directory, against which sandbox code resolves relative file paths; it
-        must be an absolute POSIX path. ``on_search`` observes ``search_tools`` calls, which
+        must be an absolute POSIX path. Windows uses a virtual cwd instead; only routed
+        tools see the host workspace. ``on_search`` observes ``search_tools`` calls, which
         the runtime answers itself rather than dispatching. Nested offsets use the caller's
         ``time.perf_counter()`` start, or the script start when not supplied.
         """
@@ -786,8 +1063,9 @@ class ProgrammaticToolRuntime:
             catalog=catalog,
             parent_call_id=parent_call_id,
             parent_call_started_at=parent_call_started_at,
-            cwd=cwd,
+            cwd="/workspace" if os.name == "nt" else cwd,
             on_search=observe,
+            model_name=model_name,
         )
         result.meta = {
             **(result.meta or {}),
@@ -808,16 +1086,24 @@ class ProgrammaticToolRuntime:
         parent_call_started_at: float | None,
         cwd: str | None,
         on_search: SearchObserver | None,
+        model_name: str | None,
     ) -> CallToolResult:
         """Execute validated code and collect nested calls."""
         # Accept both input formats: history can contain calls made before a model switch.
         freeform = "code" not in arguments and (
-            _FREEFORM_CODE_ARG in arguments or self._tool_format == "freeform"
+            _FREEFORM_CODE_ARG in arguments or catalog.tool_format == "freeform"
         )
         code_arg = _FREEFORM_CODE_ARG if freeform else "code"
-        code = arguments.get(code_arg)
-        if not isinstance(code, str) or not code.strip():
-            return _error_result(f"`{code_arg}` must be a non-empty string of Python source.")
+        values: dict[str, str] = {}
+        if catalog.literal_blocks:
+            try:
+                code, values = decode_literals(arguments, default_field=code_arg)
+            except ValueError as exc:
+                return _error_result(f"{exc} The code was NOT executed.")
+        else:
+            code = arguments.get(code_arg)
+            if not isinstance(code, str) or not code.strip():
+                return _error_result(f"`{code_arg}` must be a non-empty string of Python source.")
 
         from pydantic_monty import (
             MontyCrashedError,
@@ -827,7 +1113,21 @@ class ProgrammaticToolRuntime:
             MontyTypingError,
         )
 
+        generation = self._helpers
+        epoch = self._helper_epoch
         async with self._lock:
+            if self.helper_preview and (
+                generation is not self._helpers or epoch != self._helper_epoch
+            ):
+                return _error_result("Session changed before execution. The cell was NOT executed.")
+            try:
+                literal, stored_exec = (
+                    inspect_stored_exec(code, self._store, literal_blocks=catalog.literal_blocks)
+                    if self._settings.type_check and self.vocabulary == 1
+                    else (None, None)
+                )
+            except ValueError as exc:
+                return _error_result(f"Helper check failed; the code was NOT executed.\n{exc}")
             prelude = self._prelude(catalog)
             self._executions += 1
             stats = _ExecutionStats(media_function=catalog.attach_media_function)
@@ -842,6 +1142,7 @@ class ProgrammaticToolRuntime:
                     else f"ptc-{self._executions}-"
                 ),
                 offset_origin=started if parent_call_started_at is None else parent_call_started_at,
+                owner=asyncio.current_task() if self.helper_preview else None,
             )
             from fast_agent.ptc.files import SandboxFilesystem
 
@@ -849,9 +1150,10 @@ class ProgrammaticToolRuntime:
                 read=self._file_read,
                 write=self._file_write,
                 environ=self._environment() if self._environment else None,
+                check_active=calls.check_active if self.helper_preview else None,
             )
             dispatches = calls.tasks
-            lookup: dict[str, Callable[..., Awaitable[Any]]] = {
+            lookup: dict[str, Callable[..., Any]] = {
                 name: self._host_function(function, calls)
                 for name, function in catalog.functions.items()
             }
@@ -859,13 +1161,95 @@ class ProgrammaticToolRuntime:
                 lookup[SEARCH_FUNCTION_NAME] = _search_function(
                     catalog, calls, on_search, byte_limit=self._result_byte_limit
                 )
-            lookup.update(self._store.functions())
+            cell = HelperCell(
+                self._executions, model_name.partition("?")[0][:120] if model_name else None
+            )
+            lookup.update(
+                self._store.functions(literal=literal, cell=cell, allow_forget=self._forget_enabled)
+            )
+            plan: HelperPlan | None = None
+
+            def record_helpers(result: CallToolResult | None) -> None:
+                if not plan or not (plan.selected or plan.forgotten):
+                    return
+                if generation is not self._helpers or epoch != self._helper_epoch:
+                    return
+                ok = result is not None and not result.is_error
+                if ok and (plan.edits or plan.forgotten):
+                    generation.commit(plan, cell, self._store.helpers)
+                    self._helper_provider = self._provider
+                else:
+                    plan.observe(cell, self._store.helpers, cell_ok=ok)
+                if (ok and (plan.saved or plan.forgotten)) or plan.entered != {}:
+                    self._store.update_functions(
+                        generation.checkpoint(
+                            self._store.helpers, cell.number, self._helper_provider
+                        )
+                    )
+                metadata = plan.metadata(committed=ok)
+                trace.note("ptc.helpers", **metadata, cell_ok=ok)
+                if result is not None:
+                    result.meta = {
+                        **(result.meta or {}),
+                        HELPERS_META: {**metadata, "epoch": epoch},
+                    }
+
+            def name_hints(detail: str, *, ran: bool = False) -> str:
+                undefined = undefined_names(detail, ran=ran)
+                if catalog.literal_blocks and (undefined & values.keys() or "literal" in undefined):
+                    return "\nHint: Literal keys are not variables. Use `literals['src']`."
+                return self._name_hints(undefined, catalog)
+
+            def failed(detail: str) -> CallToolResult:
+                result = self._failure(detail, output, stats, started, catalog)
+                record_helpers(result)
+                return result
+
             try:
+                trace.canonical("script_exec", language="python", source=code)
+                if self.helper_preview:
+                    self._active_helper_cell = calls
+                if self.session_helpers:
+                    try:
+                        plan = generation.plan(code, self._helper_environment(catalog), stored_exec)
+                        # A queued call captured its catalogue before taking the lock.
+                        # Check the live ledger too, then reserve before yielding.
+                        for name in plan.edits:
+                            if self._catalog.literal_blocks and name in LITERAL_NAMES:
+                                raise ValueError(f"`{name}` is reserved for call-local text.")
+                            if self._ledger.assigned(name) or name in self._catalog.functions:
+                                raise ValueError(
+                                    f"`{name}` is reserved by a tool. Choose a different name."
+                                )
+                    except ValueError as exc:
+                        return _error_result(
+                            f"Helper check failed; the code was NOT executed.\n{exc}"
+                        )
+                    generation.pending.update(plan.edits)
+                    lookup.update(
+                        helpers=plan.helpers,
+                        helper_source=plan.helper_source,
+                        forget_helper=plan.forget_helper,
+                    )
+                if self.helper_preview:
+                    for name in (STORE_FUNCTION_NAMES | HELPER_NAMES) & lookup.keys():
+                        lookup[name] = calls.guard(lookup[name])
                 async with await self._checkout(catalog) as session:
                     await session.feed_run(prelude)
-                    trace.canonical("script_exec", language="python", source=code)
                     try:
-                        value = await self._feed(session, code, lookup, output, files, cwd)
+                        value = await self._feed(
+                            session,
+                            code,
+                            lookup,
+                            output,
+                            files,
+                            cwd,
+                            stored_exec,
+                            cell,
+                            plan,
+                            calls,
+                            inputs={"literals": values} if catalog.literal_blocks else None,
+                        )
                     except Exception:
                         # A failed gather can leave sibling tools running. Settle them before
                         # reporting completed side effects and copying nested result metadata.
@@ -876,52 +1260,112 @@ class ProgrammaticToolRuntime:
                 for task in list(dispatches):
                     task.cancel()
                 await asyncio.gather(*dispatches, return_exceptions=True)
+                record_helpers(None)
                 raise
             except MontyTypingError as exc:
                 # The type checker also reports syntax errors, mixed with errors they cause.
                 detail = exc.display()
+                if plan and plan.checking_declarations:
+                    detail = plan.diagnostic(detail)
                 report = (
-                    self._describe_syntax_error(code, catalog)
+                    self._describe_syntax_error(code, catalog, freeform=freeform)
                     if "invalid-syntax" in detail
                     else None
                 )
                 if report is not None:
-                    return _syntax_error_result(report)
+                    return _syntax_error_result(_with_notes(exc, report))
                 return _error_result(
                     "Type check failed; the code was NOT executed. Fix it and retry.\n"
-                    + detail
+                    + _with_notes(exc, detail)
                     + self._error_hints(detail, catalog)
                     + _argument_type_hints(detail, catalog)
-                    + self._name_hints(undefined_names(detail), catalog)
+                    + name_hints(detail)
+                    + (
+                        "\nHint: For repeated code, start the cell with @persist above the definition "
+                        "instead of reloading source. No store or tool call ran."
+                        if plan and "exec(" in code and undefined_names(detail)
+                        else ""
+                    )
                 )
             except MontySyntaxError as exc:
-                return _syntax_error_result(
-                    self._describe_syntax_error(code, catalog) or exc.display()
+                report = (
+                    self._describe_syntax_error(code, catalog, freeform=freeform, error=exc)
+                    or exc.display()
                 )
+                if plan and plan.checking_declarations:
+                    report = plan.diagnostic(report)
+                return _syntax_error_result(_with_notes(exc, report))
             except MontyRuntimeError as exc:
-                detail = exc.display()
+                detail = _with_notes(exc, exc.display())
+                if plan and plan.selected:
+                    detail = plan.diagnostic(detail)
+                if plan and (plan.edits or plan.forgotten):
+                    detail += (
+                        "\nHelper changes were not saved. Earlier effects were not rolled back."
+                    )
+                return failed(
+                    detail + self._error_hints(detail, catalog) + name_hints(detail, ran=True)
+                )
+            except MontyCrashedError as exc:
+                return failed(f"{exc}\nThe sandbox crashed.")
+            except MontyError as exc:
+                return failed(str(exc))
+            finally:
+                calls.closed = True
+                self._active_helper_cell = None
+                try:
+                    await files.close()
+                finally:
+                    generation.pending.clear()
+
+            receipt = ""
+            if plan and (generation is not self._helpers or epoch != self._helper_epoch):
                 return self._failure(
-                    detail
-                    + self._error_hints(detail, catalog)
-                    + self._name_hints(undefined_names(detail, ran=True), catalog),
+                    "Session changed; helper changes were discarded. Do not repeat earlier effects.",
                     output,
                     stats,
                     started,
                     catalog,
                 )
-            except MontyCrashedError as exc:
-                return self._failure(
-                    f"{exc}\nThe sandbox crashed.", output, stats, started, catalog
+            if plan and (plan.edits or plan.forgotten):
+                receipt = generation.receipt(plan, self._helper_environment(self._catalog))
+            try:
+                result = self._success(value, output, stats, started, catalog, receipt)
+            except (ValueError, OverflowError, RecursionError) as exc:
+                return failed(
+                    f"Could not render the result: {exc}"
+                    + ("\nHelper changes were not saved." if receipt else "")
                 )
-            except MontyError as exc:
-                return self._failure(str(exc), output, stats, started, catalog)
-            finally:
-                await files.close()
+            record_helpers(result)
+            return result
 
-            return self._success(value, output, stats, started, catalog)
-
-    def _describe_syntax_error(self, code: str, catalog: PtcCatalog) -> str | None:
-        report = describe_syntax_error(code, direct_functions=catalog.shared_functions)
+    def _describe_syntax_error(
+        self,
+        code: str,
+        catalog: PtcCatalog,
+        *,
+        freeform: bool,
+        error: MontySyntaxError | None = None,
+    ) -> str | None:
+        text_hint = ""
+        if catalog.literal_blocks:
+            text_hint = (
+                "For embedded text use `literals['src']` and put raw text last under `# %% literal:src`."
+                if freeform
+                else "For embedded text use `literals['src']` and send `literals` beside `code`."
+            )
+            # Monty's nesting guard also scans inside strings. Avoid echoing a
+            # potentially huge source line or reparsing the rejected program.
+            if error is not None and error.display("msg") == _NESTING_ERROR:
+                frames = error.traceback()
+                where = f" (line {frames[-1].line})" if frames else ""
+                return (
+                    f"{error.display('type-msg')}{where}\n"
+                    f"Text inside a string can also trigger this check. {text_hint}"
+                )
+        report = describe_syntax_error(
+            code, direct_functions=catalog.shared_functions, text_hint=text_hint
+        )
         if report is not None and _GATHER_BRACKETS.search(report) and "gather(*[" in code:
             report += _GATHER_HINT
         return report
@@ -933,6 +1377,11 @@ class ProgrammaticToolRuntime:
         """Explain renamed functions and inactive search."""
         # ptc-vocab-v0: remove undefined-name hints after matched rollout.
         legacy = legacy_name_hint(undefined, catalog.functions) if self.vocabulary == 1 else ""
+        if self.helper_preview and not self.session_helpers and undefined:
+            return legacy + (
+                "\nHint: Session helpers are inactive in this model or provider context. "
+                "Use a cell-local definition or switch back to a compatible context."
+            )
         if SEARCH_FUNCTION_NAME in undefined and not catalog.search_active:
             return legacy + (
                 f"\nHint: `{SEARCH_FUNCTION_NAME}` is not active because all available functions "
@@ -977,6 +1426,7 @@ class ProgrammaticToolRuntime:
         self._store.clear()
         self._media.clear()
         self._ledger.clear()
+        self._warned_literal_conflict = False
         self.reset_description_baseline()
         # The tools are unchanged; only names from earlier in the conversation are forgotten.
         self._catalog = replace(self._catalog, retired=frozenset())
@@ -1032,17 +1482,20 @@ class ProgrammaticToolRuntime:
         return call
 
     async def _checkout(self, catalog: PtcCatalog) -> AsyncMontySession:
-        """Check out a fresh sandbox for one run; nothing but the store carries between runs."""
+        """Each checkout starts without any interpreter state from a previous call."""
         if self._pool is None:
             from pydantic_monty import AsyncMonty
 
             self._pool = await self._pool_stack.enter_async_context(
                 AsyncMonty(min_processes=1, max_processes=2)
             )
+        stubs = catalog.type_check_stubs
+        if catalog.literal_blocks:
+            stubs += "\nliterals: dict[str, str]\n"
         return self._pool.checkout(
             script_name="ptc.py",
             type_check=self._settings.type_check,
-            type_check_stubs=catalog.type_check_stubs if self._settings.type_check else None,
+            type_check_stubs=stubs if self._settings.type_check else None,
             type_check_format="concise",
             limits={
                 "max_feed_duration_secs": self._settings.max_duration_seconds,
@@ -1055,32 +1508,70 @@ class ProgrammaticToolRuntime:
         self,
         session: AsyncMontySession,
         code: str,
-        lookup: dict[str, Callable[..., Awaitable[Any]]],
+        lookup: dict[str, Callable[..., Any]],
         output: _PrintedOutput,
         files: SandboxFilesystem,
         cwd: str | None,
+        stored_exec: StoredExec | None,
+        cell: HelperCell,
+        plan: HelperPlan | None,
+        calls: _NestedCalls,
+        *,
+        inputs: dict[str, dict[str, str]] | None,
     ) -> Any:
-        from pydantic_monty import MontyTypingError
+        from pydantic_monty import MontyRuntimeError, MontySyntaxError, MontyTypingError
 
-        try:
-            return await session.feed_run(
-                code,
-                external_lookup=lookup,
-                print_callback=output.append,
-                os=files,
-                cwd=cwd,
-            )
-        except MontyTypingError as exc:
-            if not _only_false_positives(exc.display(), code):
+        async def run(script: str, *, skip_type_check: bool = False) -> Any:
+            if plan and plan.counter:
+                plan.entered = None
+            try:
+                value = await session.feed_run(
+                    script,
+                    inputs=inputs,
+                    external_lookup=lookup,
+                    print_callback=output.append,
+                    os=files,
+                    cwd=cwd,
+                    skip_type_check=skip_type_check,
+                )
+            except MontyRuntimeError:
+                # A helper can have been entered even if it or its caller later raised.
+                if plan and plan.counter:
+                    await plan.measure(session)
                 raise
-        return await session.feed_run(
-            code,
-            external_lookup=lookup,
-            print_callback=output.append,
-            os=files,
-            cwd=cwd,
-            skip_type_check=True,
-        )
+            if plan and plan.counter:
+                await plan.measure(session)
+            return value
+
+        if plan and plan.selected:
+            # The whole dependency closure in one checked feed. No external,
+            # filesystem or print callbacks, and never execute a decorator.
+            plan.checking_declarations = True
+            await session.feed_run(plan.source)
+            plan.checking_declarations = False
+            code = plan.caller
+            if not code.strip():
+                return None
+        if not stored_exec or not (plan and plan.strict):
+            try:
+                return await run(code)
+            except MontyTypingError as exc:
+                detail = exc.display()
+                if not stored_exec or stored_exec.name not in undefined_names(detail):
+                    if (plan and plan.strict) or not _only_false_positives(detail, code):
+                        raise
+                    return await run(code, skip_type_check=True)
+
+        # No caller has run. With native helpers, never run the original exec.
+        # Define the function without callbacks, then check the entire caller.
+        try:
+            await session.feed_run(stored_exec.source)
+        except (MontyTypingError, MontySyntaxError, MontyRuntimeError) as exc:
+            exc.add_note(f"In stored definition of `{stored_exec.name}`:")
+            raise
+        loader = self._store.checked_loader(stored_exec.key, stored_exec.source, cell=cell)
+        lookup["load"] = calls.guard(loader) if self.helper_preview else loader
+        return await run(stored_exec.caller)
 
     def _success(
         self,
@@ -1089,14 +1580,23 @@ class ProgrammaticToolRuntime:
         stats: _ExecutionStats,
         started: float,
         catalog: PtcCatalog,
+        receipt: str = "",
     ) -> CallToolResult:
         sections = [_header("completed", stats, started)]
+        if receipt:
+            sections.append(receipt)
         printed = output.render()
         if printed:
             sections.append(f"Output:\n{printed}")
         if value is not None:
             sections.append(f"Result:\n{render_value(value)}")
-        if not printed and value is None and not stats.running and not stats.media_staged:
+        if (
+            not receipt
+            and not printed
+            and value is None
+            and not stats.running
+            and not stats.media_staged
+        ):
             sections.append("(no output; print() values or end with an expression)")
         if _UNAWAITED_CALL.search("\n".join(sections)):
             sections.append(
@@ -1482,8 +1982,13 @@ def _header(status: str, stats: _ExecutionStats, started: float) -> str:
     return header
 
 
+def _with_notes(exc: Exception, detail: str) -> str:
+    """Monty's display() omits the stored-definition context added by _feed."""
+    return "\n".join([*getattr(exc, "__notes__", ()), detail])
+
+
 def _syntax_error_result(report: str) -> CallToolResult:
-    if "Source is too deeply nested" in report:
+    if _NESTING_ERROR in report:
         report += "\nHint: Split deeply nested expressions into smaller steps."
     return _error_result("Syntax error; the code was NOT executed.\n" + report)
 

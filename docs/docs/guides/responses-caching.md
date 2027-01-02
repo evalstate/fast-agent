@@ -34,7 +34,7 @@ See OpenAI's [Keep the prefix unchanged](https://developers.openai.com/api/docs/
 
 For **GPT-6.3 Astra and GPT-6.2 Astra/Sol on Responses, Codex and Copilot**,
 and **GPT-6 Astra on Responses and Codex**, in standard single-agent mode,
-changing effort preserves the original request-level
+changing between fixed efforts preserves the original request-level
 `reasoning.effort`. Before the next user message, fast-agent inserts:
 
 ```json
@@ -42,10 +42,31 @@ changing effort preserves the original request-level
 ```
 
 The effective effort persists until another change, including decreases.
-Unchanged effort does not create an update. Changes during a tool-result
+Unchanged effort does not create an update. Changes between fixed efforts during a tool-result
 continuation (including error text and staged tool media) wait until the next
 genuine user turn. Codex's `reasoning.context:
 all_turns` remains unchanged.
+
+On GPT-6.3 Astra, entering or leaving
+[Persistent](../models/providers/openai.md#persistent-reasoning) can take effect
+immediately after tool results. The two routes use different protocols:
+
+- **Public Responses:** changing modes starts a fresh request baseline. Every
+  Persistent request repeats `reasoning.experimental.persistent.deadline="24h"`
+  and the hosted `clock`, with no `reasoning.effort`. With `store=false`, the
+  client preserves ordered output including timing items, encrypted reasoning,
+  message phases and tool exchanges. On a live socket the latest response ID
+  can replace that prefix. A reconnect or session resume replays it.
+  Restating Persistent in a `configuration_update` would renew the deadline:
+  fast-agent only does this when a **new prompt** interrupts unfinished work,
+  including after expiry. A tool result, steer or checkpoint isn't a new prompt.
+- **Codex OAuth:** fast-agent records its local clock readings with each response
+  and replays the original timestamps and developer instructions. Codex's wire
+  effort `disabled` is specific to this route.
+
+After [WebSocket steering](../models/providers/openai.md#steering-in-live), the
+next request replays committed history on a fresh connection to avoid applying a
+queued instruction twice. Switching providers doesn't transfer Persistent state.
 
 Assistant channels record the **effective** effort used for each request:
 `response.reasoning.effort` reports the original baseline, not the effective
@@ -92,14 +113,18 @@ also rejects histories containing updates. The API separately permits explicit
 `compaction_trigger` items in `/responses`, which fast-agent uses for
 [provider-native checkpoints](compaction.md#openai-provider-native-checkpoints)
 on Responses, Codex Responses, and Copilot GPT models. A checkpoint resets the effective effort and format, so
-fast-agent sends a fresh desired-effort update (and any non-text format) before the next
-user message, as the API requires.
+fast-agent restates fixed effort and any non-text format before the next user
+message. Public Persistent keeps the service's cutoff instead of renewing it.
 
 `RequestParams.metadata["prompt_cache_key"]` overrides the generated key.
 The latest explicit key remains in use on subsequent turns and resume.
-For these models, `metadata["reasoning"]["effort"]` selects the **desired** effort, not a
-replacement baseline; other reasoning options are retained. Use direct metadata
-for these options, not `extra_body`. `extra_body.model` overrides into or out of
+For these models, `metadata["reasoning"]["effort"]` selects the **desired** fixed
+effort while preserving the original baseline. Select Persistent with
+`?reasoning=persistent` or the corresponding provider's `reasoning` setting.
+fast-agent rejects conflicting effort and experimental overrides. In API
+Persistent mode, don't override the tools, enable storage or background mode,
+or use `conversation`, `truncation` or multi-agent requests.
+Supply other reasoning options directly in metadata. `extra_body.model` overrides into or out of
 these models are rejected. Raw `input` and `previous_response_id` overrides are rejected
 for managed configuration-update history because they bypass the persisted turn boundaries.
 WebSocket continuation remains automatic.

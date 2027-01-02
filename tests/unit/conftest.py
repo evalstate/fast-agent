@@ -9,8 +9,8 @@ import pytest
 import fast_agent.config as config_module
 from fast_agent.constants import FAST_AGENT_RUNTIME_HOME
 from fast_agent.llm.model_overlays import clear_ephemeral_model_overlays
+from fast_agent.mcp import background_wake
 from fast_agent.session import reset_session_manager
-from fast_agent.ui import notification_tracker
 from fast_agent.ui.console import configure_console_stream
 
 if TYPE_CHECKING:
@@ -64,13 +64,13 @@ def reset_shared_console_stream() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def isolate_prompt_runtime_state() -> Iterator[None]:
     """Keep toolbar notifications and runtime overlays local to each unit test."""
-    notification_tracker.clear()
+    background_wake.clear_mcp_event_counts()
     clear_ephemeral_model_overlays()
     try:
         yield
     finally:
         clear_ephemeral_model_overlays()
-        notification_tracker.clear()
+        background_wake.clear_mcp_event_counts()
 
 
 @pytest.fixture(autouse=True)

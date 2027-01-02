@@ -34,6 +34,21 @@ Enter prompts as usual and use `/exit` to finish. For a one-shot run, add
 `-m "..."`. Recording is independent of the terminal interface and works
 with `--no-home`.
 
+By default, `go --atif2` (also `--atif2-output`) records **without saving
+a resumable session**, even when `session_history: true`. The ATIF event
+journal is not a session store. You can still request `--results` or
+`--trajectory-output` on the same run.
+
+To save both a recording and a session, add `--atif2-with-session`. This
+enables session history for this invocation even if it is disabled in your
+configuration. It requires a recording path and cannot be combined with
+`--no-home` or `--isolated`. Use it with `--resume` to record a continuation:
+
+```bash
+fast-agent go --atif2 first.atif.jsonl --atif2-with-session
+fast-agent go --resume latest --atif2 next.atif.jsonl --atif2-with-session
+```
+
 | File | Contents | Availability |
 | --- | --- | --- |
 | `run.atif-e.jsonl` | Append-only event journal, including intermediate usage reports and tool dispatches. | During and after execution. |
@@ -84,6 +99,34 @@ Child trajectories record their own instructions. The field is absent if
 there is no model request or the initial prompt is empty. Later changes do
 not overwrite it. Check for private context from instruction templates before
 sharing either file.
+
+### Record a branch change in a local journal
+
+Ordinary `go` sessions use the [v9 journal](sessions.md) by default on
+local POSIX filesystems. The dedicated `session journal chat --atif` command
+always keeps its session. To try a rewind without contacting a provider,
+use this single-agent host with the offline passthrough model:
+
+```bash
+work=$(mktemp -d)
+fast-agent --workspace "$work" session journal chat --atif "$work/run.atif.jsonl" \
+  -m A -m B -m '/history rewind 2' -m C
+fast-agent --workspace "$work" session journal branches latest
+```
+
+The selected branch `b2` contains A and C. The **live recording** also
+contains B: rewind preserved the work and did not send the draft again.
+Look for `session.navigation` in the event log to distinguish a switch from
+a rewind. If the target predates capture, the link reports a gap instead
+of inventing a parent event.
+
+For a **saved ATIF v1.8 export** of only the original A, B conversation,
+use a new output file. Export does not switch the selected branch.
+
+```bash
+fast-agent --workspace "$work" session journal export latest \
+  --branch b1 --format atif --output "$work/original.json"
+```
 
 ## Example recordings
 
@@ -288,7 +331,7 @@ A Herdr worker runs in a separate process. In a
 start the coordinator with local shell access:
 
 ```bash
-fast-agent go --shell --herdr --atif2 coordinator.atif.jsonl
+fast-agent go --shell --herdr --atif2 coordinator.atif.jsonl --atif2-with-session
 ```
 
 Request a worker explicitly, for example:
@@ -303,8 +346,11 @@ a one-shot command does not wait for it.
 ### Worker files and lifecycle
 
 For a built-in fast-agent worker, `herdr_delegate` passes a new `--atif2`
-path to the child. Each launch gets a unique filename, even if the name
-`review` is reused. The default layout for one worker is:
+path to the child and passes `--atif2-with-session` when the coordinator
+also saves a session. Without that flag, both processes still write ATIF
+files, but there is no live session to link them. Each launch gets a unique
+filename, even if the name `review` is reused. The default layout for one
+worker is:
 
 ```text
 coordinator.atif-e.jsonl
@@ -366,9 +412,10 @@ identify recordings, not terminal names or filenames.
 
 fast-agent does not rewrite a template's command line. A fresh interactive
 fast-agent process started by a template or `hc run` can inherit capture
-when it joins a verified live local parent session. An explicit child
-`--atif2` path takes precedence. In that case, check the specified location
-rather than the default directory.
+when it joins a verified live local parent session. This inherited capture
+does not turn off the child's session. An explicit child `--atif2` path
+takes precedence and records independently unless you also pass
+`--atif2-with-session` to the child.
 
 Automatic discovery does not apply to a remote, resumed, isolated or
 `--no-home` child. Use an explicit recording path for independent captures.
@@ -689,6 +736,7 @@ ATIF totals.
 | Source | Built-in kinds |
 | --- | --- |
 | Request, replay or resumed turn | `model.request`, `model.input_transform`, `model.replay`, `turn.resumed` |
+| [Local journal](#record-a-branch-change-in-a-local-journal) | `session.navigation`, `session.continuation`, `session.child`, `session.attempt` |
 | Reasoning guard | `repetition.dispatch`, `repetition.cleanup`, `repetition.terminated` |
 | Rejection, interruption, nested or undeclared execution | `action.interrupted`, `action.dispatched`, `action.canonical`, `action.received`; `action.rejected` and `action.child` only for otherwise unrepresented events |
 | Tool loop, transformed observations and generated final messages | `interrupted_tool_repair`, `tool_loop_error`, `tool_observation`, `tool_media`, `media.generated`, `structured_finalization`, `synthetic_final` |

@@ -1,15 +1,14 @@
 from pathlib import Path
 
-from fast_agent.llm.model_selection import CatalogModelEntry
+from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
-    LLAMACPP_PROVIDER_KEY,
     ModelPickerSnapshot,
     OverlayPickerAccess,
     ProviderCredentialSummary,
     ProviderOption,
 )
-from fast_agent.ui.model_picker_state import LocalLlamaCppModel, ModelPickerController
+from fast_agent.ui.model_picker_state import ModelPickerController
 
 
 def _provider(
@@ -37,7 +36,6 @@ def test_bare_wire_id_does_not_move_current_chat_to_metered_provider() -> None:
         initial_provider="codexresponses",
         initial_model_spec=wire_id,
         default_model=wire_id,
-        unified=True,
     )
     current = controller.selected_row()
     assert current and current.is_current and current.provider_key == "codexresponses"
@@ -56,10 +54,8 @@ def test_unified_ready_keeps_recent_order_exact_tuning_and_initial_cursor() -> N
         ),
         initial_model_spec=tuned,
         recent_models=(recent, tuned, "anthropic.claude-opus-5-5", "google.gemini-2.5-pro"),
-        unified=True,
     )
 
-    assert controller.unified
     assert [tab.label for tab in controller.tabs[:3]] == ["Ready", "My Models", "Not ready"]
     assert all(tab.key != "recent" for tab in controller.tabs)
     assert controller.active_tab.key == "ready"
@@ -70,7 +66,6 @@ def test_unified_ready_keeps_recent_order_exact_tuning_and_initial_cursor() -> N
 
     controller.set_query("google")
     assert not controller.visible_rows()
-    assert not controller.widened_all_providers
     assert controller.select_tab("not-ready")
     assert [row.provider_key for row in controller.visible_rows()] == ["google"]
     assert not controller.select_tab("connect")
@@ -83,7 +78,6 @@ def test_unified_provider_filter_is_qualified_and_ready_search_ranks_plan_first(
             _provider(Provider.ANTHROPIC, True, ("opus", "claude-opus-5-5")),
             _provider(Provider.CODEX_RESPONSES, True, ("codexplan", "codexresponses.gpt-5.6-sol")),
         ),
-        unified=True,
     )
     assert controller.visible_rows()[0].provider_key == "codexresponses"
     controller.end()
@@ -94,10 +88,10 @@ def test_unified_provider_filter_is_qualified_and_ready_search_ranks_plan_first(
         "responses",
     ]
     controller.end()
-    controller.backspace_query()
+    controller.set_query(controller.query[:-1])
     assert controller.cursor == 0
     controller.end()
-    controller.append_query("l")
+    controller.set_query(controller.query + "l")
     assert controller.cursor == 0
 
     assert controller.select_tab("anthropic")
@@ -125,7 +119,6 @@ def test_unified_alias_remains_a_distinct_route_and_never_shadows_a_catalog_row(
         ),
         initial_model_spec="local-opus?reasoning=high",
         recent_models=("local-opus?reasoning=high",),
-        unified=True,
     )
     assert controller.active_tab.key == "ready"
     row = controller.selected_row()
@@ -168,7 +161,7 @@ def test_unified_overlay_status_filters_ready_but_keeps_all_aliases_in_overlays(
             "independent": OverlayPickerAccess(credential_label="no auth"),
         },
     )
-    controller = ModelPickerController(snapshot, unified=True)
+    controller = ModelPickerController(snapshot)
     assert [row.selected_value for row in controller.visible_rows()] == ["independent"]
     assert controller.select_tab("not-ready")
     assert [row.selected_value for row in controller.visible_rows()] == ["missing"]
@@ -189,7 +182,6 @@ def test_unified_deferred_oauth_follows_exact_selected_route_under_search() -> N
             ),
         ),
         initial_model_spec=tuned,
-        unified=True,
     )
     assert controller.active_tab.key == "not-ready"
     controller.set_query("sol")
@@ -217,7 +209,6 @@ def test_unified_copilot_probe_keeps_same_route_when_status_group_changes() -> N
             _provider(Provider.COPILOT, False, ("copilot-sol", spec)),
         ),
         recent_models=(spec,),
-        unified=True,
     )
     assert controller.active_tab.key == "not-ready"
     controller.end()
@@ -237,10 +228,9 @@ def test_unified_copilot_probe_keeps_same_route_when_status_group_changes() -> N
 def test_unified_local_shortcuts_open_my_models_and_preserve_paths(tmp_path: Path) -> None:
     config_path = tmp_path / "fastagent.config.yaml"
     controller = ModelPickerController(
-        _snapshot(ProviderOption(None, False, (), key=LLAMACPP_PROVIDER_KEY)),
+        _snapshot(_provider(Provider.GENERIC, True)),
         config_path=config_path,
         start_path=tmp_path,
-        unified=True,
     )
     assert controller.config_path == config_path
     assert controller.start_path == tmp_path
@@ -251,14 +241,108 @@ def test_unified_local_shortcuts_open_my_models_and_preserve_paths(tmp_path: Pat
         assert controller.active_tab.label == "My Models"
 
 
-def test_non_unified_picker_keeps_llamacpp_discovery_on_local_tab() -> None:
-    controller = ModelPickerController(
-        _snapshot(ProviderOption(None, False, (), key=LLAMACPP_PROVIDER_KEY)),
-        unified=False,
+def _catalog_provider(provider: Provider, *, active: bool = True) -> ProviderOption:
+    return ProviderOption(
+        provider, active, ModelSelectionCatalog.CATALOG_ENTRIES_BY_PROVIDER[provider]
     )
-    assert controller.select_tab("llamacpp")
-    assert controller.active_tab.key == "local"
-    assert "Discover local llama.cpp" in controller.visible_rows()[0].option.label
-    model = LocalLlamaCppModel("Qwen", "openresponses.Qwen", status="loaded")
-    controller.set_llamacpp_models([model])
-    assert any(row.llamacpp_model == model for row in controller.visible_rows())
+
+
+def test_filter_finds_alias_behind_another_providers_label() -> None:
+    recent = "hf.zai-org/GLM-5.3:deepinfra?temperature=0.5"
+    controller = ModelPickerController(
+        _snapshot(_catalog_provider(Provider.ZAI), _catalog_provider(Provider.HUGGINGFACE)),
+        recent_models=(recent,),
+    )
+    controller.set_query("glm53")
+    result = controller.selected_result()
+    assert result and result.resolved_model == "hf.zai-org/GLM-5.3:deepinfra"
+    assert any(row.provider_key == "zai" for row in controller.visible_rows())
+    controller.clear_query()
+    assert controller.visible_rows()[0].selected_value == recent
+    controller.set_query("GLM53")
+    assert controller.select_tab("hf")
+    assert controller.selected_result() == result
+
+
+def test_filter_preserves_variants_and_merges_synonyms_with_identical_settings() -> None:
+    controller = ModelPickerController(
+        _snapshot(
+            _catalog_provider(Provider.RESPONSES),
+            _catalog_provider(Provider.CODEX_RESPONSES),
+        )
+    )
+    base = "codexresponses.gpt-6.3-astra"
+    for tab in ("ready", "codexresponses"):
+        assert controller.select_tab(tab)
+        controller.clear_query()
+        assert [
+            row.selected_value
+            for row in controller.visible_rows()
+            if row.selected_value.startswith(base)
+        ] == [f"{base}?reasoning=high", f"{base}?reasoning=persistent"]
+        controller.set_query("persistent")
+        result = controller.selected_result()
+        assert result and result.resolved_model == f"{base}?reasoning=persistent"
+        controller.set_query("codexplan")
+        result = controller.selected_result()
+        assert result and result.resolved_model == f"{base}?reasoning=high"
+
+
+def test_unavailable_alias_does_not_offer_a_metered_description_as_default() -> None:
+    controller = ModelPickerController(
+        _snapshot(
+            _catalog_provider(Provider.RESPONSES),
+            _catalog_provider(Provider.CODEX_RESPONSES, active=False),
+        )
+    )
+    controller.set_query("persistent")
+    row = controller.selected_row()
+    assert row and row.provider_key == "codexresponses"
+    assert not row.provider_available and row.option.activation_action
+    assert controller.select_tab("not-ready")
+    row = controller.selected_row()
+    assert row and row.selected_value == "codexresponses.gpt-6.3-astra?reasoning=persistent"
+    controller.apply_oauth_status(
+        Provider.CODEX_RESPONSES, ProviderCredentialSummary(True, "OAuth")
+    )
+    assert controller.active_tab.key == "ready"
+    row = controller.selected_row()
+    assert row and row.provider_available
+
+
+def test_variant_survives_recent_deduplication_and_auth_refresh() -> None:
+    base = "codexresponses.gpt-6.3-astra"
+    sustained = f"{base}?reasoning=persistent"
+    ordinary = f"{base}?reasoning=high"
+    controller = ModelPickerController(
+        _snapshot(_catalog_provider(Provider.CODEX_RESPONSES)),
+        recent_models=(sustained, ordinary),
+        initial_model_spec="persistent",
+        default_model="astra",
+    )
+    assert [r.selected_value for r in controller.visible_rows() if r.is_recent] == [sustained]
+    assert [r.option.spec for r in controller.visible_rows() if r.is_current] == [sustained]
+    assert [r.option.spec for r in controller.visible_rows() if r.is_default] == [ordinary]
+    controller.apply_oauth_status(
+        Provider.CODEX_RESPONSES, ProviderCredentialSummary(True, "OAuth")
+    )
+    row = controller.selected_row()
+    assert row and row.option.spec == sustained
+    controller.set_query("astra")
+    result = controller.selected_result()
+    assert result and result.resolved_model == ordinary
+
+
+def test_alias_with_suffix_and_explicit_query_merges_preset_defaults_and_keeps_raw_query() -> None:
+    controller = ModelPickerController(
+        _snapshot(_catalog_provider(Provider.HUGGINGFACE)),
+        recent_models=(
+            "kimi26:fireworks-ai?reasoning=off",
+            "kimi26?reasoning=off&temperature=0.70",
+        ),
+    )
+
+    assert [row.selected_value for row in controller.visible_rows() if row.is_recent] == [
+        "hf.moonshotai/Kimi-K2.6:fireworks-ai?temperature=1.0&top_p=0.95&reasoning=off",
+        "hf.moonshotai/Kimi-K2.6:deepinfra?top_p=0.95&reasoning=off&temperature=0.70",
+    ]

@@ -25,6 +25,8 @@ from fast_agent.ui.model_recents import load_recents
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fast_agent.session.snapshot import SessionSnapshot
+
 
 def _request(config: Path, home: Path) -> AgentRunRequest:
     return AgentRunRequest(
@@ -83,10 +85,9 @@ async def test_startup_passes_exact_selection_and_records_only_durable_specs(
         return ModelPickerOutcome(
             provider="generic",
             selected_model=spec,
-            resolved_model=spec,
         )
 
-    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose)
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose)
     chosen = await select_model_from_picker(_request(config, home), config_payload={})
     assert chosen == spec
     assert load_recents(home) == expected_recents
@@ -121,44 +122,44 @@ def test_temporary_model_does_not_replace_last_used(
 async def test_startup_resume_skips_missing_temporary_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.tool_agent import ToolAgent
+    from fast_agent.mcp.prompt import Prompt
     from fast_agent.session.session_manager import SessionManager
-    from fast_agent.session.snapshot import (
-        SessionAgentSnapshot,
-        SessionModelOverlayRef,
-        SessionSnapshot,
-    )
+    from fast_agent.session.snapshot import SessionModelOverlayRef
 
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr("fast_agent.llm.model_overlays._EPHEMERAL_MODEL_OVERLAYS", {})
     config = tmp_path / "fast-agent.yaml"
     config.write_text("default_model: playback\n", encoding="utf-8")
     manager = SessionManager(home_override=tmp_path)
-    history_file = "history_agent.json"
+    agent = ToolAgent(AgentConfig("agent"))
+    agent.load_message_history([Prompt.user("saved context")])
 
-    def seed(session_id: str, agent: SessionAgentSnapshot) -> None:
+    async def seed(
+        session_id: str, model_spec: str, overlay: SessionModelOverlayRef | None = None
+    ) -> None:
         session = manager.create_session_with_id(session_id)
-        (session.directory / history_file).write_text("[]", encoding="utf-8")
+        await session.save_history(agent, checkpoint=True)
 
         def update(snapshot: SessionSnapshot) -> None:
-            snapshot.continuation.active_agent = "agent"
-            snapshot.continuation.agents["agent"] = agent
+            saved = snapshot.continuation.agents["agent"]
+            saved.model_spec = model_spec
+            if overlay is not None:
+                saved.model_overlay_refs = [overlay]
 
         session.patch_snapshot(update)
 
     try:
-        seed(
-            "session-durable", SessionAgentSnapshot(history_file=history_file, model_spec="haiku45")
-        )
-        seed(
+        await seed("session-durable", "haiku45")
+        await seed(
             "session-newer-temp",
-            SessionAgentSnapshot(
-                history_file=history_file,
-                model_spec="vllm-temporary?context_window=4096",
-                model_overlay_refs=[SessionModelOverlayRef(ref=str(tmp_path / "<model-url>"))],
-            ),
+            "vllm-temporary?context_window=4096",
+            SessionModelOverlayRef(ref=str(tmp_path / "<model-url>")),
         )
     finally:
         manager.close()
+        await agent.shutdown()
 
     async def choose(**kwargs: Any) -> StartupSession:
         previous = kwargs["load_session"]()
@@ -167,7 +168,7 @@ async def test_startup_resume_skips_missing_temporary_model(
         assert kwargs["load_sessions"]() == (previous,)
         return previous
 
-    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose)
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose)
     choice = await select_model_from_picker(_request(config, tmp_path), config_payload={})
     assert isinstance(choice, StartupSession)
     assert choice.session_id == "session-durable"

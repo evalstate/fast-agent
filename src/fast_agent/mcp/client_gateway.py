@@ -84,6 +84,7 @@ class MCPClientHooks:
     no_home: bool = False
     stderr_line_handler: Callable[[str], None] | None = None
     http_response_handler: HttpResponseHandler | None = None
+    oauth_result_handler: Callable[[bool], None] | None = None
     oauth_event_handler: OAuthEventHandler | None = None
     emit_oauth_console_output: bool | None = None
     oauth_abort_event: threading.Event | None = None
@@ -120,7 +121,7 @@ def resolve_oauth_mode(
 
 
 def resolve_effective_mcp_auth_mode(
-    server_config: MCPServerSettings,
+    server_config: MCPServerSettings, *, trigger_oauth: bool | None = None
 ) -> EffectiveMCPAuthMode:
     """Project the runtime authentication policy for status and diagnostics."""
     if server_config.management == "provider":
@@ -132,7 +133,7 @@ def resolve_effective_mcp_auth_mode(
             return "bearer"
         return "forwarded"
 
-    oauth_mode = resolve_oauth_mode(server_config, trigger_oauth=None)
+    oauth_mode = resolve_oauth_mode(server_config, trigger_oauth=trigger_oauth)
     if oauth_mode == "force":
         return "oauth"
     if _has_user_auth_headers(server_config):
@@ -363,9 +364,28 @@ def _create_transport(
                 options["follow_redirects"] = True
         elif url.lower().startswith("https://"):
             options["verify"] = http_tls_context()
-        if config.transport == "http":
-            options["event_hooks"] = _http_diagnostic_hooks(server_name, hooks)
-        return httpx2.AsyncClient(headers=headers, timeout=timeout, auth=auth, **options)
+        events = _http_diagnostic_hooks(server_name, hooks) if config.transport == "http" else None
+        observe = hooks.oauth_result_handler
+        if auth is not None and observe is not None:
+            # An automatic OAuth provider can also serve anonymous requests. Only
+            # count a successful authenticated exchange at the MCP endpoint itself.
+            endpoint = httpx2.URL(url)
+
+            async def record_oauth(response: httpx2.Response) -> None:
+                if response.request.url != endpoint:
+                    return
+                if response.status_code in (401, 403):
+                    observe(False)
+                elif response.is_success and response.request.headers.get(
+                    "Authorization", ""
+                ).startswith("Bearer "):
+                    observe(True)
+
+            events = events or {}
+            events.setdefault("response", []).append(record_oauth)
+        return httpx2.AsyncClient(
+            headers=headers, timeout=timeout, auth=auth, event_hooks=events, **options
+        )
 
     if config.transport == "sse":
         return sse_client(

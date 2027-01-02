@@ -1,8 +1,8 @@
 from copy import deepcopy
+from typing import Literal
 
 import pytest
-from openai.lib._pydantic import _ensure_strict_json_schema, to_strict_json_schema
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from fast_agent.llm.provider.openai.llm_openai import OpenAILLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
@@ -71,17 +71,34 @@ def test_sanitize_response_format_schema_requires_all_properties() -> None:
     assert "default" not in sanitized["properties"]["context"]
 
 
-def test_sanitize_response_format_schema_matches_openai_sdk_strictifier() -> None:
+def test_sanitize_response_format_schema_preserves_typed_mapping() -> None:
     schema = StructuredSample.model_json_schema()
-    expected = deepcopy(schema)
 
     sanitized = sanitize_response_format_schema(schema)
-    _ensure_strict_json_schema(expected, path=(), root=expected)
 
-    assert sanitized == expected
-    assert sanitized == to_strict_json_schema(StructuredSample)
+    assert sanitized["required"] == ["name", "count", "tags"]
     assert sanitized["properties"]["tags"]["additionalProperties"] == {"type": "string"}
     assert schema["required"] == ["name", "tags"]
+
+
+def test_strict_response_format_uses_any_of_for_disjoint_tagged_variants() -> None:
+    class Success(BaseModel):
+        kind: Literal["success"]
+        value: int
+
+    class Failure(BaseModel):
+        kind: Literal["failure"]
+        reason: str
+
+    class Result(BaseModel):
+        outcome: Success | Failure = Field(discriminator="kind")
+
+    schema = Result.model_json_schema()
+    response_format = ResponsesLLM.schema_to_response_format(schema)
+    outcome = response_format["json_schema"]["schema"]["properties"]["outcome"]
+
+    assert "oneOf" not in outcome
+    assert outcome["anyOf"] == schema["properties"]["outcome"]["oneOf"]
 
 
 @pytest.mark.parametrize("llm_type", [OpenAILLM, ResponsesLLM])

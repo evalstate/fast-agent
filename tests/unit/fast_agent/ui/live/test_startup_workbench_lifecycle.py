@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import io
 import sys
+import time
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -23,6 +24,9 @@ from fast_agent.ui.startup_screen import (
     startup_screen_pending,
     startup_screen_scope,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _make_request(
@@ -129,6 +133,7 @@ def headless(monkeypatch: pytest.MonkeyPatch) -> None:
     original = WorkbenchApp.run_async
 
     async def run(self: WorkbenchApp, **kwargs: Any) -> str | None:
+        kwargs.setdefault("size", (100, 25))
         return await original(self, headless=True, **kwargs)
 
     monkeypatch.setattr(WorkbenchApp, "run_async", run)
@@ -192,7 +197,7 @@ async def test_external_cancellation_is_not_user_exit(headless: None) -> None:
 
 
 @pytest.mark.asyncio
-async def test_failure_without_input_exits_and_replays_stderr(
+async def test_other_failures_without_input_exit_and_replay_stderr(
     headless: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     with startup_screen_scope(), pytest.raises(SystemExit) as exc:
@@ -202,6 +207,52 @@ async def test_failure_without_input_exits_and_replays_stderr(
     assert exc.value.code == 1
     assert wb.task.done()
     assert "Server Initialization Error: boom" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_server_failure_keeps_diagnostics_in_workbench_and_redirected_stderr(
+    headless: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fast_agent.core.error_handling import handle_error
+    from fast_agent.core.exceptions import ServerInitializationError
+    from fast_agent.ui.live.widgets import LifecycleWhisperWidget, LiveComposer
+
+    async def inspect_failure(app: WorkbenchApp) -> None:
+        try:
+            async with asyncio.timeout(3):
+                while not (
+                    app.is_startup_failed and isinstance(app.focused, LifecycleWhisperWidget)
+                ):
+                    await asyncio.sleep(0.01)
+            assert not app.query_one(LiveComposer).display
+            assert "ctrl+d to quit" in app._render_keybar(cols=24).plain
+            assert "edit queue" not in _status_bar(app)
+            assert "pkg_resources" in app.focused._render_header().plain
+            app.focused.toggle_expanded()
+            assert "import pkg_resources" in app.focused._render_body().plain
+        finally:
+            app.exit("ctrl_d")
+
+    error = ServerInitializationError(
+        "MCP Server: 'concierge': Failed to initialize - see details.",
+        "ConnectionClosedError: Connection closed",
+        server_name="concierge",
+        stdio_stderr=(
+            "Recent stderr from stdio server:\n"
+            "  Traceback (most recent call last):\n"
+            '  File "concierge/templater.py", line 4, in <module>\n'
+            "    import pkg_resources\n"
+            "  ModuleNotFoundError: No module named 'pkg_resources'"
+        ),
+    )
+    with startup_screen_scope(), pytest.raises(SystemExit) as exc:
+        async with startup_workbench(default_agent="main") as wb:
+            check = asyncio.create_task(inspect_failure(wb.app))
+            handle_error(error, "MCP Server Startup Error")
+            raise SystemExit(1) from error
+    await check
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.count("import pkg_resources") == 1
 
 
 @pytest.mark.asyncio
@@ -233,6 +284,98 @@ async def test_startup_status_names_the_connecting_server(headless: None) -> Non
             wb.adopt()
             wb.app.exit("ctrl_d")
             await wb.task
+
+
+@pytest.mark.asyncio
+async def test_parallel_stdio_progress_through_real_sdk(
+    headless: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.context import Context
+    from fast_agent.mcp.mcp_aggregator import MCPAggregator
+    from fast_agent.mcp_server_registry import ServerRegistry
+    from fast_agent.ui.live.chrome import ChromeStatic
+
+    # Hold each peer at an actual protocol boundary without fetching any packages.
+    script = """
+import json, sys, time
+from pathlib import Path
+
+name = sys.argv[1]
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "server/discover":
+        if name == "croncierge":
+            print("Downloading example (2 MiB)", file=sys.stderr, flush=True)
+        while not Path("release").exists():
+            time.sleep(0.01)
+        reply = {"error": {"code": -32601, "message": "Unknown method"}}
+    elif msg["method"] == "initialize":
+        while name == "notes" and not Path("ready").exists():
+            time.sleep(0.01)
+        reply = {"result": {"protocolVersion": msg["params"]["protocolVersion"],
+                 "serverInfo": {"name": name, "version": "1"}, "capabilities": {}}}
+    elif msg["method"] == "tools/list":
+        reply = {"result": {"tools": []}}
+    else:
+        reply = {"result": {}}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **reply}), flush=True)
+"""
+    names = ["croncierge", "notes"]
+    registry = ServerRegistry()
+    for name in names:
+        registry.register_central(
+            name,
+            MCPServerSettings(
+                name=name,
+                transport="stdio",
+                command=sys.executable,
+                args=["-c", script, name],
+                cwd=str(tmp_path),
+            ),
+        )
+    settings = Settings()
+    settings._mcp_startup_mode = "interactive"
+    context = Context(server_registry=registry, config=settings)
+
+    async def start() -> None:
+        async with MCPAggregator(server_names=names, context=context) as agg:
+            assert agg.list_attached_servers() == names
+
+    with startup_screen_scope():
+        async with startup_workbench(
+            default_agent="main", settings=settings, model="passthrough"
+        ) as wb:
+            wb.capture_prompts()
+            bar = wb.app.query_one("#keybar", ChromeStatic)
+            world = wb.app.store.world
+            async with asyncio.timeout(8), asyncio.TaskGroup() as group:
+                group.create_task(start())
+                try:
+                    while len(world.stdio_startups) < 2:
+                        await asyncio.sleep(0.01)
+                    assert "discovery" not in str(bar.content)
+                    # Advance only the display clock, not the actual startup deadline.
+                    monkeypatch.setattr(
+                        "fast_agent.ui.live.status_bar.time",
+                        SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() + 6),
+                    )
+                    while not all(
+                        word in str(bar.content) for word in ("downloading", "discovery")
+                    ):
+                        await asyncio.sleep(0.01)
+                    assert all(name in str(bar.content) for name in names)
+                    assert "example" not in str(bar.content)
+
+                    (tmp_path / "release").touch()
+                    while "legacy init" not in str(bar.content) or "croncierge" in str(bar.content):
+                        await asyncio.sleep(0.01)
+                    assert "notes" in str(bar.content)
+                finally:
+                    (tmp_path / "release").touch()
+                    (tmp_path / "ready").touch()
+            assert not world.stdio_startups
 
 
 def _status_bar(app: WorkbenchApp) -> str:

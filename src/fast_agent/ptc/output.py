@@ -55,8 +55,8 @@ def slice_file(path: str | pathlib.Path, start: int = 1, end: int | None = None)
 )
 
 SLICE_FILE_NOTE = (
-    " `print(slice_file(path, start=1, end=None))` (predefined, no `await`) shows numbered lines "
-    "(1-based, inclusive) with a header."
+    "- `print(slice_file(path, start=1, end=None))` shows numbered lines "
+    "(1-based, inclusive). No `await`.\n"
 )
 
 SHOW_HELPER = SandboxHelper(
@@ -136,25 +136,30 @@ _PRINT_NOTE = "`print(r['stderr'][-3000:], r['stdout'][-3000:])` or `print(show(
 _HELPERS_NOTE = (
     "`print(show(r))` previews exit_code, status, stderr and stdout (head/tail; default `n=40`)"
 )
-_SHOW_OPTIONS = (
-    "`show` accepts lists, `{label: r}` or `pattern='error|fail'` for numbered matches. "
-    "`r['truncated']` flags lost output (1M chars/stream). "
-    'Save: `await store("r", r)`.'
-)
+_SHOW_OPTIONS = "`show` accepts lists, `{label: r}` or `pattern='error|fail'` for numbered matches."
+
+
+def show_note(guidance: PtcOutputGuidance) -> str:
+    if guidance == "off":
+        return ""
+    preview = _HELPERS_NOTE if guidance == "helpers" else f"For shell output, use {_PRINT_NOTE}"
+    return f"- {preview}. No `await`. {_SHOW_OPTIONS}\n"
 
 
 def shell_output_note(
-    guidance: PtcOutputGuidance,
     *,
+    profile_guidance: PtcOutputGuidance | None,
     call: str,
     wait: str | None,
     read: str | None,
 ) -> str:
     """Render the guidance for ``call``; ``wait`` and ``read`` are process calls, if any."""
-    if guidance == "off":
-        return ""
-    preview = _HELPERS_NOTE if guidance == "helpers" else _PRINT_NOTE
-    note = f"- Shell: `r = {call}`. {preview}. {_SHOW_OPTIONS}"
+    note = f"- Shell: `r = {call}`. "
+    # ptc-vocab-v0: the comparison arm still describes show inline.
+    if profile_guidance:
+        preview = _HELPERS_NOTE if profile_guidance == "helpers" else _PRINT_NOTE
+        note += f"{preview}. {_SHOW_OPTIONS} "
+    note += "`r['truncated']` flags lost output (1M chars/stream). Save: `await store(\"r\", r)`."
     if wait:
         note += f"\n  If 'running', `r = {wait}; print(show(r))` for new output; recheck status."
     if read:

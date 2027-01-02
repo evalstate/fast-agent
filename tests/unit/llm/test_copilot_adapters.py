@@ -1078,7 +1078,7 @@ async def test_copilot_service_tiers_unavailable_at_request_boundary(
 async def test_messages_cache_controls_and_streamed_usage_reach_turn_accounting(
     broker: FakeBroker, context: Context, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from fast_agent.core.agent_app import AgentApp
+    from fast_agent.llm.turn_summary import build_turn_summary
 
     assert context.config is not None
     context.config.copilot.cache_mode = "off"
@@ -1116,8 +1116,8 @@ async def test_messages_cache_controls_and_streamed_usage_reach_turn_accounting(
     assert first.provider == second.provider == Provider.COPILOT
     assert first.prompt.total == second.prompt.total == 6020
     assert first.prompt.cache_write == second.prompt.cache_read == 6000
-    assert AgentApp._cached_prompt_percentage([first]) == 0
-    percentage = AgentApp._cached_prompt_percentage([second])
+    assert build_turn_summary(main_turn_attempts=[first]).cache_hit_pct == 0
+    percentage = build_turn_summary(main_turn_attempts=[second]).cache_hit_pct
     assert percentage is not None and percentage > 99
 
 

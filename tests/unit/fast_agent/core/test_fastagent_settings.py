@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-import pytest
-
 from fast_agent.config import get_settings, update_global_settings
 from fast_agent.core.fastagent import FastAgent
 from fast_agent.paths import resolve_home_paths
@@ -14,18 +12,18 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.parametrize("flag", ["--tui", "--quiet"])
-def test_constructor_flag_selects_legacy_prompt(tmp_path: Path, monkeypatch, flag: str) -> None:
+def test_constructor_quiet_disables_chat_and_preserves_layout(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path))
-    monkeypatch.setattr("sys.argv", ["agent.py", flag])
+    monkeypatch.setattr("sys.argv", ["agent.py", "--quiet"])
     config_path = tmp_path / "fast-agent.yaml"
     config_path.write_text("tui:\n  live: true\n  detail: calm\n", encoding="utf-8")
     old_settings = get_settings()
     try:
         fast = FastAgent("test", config_path=str(config_path))
 
-        assert fast.config["tui"]["live"] is False
+        assert "live" not in fast.config["tui"]
+        assert not fast.config["logger"]["show_chat"]
         assert fast.config["tui"]["detail"] == "calm"
     finally:
         update_global_settings(old_settings)

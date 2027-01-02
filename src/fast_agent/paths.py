@@ -32,10 +32,27 @@ def _resolve_relative_path(path: Path, base: Path) -> Path:
     return (base / path).resolve()
 
 
+def resolve_config_base(
+    config_dir: Path, *, relative_home: str | Path | None = None, workspace: Path | None = None
+) -> Path:
+    """A config inside its own home uses the containing project as its base."""
+    if workspace is not None:
+        local_home = workspace / DEFAULT_HOME_DIR
+        if local_home.is_symlink() and local_home.resolve() == config_dir:
+            return workspace
+    if relative_home:
+        home = Path(relative_home).expanduser()
+        parts = home.parts
+        if not home.is_absolute() and parts and config_dir.parts[-len(parts) :] == parts:
+            return config_dir.parents[len(parts) - 1]
+    return config_dir.parent if config_dir.name == DEFAULT_HOME_DIR else config_dir
+
+
 def resolve_settings_start_path(
     settings: "Settings | None" = None,
     *,
     fallback_path: Path | None = None,
+    relative_home: str | Path | None = None,
 ) -> Path:
     """Resolve the project base path implied by settings config/env metadata."""
     resolved_fallback = (
@@ -56,14 +73,12 @@ def resolve_settings_start_path(
         config_file = settings._config_file
         if config_file:
             config_parent = Path(config_file).expanduser().resolve().parent
-            if default_home is not None and config_parent == default_home:
-                local_default_home = resolved_fallback / DEFAULT_HOME_DIR
-                if local_default_home.is_symlink() and local_default_home.resolve() == default_home:
-                    return resolved_fallback
             if override_home is None or config_parent != override_home:
-                if config_parent.name == DEFAULT_HOME_DIR:
-                    return config_parent.parent
-                return config_parent
+                return resolve_config_base(
+                    config_parent,
+                    relative_home=relative_home,
+                    workspace=resolved_fallback if config_parent == default_home else None,
+                )
 
         home = settings.home
         if home and override_home is None:

@@ -17,6 +17,9 @@ from fast_agent.llm.usage_tracking import (
     UsageAccumulator,
     UsageSchema,
 )
+from fast_agent.ptc.helper_history import HelperCell
+from fast_agent.ptc.helper_syntax import parse_cell
+from fast_agent.ptc.store import SandboxStore
 from fast_agent.ui.live.command_io import LiveCommandIO
 from fast_agent.ui.live.controller import LiveSessionController
 from fast_agent.ui.live.model import (
@@ -310,16 +313,16 @@ async def test_stream_slash_inspector_toggles_visibility_once_and_updates_focus(
     assert session.reducer is not None
     controller = LiveSessionController(store=store, reducer=session.reducer)
     controller.attach_view(session)
-    io = LiveCommandIO(store=store, reducer=session.reducer)
+    io = LiveCommandIO(live_mode="scrollback", store=store, reducer=session.reducer)
 
     session.set_buffer("draft")
-    await controller.dispatch_slash("/inspector", mode="scrollback", command_io=io)
+    await controller.dispatch_slash("/inspector", command_io=io)
     assert store.inspector_open
     await session._dispatch_input_chunk(b"2")
     assert store.inspector_tab == "cost"
     assert session.buffer == "draft"
 
-    await controller.dispatch_slash("/inspector", mode="scrollback", command_io=io)
+    await controller.dispatch_slash("/inspector", command_io=io)
     assert not store.inspector_open
     await session._dispatch_input_chunk(b"2")
     assert session.buffer == "draft2"
@@ -392,6 +395,63 @@ async def test_inference_history_fills_viewport_and_navigates_without_editing_dr
     await send(b"\x1b[H")
     assert "Turn 3" in screen()
     assert session.buffer == "draft"
+
+
+@pytest.mark.asyncio
+async def test_both_hosts_refresh_native_helpers_without_stored_keys(
+    stream_inspector_host: tuple[StreamSession, SessionActivityStore, VirtualVT],
+) -> None:
+    session, store, terminal = stream_inspector_host
+    reducer = session.reducer
+    assert reducer is not None
+    sandbox = SandboxStore()
+    agent = SimpleNamespace(ptc_enabled=True, ptc_store=sandbox)
+    for n, model in enumerate(("original", "editor"), 1):
+        source = f'@persist\ndef run(n, token="secret"):\n    return n * {n}'
+        (declaration,) = parse_cell(source).declarations
+        sandbox.helpers.native_saved(
+            HelperCell(n, model),
+            name=declaration.name,
+            signature=declaration.signature,
+            source=source,
+            revision=str(n) * 64,
+        )
+    assert reducer.sync_mcp_and_ptc(agent)
+    await session._dispatch_input_chunk(b"\x1bOS5")
+    stream = "\n".join(terminal.lines[-terminal.rows :])
+    assert "Helpers · 1" in stream and "unavailable" not in stream
+    assert "callable" in stream and "calls 0" in stream
+    sandbox.helpers.native_entries(HelperCell(3), "run", "2" * 64, 3, cell_ok=True)
+    assert reducer.sync_mcp_and_ptc(agent)
+    assert "/helpers for source, log, diff & export" in stream
+    assert "editor · edited from original @1111111111" in stream
+    assert "secret" not in stream + repr(store.world.sandbox_helpers)
+    sandbox.helpers.native_status({"run": "stale: dependency changed"})
+    assert reducer.sync_mcp_and_ptc(agent)
+
+    app = WorkbenchApp(store=store, default_agent=store.world.agent_name)
+    async with app.run_test(size=(68, 30)) as pilot:
+
+        def screen() -> str:
+            return "\n".join(strip.text for strip in app.screen._compositor.render_strips())
+
+        await pilot.pause()
+        stale_screen = screen()
+        assert "Helpers · 1 (0 callable, 1 unavailable)" in stale_screen
+        assert "stale: dependency changed" in stale_screen
+        assert "calls 3" in stale_screen and "1 later cell" in stale_screen
+        sandbox.helpers.native_status({"run": "blocked: tool missing"})
+        assert reducer.sync_mcp_and_ptc(agent)
+        await pilot.pause()
+        blocked_screen = screen()
+        assert "Helpers · 1 (0 callable, 1 unavailable)" in blocked_screen
+        assert "blocked: tool missing" in blocked_screen and "stale" not in blocked_screen
+        assert "calls —" not in blocked_screen
+        assert "secret" not in screen() and "return n" not in screen()
+        sandbox.helpers.clear_native()
+        assert reducer.sync_mcp_and_ptc(agent)
+        await pilot.pause()
+        assert "Helpers" not in screen()
 
 
 @pytest.mark.asyncio

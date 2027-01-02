@@ -11,6 +11,7 @@
 | `gpt-5.3-codex-spark` | `gpt-5.3-codex-spark` |
 | `luna` | `codexresponses.gpt-6-luna?reasoning=high` |
 | `luna56` | `codexresponses.gpt-5.6-luna?reasoning=medium` |
+| `persistent` | `codexresponses.gpt-6.3-astra?reasoning=persistent` |
 | `sol` | `codexresponses.gpt-6.2-sol?reasoning=high` |
 | `sol56` | `codexresponses.gpt-5.6-sol?reasoning=high` |
 | `sol6` | `codexresponses.gpt-6-sol?reasoning=medium` |

@@ -485,7 +485,10 @@ async def test_mcp_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) ->
         }
     )
     provider = _FakeProvider({"dev": agent})
-    io_obj = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=_run_sheet)
+    emitted = []
+    io_obj = LiveCommandIO(
+        emit_callback=emitted.append, store=store, agent_name="dev", run_sheet_callback=_run_sheet
+    )
 
     res = await dispatch_live_slash_command(
         cmd,
@@ -501,7 +504,7 @@ async def test_mcp_command_opens_sheet_mid_turn_instead_of_printing(cmd: str) ->
     assert len(opened) == 1
     assert isinstance(opened[0], McpServerSheet)
     assert opened[0]._turn_active() is True
-    assert io_obj.emitted_messages == []
+    assert emitted == []
 
 
 @pytest.mark.asyncio
@@ -521,7 +524,10 @@ async def test_mcp_cache_sheet_reads_local_snapshot_without_printing(turn_active
     agent = SimpleNamespace(aggregator=SimpleNamespace(get_tool_cache_states=lambda: [state]))
     provider = _FakeProvider({"dev": agent})
     store = SessionActivityStore()
-    io = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=_run_sheet)
+    emitted = []
+    io = LiveCommandIO(
+        emit_callback=emitted.append, store=store, agent_name="dev", run_sheet_callback=_run_sheet
+    )
     res = await dispatch_live_slash_command(
         "/mcp cache",
         prompt_provider=provider,
@@ -533,7 +539,7 @@ async def test_mcp_cache_sheet_reads_local_snapshot_without_printing(turn_active
     )
 
     assert res.handled
-    assert io.emitted_messages == []
+    assert emitted == []
     assert len(opened) == 1
     sheet = opened[0]
     assert isinstance(sheet, McpCacheSheet)
@@ -573,7 +579,10 @@ async def test_events_command_opens_sheet_mid_turn_instead_of_printing(cmd: str)
     mgr.list_descriptors = agg.list_descriptors  # type: ignore[method-assign]
     agent = _FakeAgent(aggregator=agg)
     provider = _FakeProvider({"dev": agent})
-    io_obj = LiveCommandIO(store=store, agent_name="dev", run_sheet_callback=_run_sheet)
+    emitted = []
+    io_obj = LiveCommandIO(
+        emit_callback=emitted.append, store=store, agent_name="dev", run_sheet_callback=_run_sheet
+    )
 
     res = await dispatch_live_slash_command(
         cmd,
@@ -589,7 +598,7 @@ async def test_events_command_opens_sheet_mid_turn_instead_of_printing(cmd: str)
     assert len(opened) == 1
     assert isinstance(opened[0], EventsPickerSheet)
     assert opened[0]._turn_active() is True
-    assert io_obj.emitted_messages == []
+    assert emitted == []
 
 
 @pytest.mark.asyncio
@@ -624,7 +633,9 @@ async def test_no_sheet_host_or_text_fallback_flags_defer_mid_turn(cmd: str) -> 
         return None
 
     has_host = cmd.startswith("/skills ")
+    emitted = []
     io_obj = LiveCommandIO(
+        emit_callback=emitted.append,
         store=store,
         agent_name="dev",
         run_sheet_callback=_noop_sheet if has_host else None,
@@ -641,8 +652,8 @@ async def test_no_sheet_host_or_text_fallback_flags_defer_mid_turn(cmd: str) -> 
         is_turn_active_fn=lambda: True,
     )
     assert res.handled is True
-    assert len(io_obj.emitted_messages) == 1
-    msg = io_obj.emitted_messages[0]
+    assert len(emitted) == 1
+    msg = emitted[0]
     assert msg.channel == "warning"
     assert "Wait for the active turn" in msg.plain_text()
 

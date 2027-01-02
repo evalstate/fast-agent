@@ -1,13 +1,13 @@
-"""Bind a scoped prompt_toolkit application session to a live host's real TTY."""
+"""Suspend Live while a plugin owns the terminal."""
 
 from __future__ import annotations
 
 import os
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
 from fast_agent.command_actions.models import TerminalInteractionUnavailable
-from fast_agent.ui.terminal_streams import unwrap_tty_stream
+from fast_agent.ui.terminal_streams import preserve_tty_blocking, unwrap_tty_stream
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -41,22 +41,6 @@ def terminal_app_session(
             "Terminal interaction requires an interactive POSIX TTY"
         )
 
-    from prompt_toolkit.application import create_app_session
-    from prompt_toolkit.input import create_input
-    from prompt_toolkit.output import create_output
-
-    # Borrow the host's descriptors without going through its capture streams.
-    with ExitStack() as streams:
-        try:
-            stdin = streams.enter_context(open(input_fd, "r", encoding="utf-8", closefd=False))
-            stdout = streams.enter_context(open(output_fd, "w", encoding="utf-8", closefd=False))
-        except (OSError, ValueError) as exc:
-            raise TerminalInteractionUnavailable(
-                "Could not open the TTY for terminal interaction"
-            ) from exc
-
-        with (
-            suspend_host,
-            create_app_session(input=create_input(stdin), output=create_output(stdout)),
-        ):
-            yield
+    # Restore the cooked terminal's flags before the host registers its reader again.
+    with suspend_host, preserve_tty_blocking(input_fd):
+        yield

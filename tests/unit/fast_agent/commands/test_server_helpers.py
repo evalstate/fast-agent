@@ -62,26 +62,13 @@ class TestGenerateServerName:
 @pytest.mark.asyncio
 async def test_add_servers_to_config_keeps_url_server_auth_block() -> None:
     from fast_agent.cli.commands.server_helpers import add_servers_to_config
+    from fast_agent.mcp_server_registry import ServerRegistry
 
     class _FakeApp:
         def __init__(self) -> None:
-            registry: dict[str, object] = {}
-
-            def register_runtime(
-                server_name: str,
-                server: object,
-                *,
-                owner: str,
-            ) -> None:
-                assert owner == "cli"
-                registry[server_name] = server
-
             self.context = SimpleNamespace(
                 config=SimpleNamespace(),
-                server_registry=SimpleNamespace(
-                    registry=registry,
-                    register_runtime=register_runtime,
-                ),
+                server_registry=ServerRegistry(),
             )
 
         async def initialize(self) -> None:
@@ -105,6 +92,10 @@ async def test_add_servers_to_config_keeps_url_server_auth_block() -> None:
     config = fast_app.app.context.config.mcp.servers["example"]
     assert config.auth is not None
     assert config.auth.client_metadata_url == "https://example.com/oauth/client-metadata.json"
+    assert (
+        fast_app.app.context.server_registry.for_acp_session().get_server_config("example")
+        == config
+    )
 
 
 @pytest.mark.asyncio
@@ -143,6 +134,7 @@ async def test_register_runtime_servers_does_not_mutate_loaded_settings() -> Non
     assert settings.mcp is not None
     assert settings.mcp.servers == {}
     assert fast_app.app.context.server_registry.get_server_origin("runtime") == "runtime"
+    assert "runtime" in fast_app.app.context.server_registry.for_acp_session().registry
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path  # noqa: TC003 - runtime type hints on _process_stream
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 from openai import APIError
@@ -34,16 +34,16 @@ from fast_agent.llm.provider.openai.tool_event_helpers import (
     responses_item_type,
     responses_lifecycle_event_info,
     responses_tool_name,
+    responses_tool_status,
     responses_tool_use_id,
-    tool_event_payload,
 )
 from fast_agent.llm.provider.openai.tool_stream_state import OpenAIToolStreamState  # noqa: TC001
 from fast_agent.llm.provider.streaming_timeouts import ToolInputRunawayError
 from fast_agent.llm.stream_types import StreamChunk
 from fast_agent.tool_activity_presentation import (
     ToolActivityFamily,
-    build_tool_activity_presentation,
     tool_activity_status_text,
+    tool_event_payload,
 )
 from fast_agent.utils.reasoning_chunk_join import (
     ReasoningTextAccumulator,
@@ -53,24 +53,17 @@ from fast_agent.utils.reasoning_chunk_join import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from fast_agent.llm.tool_tracking import ToolKind
+    from fast_agent.llm.provider.openai.tool_stream_state import OpenAIToolStreamEntry
+
 
 _ARGUMENT_DELTA_EVENT_TYPES = {
     "response.function_call_arguments.delta",
     "response.custom_tool_call_input.delta",
     "response.mcp_call_arguments.delta",
 }
-type _ResponsesToolKind = Literal["tool", "server_tool", "web_search"]
-_DEFAULT_TOOL_KIND: _ResponsesToolKind = "tool"
 _SAFETY_BUFFERING_NOTICE = (
     "Codex is safety-buffering this request. Waiting for the original stream to continue.\n\n"
 )
-_TOOL_KIND_BY_ACTIVITY_FAMILY: dict[ToolActivityFamily, _ResponsesToolKind] = {
-    "web_search": "web_search",
-    "remote_tool": "server_tool",
-    "remote_tool_listing": "server_tool",
-    "remote_tool_search": "server_tool",
-}
 
 
 @dataclass(slots=True)
@@ -97,18 +90,10 @@ def _preview_json_like(value: Any) -> str | None:
     return preview
 
 
-def _mcp_call_output_chunk(output: Any) -> str | None:
-    return _preview_json_like(output)
-
-
-def _tool_search_arguments_chunk(arguments: Any) -> str | None:
-    return _preview_json_like(arguments)
-
-
 def _tool_progress_chunk(item: Any, *, family: ToolActivityFamily) -> str | None:
     item_type = responses_item_type(item)
     if item_type == "tool_search_call":
-        return _tool_search_arguments_chunk(getattr(item, "arguments", None)) or (
+        return _preview_json_like(getattr(item, "arguments", None)) or (
             tool_activity_status_text(family=family, status="in_progress")
         )
     if item_type in {"web_search_call", "mcp_list_tools"}:
@@ -195,18 +180,6 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         self._notify_stream_listeners(StreamChunk(text=_SAFETY_BUFFERING_NOTICE, is_reasoning=True))
         return True
 
-    def _tool_kind_for_responses_item(
-        self,
-        *,
-        item_type: str | None,
-        tool_name: str,
-    ) -> ToolKind:
-        family = self._tool_family_for_responses_item(
-            item_type=item_type,
-            tool_name=tool_name,
-        )
-        return _TOOL_KIND_BY_ACTIVITY_FAMILY.get(family, _DEFAULT_TOOL_KIND)
-
     def _handle_responses_output_item_added(
         self,
         *,
@@ -231,10 +204,6 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
             index=index,
             item_id=item_id,
             item_type=item_type,
-            kind=self._tool_kind_for_responses_item(
-                item_type=item_type,
-                tool_name=tool_name,
-            ),
         )
         tool_info.argument_snapshot_present = (
             item_type == "mcp_call"
@@ -246,22 +215,14 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
             tool_name=tool_name,
         )
         display_chunk = _tool_progress_chunk(item, family=family)
-        display_name = build_tool_activity_presentation(
-            tool_name=tool_name,
-            family=family,
-            phase="call",
-        ).display_name
         payload = tool_event_payload(
             tool_name=tool_info.tool_name,
             tool_use_id=tool_info.tool_use_id,
-            index=index if index is not None else -1,
+            index=index,
             family=family,
             phase="call",
             chunk=display_chunk,
         )
-        if index is None:
-            payload["index"] = None
-        payload["tool_display_name"] = display_name
         self._emit_tool_lifecycle_notification(
             event_type="start",
             payload=payload,
@@ -299,16 +260,14 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
             payload = {
                 "tool_name": None,
                 "tool_use_id": None,
-                "index": index if index is not None else -1,
+                "index": index,
                 "chunk": getattr(event, "delta", None),
             }
-            if index is None:
-                payload["index"] = None
         else:
             payload = tool_event_payload(
                 tool_name=tool_info.tool_name,
                 tool_use_id=tool_info.tool_use_id,
-                index=index if index is not None else -1,
+                index=index,
                 family=self._tool_family_for_responses_item(
                     item_type=tool_info.item_type,
                     tool_name=tool_info.tool_name,
@@ -316,8 +275,6 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
                 phase="call",
                 chunk=getattr(event, "delta", None),
             )
-            if index is None:
-                payload["index"] = None
         self._notify_tool_stream_listeners(event_name, payload)
         return True
 
@@ -342,10 +299,6 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
             index=fallback_index,
             item_id=event_item_id,
             item_type=event_info.item_type,
-            kind=self._tool_kind_for_responses_item(
-                item_type=event_info.item_type,
-                tool_name=event_info.tool_name,
-            ),
         )
 
     def _handle_responses_tool_lifecycle_event(
@@ -388,7 +341,8 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         )
         self._notify_tool_stream_listeners("status", payload)
 
-        if event_info.lifecycle == "start" and not tool_info.start_notified:
+        # A provider may send the terminal status without output_item.added.
+        if event_info.lifecycle in ("start", "stop") and not tool_info.start_notified:
             self._emit_tool_lifecycle_notification(
                 event_type="start",
                 payload=payload,
@@ -403,7 +357,7 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
             return True
 
         if tool_info.item_type == "mcp_call":
-            tool_info.awaiting_output_item_done = True
+            tool_info.deferred_status = status
             tool_state.close(
                 index=index,
                 tool_use_id=tool_use_id,
@@ -439,42 +393,42 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         index = getattr(event, "output_index", None)
         item_id = responses_event_item_id(event, item)
         tool_use_id = responses_item_tool_use_id(item)
-        tool_info = tool_state.resolve(
-            index=index,
-            tool_use_id=tool_use_id,
-            item_id=item_id,
-        )
-        was_already_completed = tool_info is not None and tool_state.is_completed(
-            index=index,
-            tool_use_id=tool_use_id,
-            item_id=item_id,
-        )
-        tool_info = (
-            tool_state.close(
-                index=index,
-                tool_use_id=tool_use_id,
-                item_id=item_id,
+        tool_info = tool_state.close(
+            index=index, tool_use_id=tool_use_id, item_id=item_id
+        ) or tool_state.resolve(index=index, tool_use_id=tool_use_id, item_id=item_id)
+        if tool_info is not None:
+            self._emit_responses_tool_result(
+                tool_info,
+                item,
+                model,
+                notified_tool_indices=notified_tool_indices,
+                notified_tool_use_ids=notified_tool_use_ids,
             )
-            or tool_info
-        )
-        if tool_info is None:
-            return True
+        return True
 
-        tool_name = responses_tool_name(item)
-        tool_use_id = tool_use_id or tool_info.tool_use_id
-        if index is None:
-            index = tool_info.index if tool_info.index is not None else -1
-        item_type = tool_info.item_type if tool_info else responses_item_type(item)
+    def _emit_responses_tool_result(
+        self,
+        tool_info: OpenAIToolStreamEntry,
+        item: Any,
+        model: str,
+        *,
+        notified_tool_indices: set[int] | None = None,
+        notified_tool_use_ids: set[str] | None = None,
+    ) -> None:
+        tool_name = responses_tool_name(item) if item is not None else tool_info.tool_name
+        index = tool_info.index if tool_info.index is not None else -1
+        item_type = tool_info.item_type
         family = self._tool_family_for_responses_item(
-            item_type=item_type if isinstance(item_type, str) else None,
+            item_type=item_type,
             tool_name=tool_name,
         )
         stop_payload = tool_event_payload(
             tool_name=tool_name,
-            tool_use_id=tool_use_id,
+            tool_use_id=tool_info.tool_use_id,
             index=index,
             family=family,
             phase="result" if family == "remote_tool" else "call",
+            status=responses_tool_status(item, family, deferred=tool_info.deferred_status),
         )
         if item_type == "tool_search_call":
             self._notify_tool_stream_listeners(
@@ -488,8 +442,7 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
                 },
             )
         elif item_type == "mcp_call":
-            tool_info.awaiting_output_item_done = False
-            result_chunk = _mcp_call_output_chunk(getattr(item, "output", None))
+            result_chunk = _preview_json_like(getattr(item, "output", None))
             if result_chunk is not None:
                 self._notify_tool_stream_listeners(
                     "replace",
@@ -499,8 +452,8 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
                     },
                 )
 
-        if was_already_completed and tool_info.stop_notified:
-            return True
+        if tool_info.stop_notified:
+            return
 
         self._emit_tool_lifecycle_notification(
             event_type="stop",
@@ -511,7 +464,6 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
             notified_tool_use_ids=notified_tool_use_ids,
             index=index,
         )
-        return True
 
     async def _handle_responses_reasoning_delta(
         self,
@@ -631,7 +583,13 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         """Count one tool-input delta and raise once a single call exceeds ``limit``."""
         index = getattr(event, "output_index", None)
         item_id = responses_event_item_id(event)
-        key: object = item_id if item_id is not None else index
+        # Gateways can rotate or omit item IDs between deltas for the same output.
+        # If a delta omits its index, recover it from the registered item when possible.
+        if index is None and item_id is not None:
+            entry = tool_state.resolve_open(item_id=item_id)
+            if entry is not None:
+                index = entry.index
+        key: object = index if isinstance(index, int) else item_id
         delta = getattr(event, "delta", None)
         text = delta if isinstance(delta, str) else ""
         counts = counters.setdefault(key, [0, 0, 0])  # deltas, chars, whitespace-only
@@ -766,6 +724,10 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         tool_state: OpenAIToolStreamState,
         model: str,
     ) -> None:
+        deferred = tool_state.deferred_results()
+        if not deferred:
+            return
+        results = {}
         for index, item in enumerate(getattr(final_response, "output", []) or []):
             if responses_item_type(item) != "mcp_call":
                 continue
@@ -776,33 +738,7 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
                 tool_use_id=tool_use_id,
                 item_id=item_id,
             )
-            if (
-                tool_info is None
-                or not tool_info.awaiting_output_item_done
-                or tool_info.stop_notified
-            ):
-                continue
-            tool_name = responses_tool_name(item)
-            stop_payload = tool_event_payload(
-                tool_name=tool_name,
-                tool_use_id=tool_use_id,
-                index=index,
-                family="remote_tool",
-                phase="result",
-            )
-            result_chunk = _mcp_call_output_chunk(getattr(item, "output", None))
-            if result_chunk is not None:
-                self._notify_tool_stream_listeners(
-                    "replace",
-                    {
-                        **stop_payload,
-                        "chunk": result_chunk,
-                    },
-                )
-            self._emit_tool_lifecycle_notification(
-                event_type="stop",
-                payload=stop_payload,
-                tool_info=tool_info,
-                model=model,
-            )
-            tool_info.awaiting_output_item_done = False
+            if tool_info is not None:
+                results[tool_info.tool_use_id] = item
+        for tool_info in deferred:
+            self._emit_responses_tool_result(tool_info, results.get(tool_info.tool_use_id), model)

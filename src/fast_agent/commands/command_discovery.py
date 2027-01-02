@@ -8,12 +8,15 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
 
 from fast_agent.commands.command_catalog import (
     COMMAND_SPECS,
+    SESSION_SHORTCUTS,
     SKILLS_ADD_SELECTOR,
     CommandActionSpec,
     get_command_spec,
 )
 from fast_agent.commands.mcp_command_intents import (
     MCP_CACHE_USAGE,
+    MCP_CONFIG_FLAGS,
+    MCP_CONFIG_USAGE,
     MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
 )
 from fast_agent.commands.metadata_labels import (
@@ -42,7 +45,7 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = "1"
 _DISCOVERY_USAGE = "Usage: /commands [<command> [<action>]] [--json]"
 _INDEX_STRUCTURED_ACTION_COMMANDS: frozenset[str] = frozenset(
-    {"compact", "warm", "process", "events", "tasks", "tools", "prompt"}
+    {"compact", "warm", "process", "events", "tasks", "tools", "helpers", "prompt"}
 )
 
 
@@ -284,7 +287,7 @@ def _simple_command_entry(
 
 _MCP_CONNECT_OPTION_SPECS: tuple[tuple[str, str, str | None, tuple[str, ...]], ...] = (
     ("--name", "Set the attached server name.", "server", ("-n",)),
-    ("--auth", "Set a bearer token for a URL server.", "token", ()),
+    ("--auth", "Set a URL bearer token or use ${TOKEN} from the environment.", "token", ()),
     ("--timeout", "Set the startup timeout.", "seconds", ()),
     ("--protocol", "Select MCP protocol negotiation mode.", "auto|modern|legacy", ()),
     ("--oauth", "Enable the interactive OAuth flow.", None, ()),
@@ -328,6 +331,30 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             "notes": [
                 "Without arguments, the local view does not contact servers.",
                 "These controls alias /tools cache. Omit the server to target all attached servers.",
+            ],
+        },
+        {
+            "name": "config",
+            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["config"],
+            "usage": MCP_CONFIG_USAGE,
+            "arguments": [server_arg],
+            "options": [
+                {
+                    "name": flag,
+                    "summary": summary,
+                    "value_name": "text" if flag == "--description" else None,
+                    "aliases": [],
+                }
+                for flag, summary in MCP_CONFIG_FLAGS.items()
+            ],
+            "examples": [
+                "/mcp config docs",
+                '/mcp config docs --description "Project documentation"',
+                "/mcp config docs --reset",
+            ],
+            "notes": [
+                "Returns metadata as JSON without connecting or exposing connection parameters.",
+                "Description edits affect this agent only. They do not rename servers or edit files.",
             ],
         },
         {
@@ -413,8 +440,15 @@ _SIMPLE_DISCOVERY_COMMANDS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = 
     ("prompts", "List prompt templates", "/prompts", ("/prompts",)),
     ("status", "Show runtime status", "/status", ("/status",)),
     ("reload", "Reload agent definitions", "/reload", ("/reload",)),
-    ("rename", "Shortcut for /session title", "/rename <text>", ("/rename Sprint Notes",)),
-    ("resume", "Shortcut for /session resume", "/resume [session-id|number]", ("/resume 1",)),
+    *(
+        (
+            name,
+            f"Shortcut for /session {shortcut.action}",
+            f"/{name} {shortcut.argument_hint}",
+            (f"/{name} {shortcut.example}",),
+        )
+        for name, shortcut in SESSION_SHORTCUTS.items()
+    ),
     ("usage", "Token/cost summary", "/usage", ("/usage",)),
     ("system", "Show resolved instruction", "/system", ("/system",)),
     ("markdown", "Show markdown buffer", "/markdown", ("/markdown",)),
@@ -445,7 +479,7 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         {
             "name": "history",
             "summary": "Inspect, save, load, or edit chat history",
-            "usage": "/history [turn|list|show|detail <turn>|review [turn]|save|load|clear|rewind|fix|webclear] [args]",
+            "usage": "/history [turn|list|show|detail <turn>|review [turn]|save|load|clear|rewind <turn>|branches|branch show <id>|branch switch <id>|fix|webclear] [args]",
             "actions": [
                 {"name": name, "summary": summary}
                 for name, summary in HISTORY_COMMAND_COMPLETION_DESCRIPTIONS.items()
@@ -460,7 +494,7 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         {
             "name": "mcp",
             "summary": "Runtime MCP control",
-            "usage": "/mcp [list|status|cache|attach|connect|disconnect|reconnect] [args]",
+            "usage": "/mcp [list|status|cache|config|attach|connect|disconnect|reconnect] [args]",
             "actions": _mcp_action_payloads(),
             "examples": [
                 "/mcp list",

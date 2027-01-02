@@ -61,7 +61,7 @@ def test_root_ptc_flags_route_to_go(
         cli_main.main()
 
     assert exit_info.value.code == 0
-    assert argv[1] == "go"
+    assert argv == ["fast-agent", *args, "--no-home"]
     (request,) = captured
     assert request.ptc is ptc
     assert request.ptc_search is ptc_search

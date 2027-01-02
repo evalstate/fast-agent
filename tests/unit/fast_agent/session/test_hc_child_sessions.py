@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
+from unittest.mock import Mock
 
 import pytest
 from mcp.types import TextContent
@@ -11,6 +15,8 @@ from mcp.types import TextContent
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.cli.runtime.hc_recovery import resolve_hc_parent_session
 from fast_agent.cli.runtime.run_request import AgentRunRequest
+from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.harness_persistence import FileHarnessSessionPersistence
 from fast_agent.integrations.hc_children import HcSelfInfo
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import (
@@ -20,9 +26,9 @@ from fast_agent.llm.usage_tracking import (
     UsageAccumulator,
     UsageSchema,
 )
-from fast_agent.session.session_manager import SessionManager
+from fast_agent.session.journal.records import ChildAttempt
+from fast_agent.session.session_manager import Session, SessionManager
 from fast_agent.session.snapshot import (
-    SESSION_SNAPSHOT_SCHEMA_VERSION,
     SessionChildLinkSnapshot,
     load_session_snapshot,
 )
@@ -32,12 +38,15 @@ from fast_agent.session.subagent_runs import (
 )
 from fast_agent.session.terminal_pointers import (
     HcTerminalPointer,
+    LegacyHcTerminalBinding,
     read_terminal_pointer,
     remove_terminal_pointer,
+    terminal_pointer_path,
     write_terminal_pointer,
 )
 from fast_agent.types import PromptMessageExtended
 from fast_agent.ui.usage_display import format_usage_markdown, usage_rows_from_hc_rollups
+from tests.support.legacy_session import write_legacy_session
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -99,7 +108,9 @@ def test_terminal_pointer_round_trip_and_safe_segments(
         terminal_id="t1",
         home_dir=tmp_path / ".fast-agent",
         session_id="2604141705-AbCd12",
-        session_dir=tmp_path / ".fast-agent" / "sessions" / "2604141705-AbCd12",
+        session_dir=tmp_path / ".fast-agent" / "sessions-v9" / "2604141705-AbCd12",
+        instance="1" * 32,
+        owner_digest="2" * 64,
         agent_name="main",
     )
     assert write_terminal_pointer(pointer) is not None
@@ -113,10 +124,22 @@ def test_terminal_pointer_round_trip_and_safe_segments(
     assert read_terminal_pointer("core-abc", "desktop/t1") is None
 
     # Mismatched expected_session_id does not delete
-    remove_terminal_pointer("core-abc", "t1", expected_session_id="other-session")
+    remove_terminal_pointer(
+        "core-abc",
+        "t1",
+        expected_session_id="other-session",
+        expected_instance=pointer.instance,
+        expected_owner_digest=pointer.owner_digest,
+    )
     assert read_terminal_pointer("core-abc", "t1") is not None
 
-    remove_terminal_pointer("core-abc", "t1", expected_session_id=pointer.session_id)
+    remove_terminal_pointer(
+        "core-abc",
+        "t1",
+        expected_session_id=pointer.session_id,
+        expected_instance=pointer.instance,
+        expected_owner_digest=pointer.owner_digest,
+    )
     assert read_terminal_pointer("core-abc", "t1") is None
 
 
@@ -255,16 +278,11 @@ async def test_hc_child_crash_shows_interrupted_status(tmp_path: Path) -> None:
     parent_mgr.close()
 
 
-def test_resolve_hc_parent_session_validation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def worker_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentRunRequest:
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     home_dir = tmp_path / ".fast-agent"
-
-    parent_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
-    parent = parent_mgr.create_session()
-    parent_mgr.bind_terminal("t1", core_id="core-xyz")
 
     request = AgentRunRequest(
         name="worker",
@@ -309,9 +327,20 @@ def test_resolve_hc_parent_session_validation(
         lambda: "core-xyz",
     )
 
+    return request
+
+
+def test_resolve_hc_parent_session_validation(
+    worker_request: AgentRunRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = worker_request
+    parent_mgr = SessionManager(cwd=request.workspace, home_override=request.home)
+    parent = parent_mgr.create_session()
+    parent_mgr.bind_terminal("t1", core_id="core-xyz", default_agent="lead")
     target = resolve_hc_parent_session(request)
     assert target is not None
     assert target.parent_session_id == parent.session_id
+    assert target.parent_agent_name == "lead"  # no saved parent turn yet
     assert target.hc_terminal_id == "t2"
     assert target.hc_name == "worker"
 
@@ -329,6 +358,216 @@ def test_resolve_hc_parent_session_validation(
     )
     parent_mgr.close()
     assert resolve_hc_parent_session(request) is None
+
+
+@pytest.mark.parametrize(
+    ("version", "session_id", "nested", "import_args"),
+    [
+        (None, "same", False, "same --start"),
+        (8, "--start", False, "--start -- --start"),
+        (8, "same", True, None),
+    ],
+)
+def test_hc_worker_rejects_legacy_parent_pointer_without_touching_session(
+    worker_request: AgentRunRequest,
+    tmp_path: Path,
+    version: int | None,
+    session_id: str,
+    nested: bool,
+    import_args: str | None,
+) -> None:
+    home = tmp_path / ".fast-agent"
+    legacy = write_legacy_session(home, tmp_path, session_id)
+    if nested:
+        destination = home / "sessions" / "other" / "children" / session_id
+        destination.parent.mkdir(parents=True)
+        legacy = legacy.rename(destination)
+    manifest = legacy / "session.json"
+    original = manifest.read_bytes()
+    path = terminal_pointer_path("core-xyz", "t1")
+    assert path
+    payload = {
+        "core_id": "core-xyz",
+        "terminal_id": "t1",
+        "home_dir": str(home),
+        "session_id": session_id,
+        "session_dir": str(legacy),
+        "agent_name": "lead",
+    }
+    if version is not None:
+        payload["format_version"] = version
+    from fast_agent.session.atomic_io import atomic_write_json
+
+    atomic_write_json(path, payload, indent=2, mode=0o600)
+    before = path.read_bytes()
+    with pytest.raises(LegacyHcTerminalBinding, match="Start a v9 parent") as rejection:
+        resolve_hc_parent_session(worker_request)
+    message = str(rejection.value)
+    if import_args is None:
+        # A nested legacy ID is not a selector for a top-level import.
+        assert "session journal import" not in message
+    else:
+        assert f"fast-agent session journal import {import_args}" in message
+    assert read_terminal_pointer("core-xyz", "t1") is None
+    assert path.read_bytes() == before
+    assert manifest.read_bytes() == original
+    assert not (home / "sessions-v9").exists()
+
+
+@pytest.mark.parametrize("session_id", ["../victim", "parent;unexpected", "parent\x1b[31m"])
+def test_hc_worker_ignores_unsafe_legacy_pointer(
+    worker_request: AgentRunRequest, tmp_path: Path, session_id: str
+) -> None:
+    from fast_agent.session.atomic_io import atomic_write_json
+
+    home = tmp_path / ".fast-agent"
+    path = terminal_pointer_path("core-xyz", "t1")
+    assert path is not None
+    atomic_write_json(
+        path,
+        {
+            "core_id": "core-xyz",
+            "terminal_id": "t1",
+            "home_dir": str(home),
+            "session_id": session_id,
+            "session_dir": str(home / "sessions" / session_id),
+        },
+        mode=0o600,
+    )
+    assert resolve_hc_parent_session(worker_request) is None
+
+
+@pytest.mark.asyncio
+async def test_hc_worker_uses_v9_parent_and_nested_child_not_legacy_decoy(
+    worker_request: AgentRunRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fast_agent.cli.runtime.harness_startup import initial_harness_session_id
+
+    home = tmp_path / ".fast-agent"
+    legacy = write_legacy_session(home, tmp_path, "same")
+    before = (legacy / "session.json").read_bytes()
+    manager = SessionManager(home_override=home)
+    try:
+        parent = manager.create_session_with_id("same")
+        manager.bind_terminal("t1", core_id="core-xyz", default_agent="lead")
+        target = resolve_hc_parent_session(worker_request)
+        assert target and target.parent_session_dir == parent.directory
+        child_id = initial_harness_session_id(worker_request, hc_parent=target)
+        child = await FileHarnessSessionPersistence(home, target).create_or_load(
+            child_id, Mock(agents={}), "worker"
+        )
+        assert isinstance(child, Session)
+        try:
+            # A preallocated harness ID must also be usable in a journal receipt.
+            receipt = ChildAttempt(session_id=child.session_id, attempt="worker-call")
+            assert child.directory == parent.directory / "children" / receipt.session_id
+            assert child.journal.view.instance
+            assert not (legacy / "children").exists()
+            assert (legacy / "session.json").read_bytes() == before
+            child.manager.bind_terminal("t2", core_id="core-xyz", default_agent="worker")
+            monkeypatch.setattr(
+                "fast_agent.cli.runtime.hc_recovery.read_hc_self_info",
+                lambda: HcSelfInfo(terminal_id="t3", parent="t2"),
+            )
+            grandparent = resolve_hc_parent_session(worker_request)
+            assert grandparent and grandparent.parent_session_dir == child.directory
+        finally:
+            child.manager.close()
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_hc_journal_refuses_unsafe_or_superseded_parent(
+    worker_request: AgentRunRequest,
+) -> None:
+    manager = SessionManager(home_override=worker_request.home)
+    try:
+        parent = manager.create_session_with_id("parent")
+        manager.bind_terminal("t1", core_id="core-xyz")
+        target = resolve_hc_parent_session(worker_request)
+        assert target and target.instance and target.owner_digest
+        path = terminal_pointer_path("core-xyz", "t1")
+        assert path
+        saved = json.loads(path.read_bytes())
+        alias = parent.directory / "children"
+        alias.mkdir(exist_ok=True)
+        if sys.platform == "win32":
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/j", "parent", str(parent.directory)],
+                cwd=alias,
+                check=True,
+            )
+        else:
+            (alias / "parent").symlink_to(parent.directory)
+        for change in (
+            {"instance": "0" * 32},
+            {"owner_digest": "0" * 64},
+            {"format_version": 8},
+            {"home_dir": str(manager.home_dir.parent)},
+            {"session_dir": str(alias / "parent")},
+        ):
+            path.write_text(json.dumps({**saved, **change}))
+            assert resolve_hc_parent_session(worker_request) is None
+        if sys.platform == "win32":
+            (alias / "parent").rmdir()
+        else:
+            (alias / "parent").unlink()
+        path.write_text(json.dumps(saved))
+        manager.close()
+
+        # New lease, same store, instance, terminal, attachment and ID.
+        assert manager.load_session("parent")
+        manager.bind_terminal("t1", core_id="core-xyz")
+        remove_terminal_pointer(
+            "core-xyz",
+            "t1",
+            expected_session_id="parent",
+            expected_instance=target.instance,
+            expected_owner_digest=target.owner_digest,
+        )
+        assert resolve_hc_parent_session(worker_request)
+        with pytest.raises(AgentConfigError, match="Cannot attach hc worker"):
+            await FileHarnessSessionPersistence(worker_request.home, target).create_or_load(
+                "worker", Mock(agents={}), "worker"
+            )
+        assert not (manager.base_dir / "worker").exists()
+        assert not (alias / "worker").exists()
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_hc_resume_uses_selected_journal_not_stray_history(
+    worker_request: AgentRunRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.cli.runtime.harness_startup import initial_harness_session_id
+    from fast_agent.integrations import herdr_session
+
+    published: list[tuple[str | None, str | None]] = []
+    monkeypatch.setattr(herdr_session, "program_resume_configured", lambda: True)
+    monkeypatch.setattr(herdr_session, "session_reporting_enabled", lambda: False)
+    monkeypatch.setattr(
+        herdr_session,
+        "report_program_resume_session",
+        lambda sid, *, session_instance: published.append((sid, session_instance)),
+    )
+    manager = SessionManager(home_override=worker_request.home)
+    try:
+        parent = manager.create_session()
+        manager.bind_terminal("t1", core_id="core-xyz")
+        await parent.save_history(cast("AgentProtocol", _StubAgent("lead")))
+        herdr_session.report_session(parent)
+        assert parent.journal is not None
+        assert published == [(parent.session_id, parent.journal.view.instance)]
+        decoy = manager.create_session()
+        (decoy.directory / "history_agent.json").write_text(
+            '{"messages":[{"role":"assistant","content":[{"type":"text","text":"bad"}]}]}'
+        )
+    finally:
+        manager.close()
+    worker_request.resume = "latest"
+    assert initial_harness_session_id(worker_request) == parent.session_id
 
 
 @pytest.mark.asyncio
@@ -437,7 +676,7 @@ def test_v7_snapshot_migrates_to_v8() -> None:
         "continuation": {"active_agent": "main", "agents": {}},
     }
     snapshot = load_session_snapshot(payload)
-    assert snapshot.schema_version == SESSION_SNAPSHOT_SCHEMA_VERSION == 8
+    assert snapshot.schema_version == 8  # decoded legacy input, not the runtime schema
 
 
 @pytest.mark.asyncio
@@ -599,8 +838,6 @@ async def test_hc_usage_rollup_marks_partial_sibling_dimensions_incomplete(tmp_p
 async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_survives_resume(
     tmp_path: Path,
 ) -> None:
-    import json
-
     from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
     from fast_agent.llm.usage_tracking import UsageReport, UserTurnUsage
     from fast_agent.session.subagent_runs import (
@@ -612,7 +849,7 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
     parent = parent_mgr.create_session(name="parent")
     parent_mgr.bind_terminal("t1", core_id="c1")
 
-    def _usage_payload(model: str, prompt: int, output: int) -> str:
+    def response(model: str, prompt: int, output: int, *, synthetic: bool = False):
         report = UsageReport(
             provider_attempts=[
                 TurnUsage(
@@ -625,15 +862,16 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
                 )
             ]
         )
-        return report.model_dump_json(by_alias=True)
-
-    def _write_history(child_dir: Path, filename: str, messages: list[dict[str, object]]) -> None:
-        (child_dir / filename).write_text(
-            json.dumps({"messages": messages}),
-            encoding="utf-8",
+        channels = {FAST_AGENT_USAGE: [TextContent(type="text", text=report.model_dump_json())]}
+        if synthetic:
+            channels[FAST_AGENT_SYNTHETIC_FINAL_CHANNEL] = [
+                TextContent(type="text", text="tool_result_passthrough")
+            ]
+        return PromptMessageExtended(
+            role="assistant", content=[TextContent(type="text", text="step")], channels=channels
         )
 
-    # In-process subagent child — must be excluded from hc child ledgers.
+    # An in-process subagent's spend must not enter an hc worker ledger.
     sub_child = parent_mgr.create_child_session(
         parent,
         SessionChildLinkSnapshot(
@@ -646,110 +884,31 @@ async def test_collect_hc_child_user_turn_usage_reads_persisted_attempts_and_sur
     await sub_child.save_history(
         cast("AgentProtocol", _StubAgent("sub", input_tokens=999, output_tokens=99))
     )
-    _write_history(
-        sub_child.directory,
-        "history_sub.json",
-        [
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "done"}],
-                "channels": {
-                    FAST_AGENT_USAGE: [
-                        {"type": "text", "text": _usage_payload("inproc-model", 999, 99)}
-                    ]
-                },
-            }
-        ],
-    )
 
-    # First hc child (with a real attempt, a synthetic final to skip, and an undeclared previous file to ignore).
-    c1_mgr = SessionManager(cwd=tmp_path)
-    c1 = c1_mgr.create_hc_child_session(
-        parent.directory,
-        parent.session_id,
-        SessionChildLinkSnapshot(
-            parent_session_id=parent.session_id,
-            parent_agent_name="main",
-            tool_name="hc",
-            hc_terminal_id="t2",
-            hc_name="worker-1",
-        ),
-        alias_slug="worker-1",
-    )
-    await c1.save_history(
-        cast("AgentProtocol", _StubAgent("w1", input_tokens=100, output_tokens=20))
-    )
-    _write_history(
-        c1.directory,
-        "history_w1.json",
-        [
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "step 1"}],
-                "channels": {
-                    FAST_AGENT_USAGE: [{"type": "text", "text": _usage_payload("model-a", 100, 20)}]
-                },
-            },
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "synthetic"}],
-                "channels": {
-                    FAST_AGENT_SYNTHETIC_FINAL_CHANNEL: [
-                        {"type": "text", "text": "tool_result_passthrough"}
-                    ],
-                    FAST_AGENT_USAGE: [
-                        {"type": "text", "text": _usage_payload("model-a", 500, 50)}
-                    ],
-                },
-            },
-        ],
-    )
-    _write_history(
-        c1.directory,
-        "history_w1_previous.json",
-        [
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "old"}],
-                "channels": {
-                    FAST_AGENT_USAGE: [{"type": "text", "text": _usage_payload("model-a", 777, 77)}]
-                },
-            }
-        ],
-    )
-    c1_mgr.close()
-
-    # Second hc child.
-    c2_mgr = SessionManager(cwd=tmp_path)
-    c2 = c2_mgr.create_hc_child_session(
-        parent.directory,
-        parent.session_id,
-        SessionChildLinkSnapshot(
-            parent_session_id=parent.session_id,
-            parent_agent_name="main",
-            tool_name="hc",
-            hc_terminal_id="t3",
-            hc_name="worker-2",
-        ),
-        alias_slug="worker-2",
-    )
-    await c2.save_history(
-        cast("AgentProtocol", _StubAgent("w2", input_tokens=200, output_tokens=40))
-    )
-    _write_history(
-        c2.directory,
-        "history_w2.json",
-        [
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "step 1"}],
-                "channels": {
-                    FAST_AGENT_USAGE: [{"type": "text", "text": _usage_payload("model-b", 200, 40)}]
-                },
-            }
-        ],
-    )
-    c2_mgr.close()
+    for index, model, prompt, output in ((1, "model-a", 100, 20), (2, "model-b", 200, 40)):
+        worker = SessionManager(cwd=tmp_path)
+        name = f"worker-{index}"
+        try:
+            child = worker.create_hc_child_session(
+                parent.directory,
+                parent.session_id,
+                SessionChildLinkSnapshot(
+                    parent_session_id=parent.session_id,
+                    parent_agent_name="main",
+                    tool_name="hc",
+                    hc_terminal_id=f"t{index + 1}",
+                    hc_name=name,
+                ),
+                alias_slug=name,
+            )
+            # Direct saves can recover attempt reports from journal messages.
+            agent = _StubAgent(name, input_tokens=0, output_tokens=0)
+            agent.message_history[1:] = [response(model, prompt, output)]
+            if index == 1:
+                agent.message_history.append(response(model, 500, 50, synthetic=True))
+            await child.save_history(cast("AgentProtocol", agent))
+        finally:
+            worker.close()
     parent_mgr.close()
 
     # Simulate resuming the parent session in a brand-new SessionManager.
@@ -782,25 +941,27 @@ async def test_terminal_binding_close_waits_for_in_flight_history_save(
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
     session = manager.create_session()
     manager.bind_terminal("t1", core_id="core-1")
 
     import threading
 
-    from fast_agent.history import history_exporter as exporter_mod
+    from fast_agent.session.journal.managed import Save
 
     release_save = threading.Event()
     save_started = threading.Event()
-    real_write = exporter_mod.atomic_write_bytes
+    real_commit = Save.commit
 
-    def slow_write(*args: Any, **kwargs: Any) -> None:
+    def slow_commit(*args, **kwargs):
         save_started.set()
         assert release_save.wait(timeout=5.0)
-        real_write(*args, **kwargs)
+        return real_commit(*args, **kwargs)
 
-    monkeypatch.setattr(exporter_mod, "atomic_write_bytes", slow_write)
+    monkeypatch.setattr(Save, "commit", slow_commit)
     save = asyncio.create_task(session.save_history(cast("AgentProtocol", _StubAgent("main"))))
     assert await asyncio.to_thread(save_started.wait, 5.0)
 
@@ -811,9 +972,6 @@ async def test_terminal_binding_close_waits_for_in_flight_history_save(
     release_save.set()
     await save
     await close
-    import json
-
-    payload = json.loads((session.directory / "session.json").read_text(encoding="utf-8"))
-    attachment = load_session_snapshot(payload).execution.terminal_attachment
+    attachment = session.load_snapshot_unlocked().execution.terminal_attachment
     assert attachment is not None and attachment.active is False
     manager.close()

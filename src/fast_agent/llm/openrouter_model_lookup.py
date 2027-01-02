@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
+import hmac
+import secrets
 import time
 from typing import TYPE_CHECKING
 
@@ -72,7 +73,9 @@ class OpenRouterModelLookupResult(BaseModel):
         return bool(self.models)
 
 
-_OPENROUTER_MODEL_CACHE: dict[str, tuple[float, OpenRouterModelLookupResult]] = {}
+# Namespace model discovery entries to this process, even for the same account.
+_CACHE_NONCE = secrets.token_bytes(32)
+_OPENROUTER_MODEL_CACHE: dict[bytes, tuple[float, OpenRouterModelLookupResult]] = {}
 
 
 def _normalize_base_url(base_url: str | None) -> str:
@@ -84,9 +87,9 @@ def _model_id_text(model_id: str | None) -> str | None:
     return strip_to_none(model_id)
 
 
-def _cache_key(api_key: str, base_url: str) -> str:
-    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
-    return f"{base_url}::{digest}"
+def _cache_key(api_key: str, base_url: str) -> bytes:
+    """Key the endpoint with the bearer token; retain neither value in the cache key."""
+    return hmac.digest(api_key.encode("utf-8"), _CACHE_NONCE + base_url.encode("utf-8"), "sha256")
 
 
 def clear_openrouter_model_cache() -> None:
@@ -245,12 +248,8 @@ def register_runtime_openrouter_models(result: OpenRouterModelLookupResult) -> i
         if model_id is None:
             continue
 
-        normalized = ModelDatabase.normalize_model_name(f"openrouter.{model_id}")
-        if not normalized:
-            continue
-
-        # Keep curated/static metadata for known models intact.
-        if normalized in ModelDatabase.MODELS:
+        # Keep curated metadata, including route-specific overrides, intact.
+        if ModelDatabase.get_static_model_params(model_id, provider=Provider.OPENROUTER):
             continue
 
         ModelDatabase.register_runtime_model_params(

@@ -23,6 +23,8 @@ import pytest
 from textual import events
 
 from fast_agent.command_actions.models import PluginCommandActionSpec
+from fast_agent.human_input.elicitation_handler import format_elicitation_result
+from fast_agent.human_input.elicitation_validation import parse_elicitation_field_specs
 from fast_agent.human_input.tool_review_prompt import (
     resolve_tool_review_prompter,
     use_tool_review_prompt,
@@ -34,8 +36,6 @@ from fast_agent.ui.live import sheets, stream_session
 from fast_agent.ui.live.command_io import (
     LiveCommandIO,
     _live_help_markdown,
-    format_elicitation_result,
-    parse_elicitation_schema,
 )
 from fast_agent.ui.live.controller import LiveSessionController
 from fast_agent.ui.live.display_adapter import LiveDisplay
@@ -90,7 +90,7 @@ def _multi_field_request() -> ElicitationSheetRequest:
             },
         },
     }
-    fields = parse_elicitation_schema(schema, default_prompt="Provide credentials")
+    fields = parse_elicitation_field_specs(schema, default_prompt="Provide credentials")
     assert [f.kind for f in fields] == ["string", "multi_enum", "string"]
     assert fields[0].format == "email"
     assert fields[1].min_items == 1
@@ -437,10 +437,12 @@ async def test_tool_review_sheet_e2e_stream_and_workbench() -> None:
         assert session._active_sheet is None
 
         # 3) `/plugins review` lists rule, `/plugins review clear` removes it
-        cmd_io = LiveCommandIO(store=store_s, reducer=red_s, agent_name="dev")
-        await ctrl_s.dispatch_slash("/plugins review", mode="scrollback", command_io=cmd_io)
+        cmd_io = LiveCommandIO(
+            live_mode="scrollback", store=store_s, reducer=red_s, agent_name="dev"
+        )
+        await ctrl_s.dispatch_slash("/plugins review", command_io=cmd_io)
         assert ctrl_s.review_rules.list_rules()
-        await ctrl_s.dispatch_slash("/plugins review clear", mode="scrollback", command_io=cmd_io)
+        await ctrl_s.dispatch_slash("/plugins review clear", command_io=cmd_io)
         assert not ctrl_s.review_rules.list_rules()
 
         # 4) Press 'r' + note + Enter -> deny_with_note
@@ -709,7 +711,7 @@ async def test_workbench_sheet_stacking_no_duplicate_ids_and_buried_cancel() -> 
 async def test_stream_execute_turn_plugins_review_clear_revokes_rule_and_headless_denies() -> None:
     """`/plugins review clear` via `execute_turn` revokes session rules; headless review fails closed."""
     store, reducer, controller, session = _make_stream_controller_and_session()
-    cmd_io = LiveCommandIO(store=store, reducer=reducer)
+    cmd_io = LiveCommandIO(live_mode="scrollback", store=store, reducer=reducer)
 
     from fast_agent.human_input.tool_review_prompt import resolve_tool_review_prompter
     from fast_agent.types import PromptMessageExtended
@@ -741,7 +743,6 @@ async def test_stream_execute_turn_plugins_review_clear_revokes_rule_and_headles
         # Clear via execute_turn (the exact path Stream idle submissions use!)
         exit_code = await controller.execute_turn(
             "/plugins review clear",
-            mode="scrollback",
             command_io=cmd_io,
         )
         assert exit_code == 0
@@ -880,7 +881,9 @@ async def test_cancel_sheet_editor_terminates_child_before_host_resumes(
     session._stopping = False
     events_log: list[str] = []
     monkeypatch.setattr(session, "_resolve_tty_fd", lambda: 0)
-    monkeypatch.setattr(session, "_leave_raw_mode", lambda _loop: events_log.append("leave"))
+    monkeypatch.setattr(
+        session, "_leave_raw_mode", lambda _loop, **_kwargs: events_log.append("leave")
+    )
 
     def _enter_raw(_loop: Any) -> None:
         pid = int(pid_file.read_text().strip())

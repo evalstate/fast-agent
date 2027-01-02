@@ -7,11 +7,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from fast_agent.types.view_mode import DEFAULT_VIEW_MODE, VIEW_MODE_NAMES, LiveDetailLevel
+from fast_agent.ui.terminal_streams import supports_interactive_scrollback
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from textual.binding import Binding
+
+    from fast_agent.ui.live_mode import LiveUIMode
+
 
 # Keys that MUST NEVER be bound in the live TUI because they conflict with
 # herdr-app, herdr-core, tmux, macOS, or terminal TTY control sequences.
@@ -187,12 +191,18 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
     ),
     KeySpec(
         keys=("f5",),
+        action="open_harness",
+        description="Harness",
+        card_row="model",
+        card_label="harness",
+        mac_hint="F5 (^x 5)",
+    ),
+    KeySpec(
+        keys=("ctrl+g",),
         action="cycle_agent",
         description="Cycle agent",
         card_row="model",
         card_label="agent",
-        aliases=("ctrl+g",),
-        mac_hint="F5 (^x 5)",
     ),
     KeySpec(
         keys=("f6",),
@@ -225,6 +235,14 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         card_row="model",
         card_label="web",
         mac_hint="F9 (^x 9)",
+    ),
+    KeySpec(
+        keys=("f11",),
+        action="toggle_persistent",
+        description="Toggle persistent reasoning",
+        card_row="model",
+        card_label="persistent",
+        mac_hint="F11 (^x l)",
     ),
     KeySpec(
         keys=("ctrl+t",),
@@ -280,6 +298,12 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
         action="open_queue_sheet",
         description="Queue",
         aliases=("alt+q",),
+    ),
+    KeySpec(
+        keys=(),
+        action="toggle_steering",
+        description="Toggle steering",
+        aliases=("alt+s",),
     ),
     # Transcript scrolling
     KeySpec(
@@ -355,6 +379,14 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("c", "open_copy_picker", "copy…", "Open copy picker"),
     CtrlXSpec("t", "stage_tools", "tools", "Stage tools / MCP"),
     CtrlXSpec("q", "open_queue_sheet", "queue", "Open queue sheet"),
+    CtrlXSpec(
+        "a",
+        "toggle_steering",
+        "steer",
+        "Toggle automatic steering",
+        strip_visible=False,
+        card_visible=False,
+    ),
     CtrlXSpec("v", "paste_clipboard_image", "image", "Paste clipboard image"),
     CtrlXSpec("m", "open_model_picker", "model", "Switch chat model"),
     CtrlXSpec("i", "insert_model", "insert model", "Insert model into draft"),
@@ -373,7 +405,7 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("1", "toggle_shortcuts", "F1", "Shortcuts", strip_visible=False, card_visible=False),
     CtrlXSpec("3", "toggle_disclosure", "F3", "View mode", strip_visible=False, card_visible=False),
     CtrlXSpec("4", "toggle_inspector", "F4", "Inspector", strip_visible=False, card_visible=False),
-    CtrlXSpec("5", "cycle_agent", "F5", "Cycle agent", strip_visible=False, card_visible=False),
+    CtrlXSpec("5", "open_harness", "F5", "Harness", strip_visible=False, card_visible=False),
     CtrlXSpec(
         "6", "cycle_reasoning", "F6", "Reasoning effort", strip_visible=False, card_visible=False
     ),
@@ -382,6 +414,9 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("9", "cycle_web_fetch", "F9", "Web fetch", strip_visible=False, card_visible=False),
     CtrlXSpec(
         "0", "clear_attachments", "F10", "Drop attachments", strip_visible=False, card_visible=False
+    ),
+    CtrlXSpec(
+        "l", "toggle_persistent", "F11", "Persistent", strip_visible=False, card_visible=False
     ),
 )
 
@@ -591,9 +626,10 @@ def build_shortcuts_card_rows(
     *,
     disclosure: LiveDetailLevel = DEFAULT_VIEW_MODE,
     multiline: bool = False,
-    view_mode: Literal["scrollback", "fullscreen"] = "fullscreen",
+    view_mode: LiveUIMode = "fullscreen",
     tier_val: str | None = None,
     effort_val: str | None = None,
+    persistent_supported: bool = False,
     verbosity_val: str | None = None,
     is_macos: bool | None = None,
     ascii_mode: bool = False,
@@ -605,6 +641,8 @@ def build_shortcuts_card_rows(
         return f"{name} (^x {digit})" if mac else name
 
     ctrl_o_desc = "scrollback" if view_mode == "fullscreen" else "fullscreen"
+    if view_mode == "fullscreen" and not supports_interactive_scrollback():
+        ctrl_o_desc = "scrollback (POSIX only)"
     ellipsis = "..." if ascii_mode else "…"
     up_arrow = "up" if ascii_mode else "↑"
     x2 = "x2" if ascii_mode else "×2"
@@ -616,6 +654,17 @@ def build_shortcuts_card_rows(
         lbl = spec.label.replace("…", "...") if ascii_mode else spec.label
         ctrl_x_items.append((spec.key, lbl, None))
     ctrl_x_items.append(("0-9", "= F-keys", None))
+
+    model_items = [
+        (_fk("F5", "5"), "harness", None),
+        ("ctrl+g", "agent", None),
+        ("shift+tab", "tier", tier_val),
+        (_fk("F6", "6"), "effort", effort_val),
+        (_fk("F7", "7"), "verbosity", verbosity_val),
+        (f"{_fk('F8', '8')}/{_fk('F9', '9')}", "web", None),
+    ]
+    if persistent_supported:
+        model_items.append(("F11/^x l", "toggle persistent", None))
 
     return [
         (
@@ -670,16 +719,7 @@ def build_shortcuts_card_rows(
                 ("", "mouse-select copies", None),
             ],
         ),
-        (
-            "model",
-            [
-                (f"{_fk('F5', '5')}/ctrl+g", "agent", None),
-                ("shift+tab", "tier", tier_val),
-                (_fk("F6", "6"), "effort", effort_val),
-                (_fk("F7", "7"), "verbosity", verbosity_val),
-                (f"{_fk('F8', '8')}/{_fk('F9', '9')}", "web", None),
-            ],
-        ),
+        ("model", model_items),
         (
             "view",
             [

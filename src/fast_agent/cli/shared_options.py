@@ -7,11 +7,37 @@ from urllib.parse import parse_qsl, quote
 
 import typer
 
+from fast_agent.ui.live_mode import LIVE_MODE_HELP, LiveUIMode, normalize_live_mode
+
 
 class McpProtocolOption(StrEnum):
     AUTO = "auto"
     MODERN = "modern"
     LEGACY = "legacy"
+
+
+def validate_live_mode(value: str | None) -> LiveUIMode | None:
+    if value is None:
+        return None
+    try:
+        return normalize_live_mode(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--live-mode") from exc
+
+
+def apply_agent_profile(ctx: typer.Context, value: str | None) -> None:
+    """Scope a CLI-selected Hub identity to the lifetime of the command."""
+    if value is None:
+        return
+    from fast_agent.utils.huggingface_hub import use_huggingface_profile
+
+    name = value.strip()
+    if not name:
+        raise typer.BadParameter("Cannot be empty.", param_hint="--agent-profile")
+    try:
+        ctx.with_resource(use_huggingface_profile(name))
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--agent-profile") from exc
 
 
 class CommonAgentOptions:
@@ -106,12 +132,25 @@ class CommonAgentOptions:
         )
 
     @staticmethod
-    def model():
+    def model(*, picker: bool = False):
+        description = "Select a model for this run."
+        if picker:
+            description += " Omit the value to open the interactive model picker."
         return typer.Option(
             None,
             "--model",
             "--models",
-            help="Select a model for this run (e.g., haiku, sonnet, gpt-4). Omit value on 'go' to open the model picker.",
+            metavar="[MODEL]" if picker else "MODEL",
+            help=description,
+        )
+
+    @staticmethod
+    def agent_profile():
+        return typer.Option(
+            None,
+            "--agent-profile",
+            metavar="<name>",
+            help="Use a stored Hugging Face OAuth profile for this run (overrides HF_PROFILE).",
         )
 
     @staticmethod
@@ -164,7 +203,7 @@ class CommonAgentOptions:
         return typer.Option(
             None,
             "--home",
-            help="Use PATH as the fast-agent home itself (contains agent-cards/, sessions/, etc.)",
+            help="Use PATH as the fast-agent home itself (agent cards, sessions, etc.)",
         )
 
     @staticmethod
@@ -181,6 +220,17 @@ class CommonAgentOptions:
             False,
             "--no-home",
             help="Run without implicit fast-agent home side effects",
+        )
+
+    @staticmethod
+    def no_permissions():
+        return typer.Option(
+            False,
+            "--no-permissions",
+            help=(
+                "Disable ACP tool permission requests (allow all). "
+                "Without this flag, --no-home still asks for one-time approvals."
+            ),
         )
 
     @staticmethod
@@ -223,7 +273,10 @@ class CommonAgentOptions:
             False,
             "--shell",
             "-x",
-            help="Enable a local shell runtime and expose shell tools (canonical `shell` under PTC) (bash or pwsh).",
+            help=(
+                "Enable local shell tools (bash or pwsh; canonical `shell` under PTC). "
+                "Use -xx to also enable built-in subagents."
+            ),
         )
 
     @staticmethod
@@ -241,7 +294,7 @@ class CommonAgentOptions:
             "--ptc/--no-ptc",
             help=(
                 "Enable or disable programmatic tool calling through a Python code tool "
-                "(local POSIX only). When omitted, use the model/configuration default."
+                "(on by default with model exceptions; experimental on Windows)."
             ),
         )
 
@@ -314,20 +367,13 @@ class CommonAgentOptions:
         )
 
     @staticmethod
-    def tui():
-        return typer.Option(
-            False,
-            "--tui",
-            help="Use the legacy interactive TUI (deprecated; removed in 0.12.0).",
-        )
-
-    @staticmethod
     def live_mode():
         return typer.Option(
             None,
             "--live-mode",
             metavar="<fullscreen|scrollback>",
-            help="Live renderer mode: 'fullscreen' (default alt-screen view; aliases: 'workbench', 'screen') or 'scrollback' (primary-screen scrollback; alias: 'stream'). Ctrl+O toggles live.",
+            callback=validate_live_mode,
+            help=f"{LIVE_MODE_HELP} Requires an interactive terminal.",
         )
 
 

@@ -6,7 +6,6 @@ import asyncio
 import dataclasses
 import inspect
 import json
-import os
 import threading
 from datetime import timezone
 from typing import TYPE_CHECKING, Any, cast
@@ -31,6 +30,10 @@ from fast_agent.session import (
     subagent_run_from_session,
     summarize_session_histories,
 )
+from fast_agent.session.inspection import inspect_session
+from fast_agent.session.journal import storage
+from fast_agent.session.journal.catalog import Pinned
+from fast_agent.session.journal.sandbox import validated_value
 from fast_agent.session.trajectory import TrajectoryRecord, new_trajectory_id
 
 if TYPE_CHECKING:
@@ -314,144 +317,6 @@ async def test_fork_live_session_from_another_manager(tmp_path: Path) -> None:
         mgr2.close()
 
 
-def _set_archive_link(message: PromptMessageExtended, **metadata: str | None) -> None:
-    from mcp_types import TextContent
-
-    from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
-
-    assert message.channels is not None
-    block = message.channels[FAST_AGENT_COMPACTION_CHANNEL][0]
-    assert isinstance(block, TextContent)
-    block.text = json.dumps({**json.loads(block.text), **metadata})
-
-
-def _export_steps(
-    manager: SessionManager, session: Session, output: Path, *, agent_name: str = "agent"
-) -> list[dict[str, Any]]:
-    from fast_agent.session.trace_exporter import ExportRequest, SessionTraceExporter
-
-    SessionTraceExporter(session_manager=manager).export(
-        ExportRequest(
-            target=session.directory, agent_name=agent_name, format="atif", output_path=output
-        )
-    )
-    return json.loads(output.read_text())["steps"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("linked", [True, False], ids=["linked", "legacy"])
-async def test_fork_keeps_only_reachable_archives_after_source_deletion(
-    tmp_path: Path, linked: bool
-) -> None:
-    from tests.unit.fast_agent.history.test_atif_reconstruction import (
-        _checkpoint,
-        _exchange,
-        _message,
-    )
-
-    owner = _make_manager(tmp_path, retain_multiple=True)
-    other = _make_manager(tmp_path, retain_multiple=True)
-    try:
-        source = owner.create_session()
-        first = _checkpoint(
-            source.directory, [_message(0), *_exchange(1), _message(2)], linked=linked
-        )
-        second = _checkpoint(
-            source.directory, [*first, *_exchange(3), _message(4)], serial=2, linked=linked
-        )
-        archives = {p.name: p.read_bytes() for p in source.directory.glob("compacted_*.json")}
-        # A stale archive for this agent is not part of either checkpoint.
-        _checkpoint(source.directory, [_message(8), _message(9)], serial=3)
-        agent = _StubAgent("agent", second + _exchange(5))
-        active = _StubAgent("other", [Prompt.user("other")])
-        registry = cast("dict[str, AgentProtocol]", {"agent": agent, "other": active})
-        await source.save_history(cast("AgentProtocol", agent), agent_registry=registry)
-        await source.save_history(cast("AgentProtocol", active), agent_registry=registry)
-        expected = _export_steps(owner, source, tmp_path / "source.json")
-
-        fork = other.fork_session(source.session_id)
-        assert fork is not None
-        assert fork.snapshot.continuation.active_agent == "other"
-        agent.message_history.append(_message(10))
-        await source.save_history(cast("AgentProtocol", agent), agent_registry=registry)
-        assert owner.delete_owned_session(source)
-        assert not source.directory.exists()
-
-        assert {p.name: p.read_bytes() for p in fork.directory.glob("compacted_*.json")} == archives
-        assert _export_steps(other, fork, tmp_path / "fork.json") == expected
-    finally:
-        owner.close()
-        other.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["missing", "digest", "symlink", "traversal", "ambiguous"])
-async def test_fork_rejects_broken_nested_archive_before_publication(
-    tmp_path: Path, damage: str
-) -> None:
-    from tests.unit.fast_agent.history.test_atif_reconstruction import _checkpoint, _message
-
-    manager = _make_manager(tmp_path)
-    try:
-        source = manager.create_session()
-        first = _checkpoint(
-            source.directory, [_message(0), _message(1)], linked=damage != "ambiguous"
-        )
-        archive = next(source.directory.glob("compacted_*.json"))
-        if damage == "ambiguous":
-            duplicate = archive.with_name(archive.name.replace("_agent", "_duplicate_agent"))
-            duplicate.write_bytes(archive.read_bytes())
-        elif damage == "missing":
-            archive.unlink()
-        elif damage == "digest":
-            archive.write_bytes(archive.read_bytes() + b" ")
-        elif damage == "symlink":
-            outside = archive.rename(tmp_path / archive.name)
-            archive.symlink_to(outside)
-        else:
-            archive.rename(source.directory.parent / archive.name)
-            _set_archive_link(first[0], archive_file=f"../{archive.name}")
-        second = _checkpoint(source.directory, [*first, _message(2)], serial=2)
-        await source.save_history(cast("AgentProtocol", _StubAgent("agent", second)))
-
-        with pytest.raises(ValueError, match="archive"):
-            manager.fork_current_session()
-        assert manager.current_session is source
-        assert [s.session_id for s in manager.list_sessions()] == [source.session_id]
-        assert not list((manager.base_dir / ".staging").iterdir())
-    finally:
-        manager.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("disabled", [True, False], ids=["disabled", "legacy"])
-async def test_fork_unarchived_checkpoint_preserves_resume_not_full_export(
-    tmp_path: Path, disabled: bool
-) -> None:
-    from fast_agent.mcp.prompt_serialization import load_messages
-    from fast_agent.session.trace_export_errors import SessionExportReadError
-    from tests.unit.fast_agent.history.test_atif_reconstruction import _checkpoint, _message
-
-    manager = _make_manager(tmp_path)
-    try:
-        source = manager.create_session()
-        current = _checkpoint(source.directory, [_message(0), _message(1)], linked=False)
-        if disabled:
-            _set_archive_link(current[0], archive_file=None, archive_sha256=None)
-        else:
-            next(source.directory.glob("compacted_*.json")).unlink()
-        await source.save_history(cast("AgentProtocol", _StubAgent("agent", current)))
-
-        fork = manager.fork_current_session()
-        assert fork is not None
-        assert load_messages(str(fork.directory / "history_agent.json")) == current
-        assert not list(fork.directory.glob("compacted_*.json"))
-        with pytest.raises(SessionExportReadError, match="archive"):
-            _export_steps(manager, fork, tmp_path / "trace.json")
-    finally:
-        manager.close()
-
-
 @pytest.mark.asyncio
 async def test_child_and_hc_sessions_and_terminal_recovery(
     tmp_path: Path,
@@ -552,164 +417,38 @@ def test_path_traversal_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("fail_at", "clear_store", "custom"),
-    [
-        ("history_main_previous.json", False, False),
-        ("history_main.json", False, False),
-        ("ptc_store_main.json", False, False),
-        ("session.json", False, False),
-        ("session.json", True, False),
-        ("session.json", False, True),
-    ],
-)
-async def test_failed_checkpoint_restores_exportable_history_and_store(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fail_at: str,
-    clear_store: bool,
-    custom: bool,
+async def test_cancelled_save_joins_journal_staging_and_leaves_no_temporary_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pathlib import Path
-
-    from fast_agent.ptc.store import SandboxStore
-
     manager = _make_manager(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
     try:
         session = manager.create_session()
-        agent = _StubAgent()
-        store = SandboxStore()
-        agent.ptc_store = store
-        filename = "custom.json" if custom else None
+        agent = _StubAgent("dev", [Prompt.user("hello cancel")])
+        stage = storage._stage_commit
 
-        async def save() -> None:
-            await session.save_history(cast("AgentProtocol", agent), filename=filename)
+        def pause(staging: Path, payloads: list[bytes]) -> list[Path]:
+            paths = stage(staging, payloads)
+            entered.set()
+            assert release.wait(timeout=5)
+            return paths
 
-        for turn in ("first", "second"):
-            await store.functions()["store"]("turn", turn)
-            agent.message_history.extend([Prompt.user(turn), Prompt.assistant("ok")])
-            await save()
-
-        def files() -> dict[str, bytes]:
-            return {f.name: f.read_bytes() for f in session.directory.iterdir() if f.is_file()}
-
-        before = files()
-        if clear_store:
-            store.clear()
-        else:
-            await store.functions()["store"]("turn", "third")
-        agent.message_history.append(Prompt.user("third"))
-        replace = os.replace
-
-        def fail_replace(src: Any, dst: Any) -> None:
-            if Path(dst) == session.directory / fail_at:
-                raise OSError("injected checkpoint failure")
-            replace(src, dst)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "replace", fail_replace)
-            with pytest.raises(OSError, match="injected checkpoint failure"):
-                await save()
-
-        assert files() == before
-        steps = _export_steps(manager, session, tmp_path / "trace.json", agent_name="main")
-        assert [step["message"] for step in steps if step["source"] == "user"] == [
-            "first",
-            "second",
-        ]
-
-        # Retry the identical revision: a failed publish must not mark the store clean.
-        await save()
-        ptc = session.directory / "ptc_store_main.json"
-        if clear_store:
-            assert not ptc.exists()
-        else:
-            assert json.loads(ptc.read_text())["values"]["turn"] == "third"
+        monkeypatch.setattr(storage, "_stage_commit", pause)
+        save = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            save.cancel()
+            await asyncio.sleep(0)
+            assert not save.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await save
+        assert not list(manager.base_dir.rglob(".stage-*"))
+        assert inspect_session(session.directory).messages("dev") == agent.message_history
     finally:
         manager.close()
-
-
-@pytest.mark.asyncio
-async def test_stage2_task_cancellation_leaves_zero_staging_files(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fix 1 (INV-3): Cancelling save_history mid-worker-thread leaves zero files in .staging/."""
-    import fast_agent.history.history_exporter as exporter_mod
-    from fast_agent.ptc.store import SandboxStore
-    from fast_agent.session import atomic_io as atomic_io_mod
-    from fast_agent.session import session_manager as sm_mod
-
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path)
-    try:
-        session = mgr.create_session()
-        agent = _StubAgent("dev", [Prompt.user("hello cancel")])
-        ptc_store = SandboxStore()
-        await ptc_store.functions()["store"]("k", "v")
-        agent.ptc_store = ptc_store
-
-        # Part A: cancel while HistoryExporter worker thread is paused right before os.replace
-        entered_hist = threading.Event()
-        release_hist = threading.Event()
-        real_write = atomic_io_mod.atomic_write_bytes
-
-        def _paused_write(path: Path, data: bytes, **kwargs: Any) -> None:
-            entered_hist.set()
-            assert release_hist.wait(timeout=5.0)
-            real_write(path, data, **kwargs)
-
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", _paused_write)
-
-        save_task = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered_hist.wait, 5.0)
-        assert entered_hist.is_set()
-
-        save_task.cancel()
-        await asyncio.sleep(0.02)
-        release_hist.set()
-        with pytest.raises(asyncio.CancelledError):
-            await save_task
-
-        staging_dir = mgr.base_dir / ".staging"
-        assert list(staging_dir.glob("*")) == []
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", real_write)
-
-        # Part B: cancel while atomic_stage_bytes (PTC) is about to return a created Path
-        entered_ptc = threading.Event()
-        release_ptc = threading.Event()
-        real_stage = atomic_io_mod.atomic_stage_bytes
-
-        def _paused_stage(
-            staging_dir: Path,
-            prefix: str,
-            data: bytes,
-            *,
-            suffix: str = ".tmp",
-            mode: int = 0o600,
-            cancelled: threading.Event | None = None,
-        ) -> Path | None:
-            del cancelled
-            # Create the staged file first, then pause right before returning it.
-            result = real_stage(staging_dir, prefix, data, suffix=suffix, mode=mode, cancelled=None)
-            entered_ptc.set()
-            assert release_ptc.wait(timeout=5.0)
-            return result
-
-        monkeypatch.setattr(sm_mod, "atomic_stage_bytes", _paused_stage)
-        save_task2 = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered_ptc.wait, 5.0)
-        assert entered_ptc.is_set()
-
-        save_task2.cancel()
-        await asyncio.sleep(0.02)
-        release_ptc.set()
-        with pytest.raises(asyncio.CancelledError):
-            await save_task2
-
-        assert list(staging_dir.glob("*")) == []
-    finally:
-        mgr.close()
 
 
 @pytest.mark.asyncio
@@ -760,7 +499,7 @@ async def test_trajectory_write_fenced_against_delete_and_closed_handle(
         monkeypatch.setattr(traj_mod, "atomic_write_bytes", _paused_traj_write)
 
         traj_task = asyncio.create_task(session.save_trajectory_record(_make_record()))
-        await asyncio.to_thread(entered.wait, 5.0)
+        assert await asyncio.to_thread(entered.wait, 5.0)
         assert entered.is_set()
 
         # abort() must NOT release owner.lock while trajectory worker is in flight
@@ -848,28 +587,27 @@ async def test_close_cleanly_aborted_wait_cancelled_drain_and_manager_close_reta
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fix 3 (INV-2, INV-3): Shared finalization barrier, aborted wait, and busy manager.close()."""
-    import fast_agent.history.history_exporter as exporter_mod
-    from fast_agent.session import atomic_io as atomic_io_mod
+    from fast_agent.session import session_manager as sm_mod
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     mgr = _make_manager(tmp_path, retain_multiple=True)
     probe = _make_manager(tmp_path)
-    real_write = atomic_io_mod.atomic_write_bytes
+    capture = sm_mod.capture_git_snapshot_for_cwd
     try:
         # Part A: close_cleanly() on ABORTED busy handle waits for writer before releasing lease
         entered_a = threading.Event()
         release_a = threading.Event()
 
-        def _pause_a(path: Path, data: bytes, **kwargs: Any) -> None:
+        def _pause_a(*args: Any, **kwargs: Any) -> Any:
             entered_a.set()
             assert release_a.wait(timeout=5.0)
-            real_write(path, data, **kwargs)
+            return capture(*args, **kwargs)
 
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", _pause_a)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", _pause_a)
         s_a = mgr.create_session()
         agent = _StubAgent("dev", [Prompt.user("part a")])
         save_a = asyncio.create_task(s_a.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered_a.wait, 5.0)
+        assert await asyncio.to_thread(entered_a.wait, 5.0)
 
         s_a.abort()
         assert s_a.state is HandleState.ABORTED
@@ -887,15 +625,15 @@ async def test_close_cleanly_aborted_wait_cancelled_drain_and_manager_close_reta
         entered_b = threading.Event()
         release_b = threading.Event()
 
-        def _pause_b(path: Path, data: bytes, **kwargs: Any) -> None:
+        def _pause_b(*args: Any, **kwargs: Any) -> Any:
             entered_b.set()
             assert release_b.wait(timeout=5.0)
-            real_write(path, data, **kwargs)
+            return capture(*args, **kwargs)
 
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", _pause_b)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", _pause_b)
         s_b = mgr.create_session()
         save_b = asyncio.create_task(s_b.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered_b.wait, 5.0)
+        assert await asyncio.to_thread(entered_b.wait, 5.0)
 
         close_b = asyncio.create_task(s_b.close_cleanly())
         for _ in range(50):
@@ -921,15 +659,15 @@ async def test_close_cleanly_aborted_wait_cancelled_drain_and_manager_close_reta
         entered_c = threading.Event()
         release_c = threading.Event()
 
-        def _pause_c(path: Path, data: bytes, **kwargs: Any) -> None:
+        def _pause_c(*args: Any, **kwargs: Any) -> Any:
             entered_c.set()
             assert release_c.wait(timeout=5.0)
-            real_write(path, data, **kwargs)
+            return capture(*args, **kwargs)
 
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", _pause_c)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", _pause_c)
         s_c = mgr.create_session()
         save_c = asyncio.create_task(s_c.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered_c.wait, 5.0)
+        assert await asyncio.to_thread(entered_c.wait, 5.0)
 
         status = ExitStatus("auto")
         token = exit_status.set(status)
@@ -947,65 +685,23 @@ async def test_close_cleanly_aborted_wait_cancelled_drain_and_manager_close_reta
         assert mgr.owns_session(s_c.session_id) is False
         assert probe.is_session_owned(s_c.session_id) is False
     finally:
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", real_write)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", capture)
         probe.close()
         mgr.close()
 
 
 @pytest.mark.asyncio
-async def test_delete_owned_session_holds_lease_during_rmtree_and_only_if_empty_rechecks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Fix 3 & Fix 9: delete() returns bool, holds lease until unwind, and only_if_empty keeps non-empty OPEN."""
-    import fast_agent.history.history_exporter as exporter_mod
-    from fast_agent.session import atomic_io as atomic_io_mod
-
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path, retain_multiple=True)
-    probe = _make_manager(tmp_path)
-    real_write = atomic_io_mod.atomic_write_bytes
+async def test_delete_if_empty_refuses_agent_history(tmp_path: Path) -> None:
+    manager = _make_manager(tmp_path)
     try:
-        # Non-empty delete_if_empty returns False and keeps handle OPEN
-        non_empty = mgr.create_session()
+        session = manager.create_session()
         agent = _StubAgent("dev", [Prompt.user("keep me")])
-        await non_empty.save_history(cast("AgentProtocol", agent))
-        assert non_empty.delete_if_empty() is False
-        assert non_empty.state is HandleState.OPEN
-        assert non_empty.directory.is_dir()
-
-        # Busy unconditional delete removes directory immediately while holding owner.lock until Stage 2 exits
-        entered = threading.Event()
-        release = threading.Event()
-
-        def _paused(path: Path, data: bytes, **kwargs: Any) -> None:
-            entered.set()
-            assert release.wait(timeout=5.0)
-            real_write(path, data, **kwargs)
-
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", _paused)
-        victim = mgr.create_session()
-        vid = victim.session_id
-        vdir = victim.directory
-        save_task = asyncio.create_task(victim.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered.wait, 5.0)
-
-        assert victim.delete() is True
-        assert not vdir.exists()
-        # Lease is still held while Stage 2 is unwinding
-        assert probe.is_session_owned(vid) is True
-
-        release.set()
-        await save_task
-        assert victim.state is HandleState.CLOSED
-        assert not vdir.exists()
-        assert probe.is_session_owned(vid) is False
-        key = mgr._locks.lock_key_for(vdir)
-        assert list(mgr._locks.directory.glob(f"{key}.*")) == []
+        await session.save_history(cast("AgentProtocol", agent))
+        assert not session.delete_if_empty()
+        assert session.state is HandleState.OPEN
+        assert inspect_session(session.directory).messages("dev") == agent.message_history
     finally:
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", real_write)
-        probe.close()
-        mgr.close()
+        manager.close()
 
 
 @pytest.mark.asyncio
@@ -1014,12 +710,11 @@ async def test_stage2_concurrent_watermark_reset_and_cwd_patch_survive_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fix 5 (INV-4, INV-9): Concurrent persist_receipt_watermark({}) and cwd/acp patches survive Stage-3 merge."""
-    import fast_agent.history.history_exporter as exporter_mod
-    from fast_agent.session import atomic_io as atomic_io_mod
+    from fast_agent.session import session_manager as sm_mod
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     mgr = _make_manager(tmp_path)
-    real_write = atomic_io_mod.atomic_write_bytes
+    capture = sm_mod.capture_git_snapshot_for_cwd
     try:
         session = mgr.create_session(metadata={"cwd": "/old-cwd", "acp_session_id": "acp-old"})
         session.persist_receipt_watermark({"child-1": 4})
@@ -1027,15 +722,15 @@ async def test_stage2_concurrent_watermark_reset_and_cwd_patch_survive_commit(
         entered = threading.Event()
         release = threading.Event()
 
-        def _paused(path: Path, data: bytes, **kwargs: Any) -> None:
+        def _paused(*args: Any, **kwargs: Any) -> Any:
             entered.set()
             assert release.wait(timeout=5.0)
-            real_write(path, data, **kwargs)
+            return capture(*args, **kwargs)
 
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", _paused)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", _paused)
         agent = _StubAgent("dev", [Prompt.user("turn 1")])
         save_task = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered.wait, 5.0)
+        assert await asyncio.to_thread(entered.wait, 5.0)
 
         # Patch watermark to {} and update cwd & acp_session_id while Stage 2 is paused
         session.persist_receipt_watermark({})
@@ -1055,7 +750,7 @@ async def test_stage2_concurrent_watermark_reset_and_cwd_patch_survive_commit(
         assert disk.continuation.cwd == "/patched-cwd"
         assert disk.continuation.lineage.acp_session_id == "acp-patched"
     finally:
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", real_write)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", capture)
         mgr.close()
 
 
@@ -1085,60 +780,33 @@ def test_deferred_close_failure_blocks_fast_exit(
 
 
 @pytest.mark.asyncio
-async def test_clean_close_propagates_commit_error_deferred_pointer_handoff_and_activate_unwind(
+async def test_deferred_pointer_handoff_and_activate_unwind(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fix 6 (INV-8): Commit errors propagate, displaced sessions commit inactive before pointer handoff, _activate unwinds."""
-    import fast_agent.history.history_exporter as exporter_mod
-    from fast_agent.session import atomic_io as atomic_io_mod
+    """Displaced sessions publish inactive before pointer handoff; failed activation unwinds."""
     from fast_agent.session import session_manager as sm_mod
-    from fast_agent.session.locking import SessionCheckpointBusyError
     from fast_agent.session.terminal_pointers import read_terminal_pointer
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     mgr = _make_manager(tmp_path)
     probe = _make_manager(tmp_path)
-    real_write = atomic_io_mod.atomic_write_bytes
+    capture = sm_mod.capture_git_snapshot_for_cwd
     try:
-        # Part A: checkpoint busy propagates from close_cleanly & close_terminal_binding_cleanly without releasing lease
-        mgr.bind_terminal("term-1", core_id="core-1")
-        s1 = mgr.create_session()
-        monkeypatch.setattr(sm_mod, "_COMMIT_LOCK_RETRY_DEADLINE_S", 0.02)
-
-        with mgr._locks.checkpoint(s1.directory, session_id=s1.session_id):
-            with pytest.raises(SessionCheckpointBusyError):
-                mgr.close_terminal_binding_cleanly()
-            with pytest.raises(SessionCheckpointBusyError):
-                await s1.close_cleanly()
-        # Lease was NOT falsely released while active=True remained on disk
-        assert probe.is_session_owned(s1.session_id) is True
-        s1_att = s1.load_snapshot().execution.terminal_attachment
-        assert s1_att is not None
-        assert s1_att.active is True
-
-        # Retry succeeds once checkpoint lock is free
-        await s1.close_cleanly()
-        assert s1.state is HandleState.CLOSED
-        assert probe.is_session_owned(s1.session_id) is False
-        assert read_terminal_pointer("core-1", "term-1") is None
-
-        # Part B: busy switch commits displaced session active=False BEFORE publishing new pointer
-        monkeypatch.setattr(sm_mod, "_COMMIT_LOCK_RETRY_DEADLINE_S", 1.0)
         mgr.bind_terminal("term-2", core_id="core-2")
         first = mgr.create_session()
         entered = threading.Event()
         release = threading.Event()
 
-        def _paused(path: Path, data: bytes, **kwargs: Any) -> None:
+        def _paused(*args: Any, **kwargs: Any) -> Any:
             entered.set()
             assert release.wait(timeout=5.0)
-            real_write(path, data, **kwargs)
+            return capture(*args, **kwargs)
 
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", _paused)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", _paused)
         agent = _StubAgent("dev", [Prompt.user("switch me")])
         save_first = asyncio.create_task(first.save_history(cast("AgentProtocol", agent)))
-        await asyncio.to_thread(entered.wait, 5.0)
+        assert await asyncio.to_thread(entered.wait, 5.0)
 
         second = mgr.create_session()
         # Displaced session already committed active=False BEFORE second pointer was published
@@ -1158,7 +826,7 @@ async def test_clean_close_propagates_commit_error_deferred_pointer_handoff_and_
         second.abort()
 
         # Part C: _activate failure unwinds create_session, load_session, and fork_session
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", real_write)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", capture)
         seed = mgr.create_session()
         seed_id = seed.session_id
         seed.abort()
@@ -1185,7 +853,7 @@ async def test_clean_close_propagates_commit_error_deferred_pointer_handoff_and_
         assert {s.session_id for s in mgr.list_sessions()} == before_ids
         monkeypatch.setattr(mgr, "_activate", orig_activate)
     finally:
-        monkeypatch.setattr(exporter_mod, "atomic_write_bytes", real_write)
+        monkeypatch.setattr(sm_mod, "capture_git_snapshot_for_cwd", capture)
         probe.close()
         mgr.close()
 
@@ -1242,37 +910,25 @@ def test_store_directory_boundaries_reject_foreign_paths_and_handles(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_stored_session_named_agent_legacy_history_parity_identity_and_resume_cleanup(
+async def test_stored_session_named_agent_history_identity_and_resume_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fix 9: StoredSession named-agent parity, identity OPEN/retain_multiple, and resume empty cleanup."""
-    from fast_agent.history.history_exporter import HistoryExporter
     from fast_agent.session.hydrator import SessionHydrator
     from fast_agent.session.identity import SessionSaveContext, resolve_session_for_save
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     mgr = _make_manager(tmp_path, retain_multiple=True)
     try:
-        # Part A: StoredSession named-agent legacy history parity
+        # Select alpha from an immutable journal read even though beta saved later.
         s = mgr.create_session()
-        alpha_file = s.directory / "history_alpha.json"
-        beta_file = s.directory / "history_beta.json"
-        await HistoryExporter.save(
-            cast("AgentProtocol", _StubAgent("alpha", [Prompt.user("alpha msg")])),
-            str(alpha_file),
-        )
-        await HistoryExporter.save(
-            cast("AgentProtocol", _StubAgent("beta", [Prompt.user("beta msg")])),
-            str(beta_file),
-        )
-        # Ensure beta is strictly newer than alpha on mtime
-        os.utime(alpha_file, (1_700_000_000, 1_700_000_000))
-        os.utime(beta_file, (1_700_000_100, 1_700_000_100))
-
+        alpha = _StubAgent("alpha", [Prompt.user("alpha msg")])
+        beta = _StubAgent("beta", [Prompt.user("beta msg")])
+        await s.save_history(cast("AgentProtocol", alpha))
+        await s.save_history(cast("AgentProtocol", beta))
         stored = mgr.read_session(s.session_id)
         assert stored is not None
-        assert stored.snapshot.continuation.agents == {}
 
         alpha_target = _StubAgent("alpha")
         hydrated = await SessionHydrator().hydrate_session(
@@ -1280,9 +936,8 @@ async def test_stored_session_named_agent_legacy_history_parity_identity_and_res
             agents={"alpha": cast("AgentProtocol", alpha_target)},
             fallback_agent_name="alpha",
         )
-        assert hydrated.loaded_agents["alpha"] == alpha_file
-        assert "alpha msg" in str(alpha_target.message_history[0].content)
-        assert s.latest_history_path("alpha") == alpha_file
+        assert set(hydrated.loaded_agents) == {"alpha"}
+        assert alpha_target.message_history == alpha.message_history
 
         # Part B: resolve_session_for_save rejects closed handle & preserves current_session under retain_multiple=True
         primary = mgr.create_session_with_id("acp-primary")
@@ -1376,7 +1031,7 @@ def test_session_history_window_and_global_manager_registration(tmp_path: Path) 
         reset_session_manager()
 
 
-def test_prune_sessions_skips_pinned_and_resolve_ordinal_includes_pinned_overflow(
+def test_display_window_retains_sessions_and_ordinal_includes_pinned_overflow(
     tmp_path: Path,
 ) -> None:
     from fast_agent.config import get_settings, update_global_settings
@@ -1402,7 +1057,7 @@ def test_prune_sessions_skips_pinned_and_resolve_ordinal_includes_pinned_overflo
             names = {entry.session_id for entry in manager.list_sessions()}
             assert first.session_id in names
             assert third.session_id in names
-            assert second.session_id not in names
+            assert second.session_id in names
 
             # Ordinal resolution includes pinned overflow and strips whitespace
             assert manager.resolve_session_name("  ") is None
@@ -1417,15 +1072,11 @@ def test_prune_sessions_skips_pinned_and_resolve_ordinal_includes_pinned_overflo
 
 
 @pytest.mark.asyncio
-async def test_save_history_previews_checkpoint_rotation_ptc_store_and_extensionless_export(
+async def test_save_history_publishes_previews_transcript_and_ptc_together(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from pathlib import Path as RealPath
-
-    from fast_agent.mcp.prompt_serialization import load_messages
     from fast_agent.ptc.store import SandboxStore
-    from fast_agent.session.session_manager import ptc_store_filename
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     manager = _make_manager(tmp_path)
@@ -1445,45 +1096,26 @@ async def test_save_history_previews_checkpoint_rotation_ptc_store_and_extension
             ],
         )
         agent.ptc_store = store
-        history_path = session.directory / "history_main.json"
-
-        # Checkpoint save writes compact JSON, skips whitespace-only first user prompt,
-        # truncates last_user_prompt to 200 chars, and persists PTC store.
+        # Publish transcript, previews and PTC state as a single journal commit.
         await session.save_history(cast("AgentProtocol", agent), checkpoint=True)
         expected_last = ("latest " + ("prompt " * 40)).strip()[:200]
         assert session.snapshot.metadata.first_user_preview == "first prompt"
         assert session.snapshot.metadata.last_user_prompt == expected_last
-        compact_raw = history_path.read_text(encoding="utf-8")
-        assert "\n" not in compact_raw.strip()
-        assert [m.role for m in load_messages(str(history_path))] == [
-            "user",
-            "user",
-            "assistant",
-            "user",
-            "assistant",
-        ]
-        ptc_path = session.directory / ptc_store_filename("main")
-        assert ptc_path.exists()
-        assert json.loads(ptc_path.read_text(encoding="utf-8"))
+        first = Pinned(session.journal.snapshot, "main")
+        assert first.messages() == agent.message_history
+        [value] = first.history.head().root.values
+        assert value.key == "x"
+        assert validated_value(first.snapshot.read(value.data)) == 1
 
-        # Full save rotates current -> previous, writes pretty JSON, and unlinks cleared PTC store.
         agent.message_history.extend([Prompt.user("new intent"), Prompt.assistant("new answer")])
         store.clear()
         await session.save_history(cast("AgentProtocol", agent), checkpoint=False)
         assert session.snapshot.metadata.first_user_preview == "first prompt"
         assert session.snapshot.metadata.last_user_prompt == "new intent"
-        assert history_path.read_text(encoding="utf-8").startswith("{\n")
-        assert (session.directory / "history_main_previous.json").exists()
-        assert not ptc_path.exists()
-
-        # Explicit custom filename roundtrips through load_messages.
-        saved = await session.save_history(
-            cast("AgentProtocol", agent), "transcript.json", checkpoint=True
-        )
-        assert saved is not None
-        saved_path = RealPath(saved)
-        parsed = load_messages(str(saved_path))
-        assert parsed[-1].first_text() == "new answer"
+        latest = Pinned(session.journal.snapshot, "main")
+        assert latest.messages() == agent.message_history
+        assert not latest.history.head().root.values
+        assert first.messages() == agent.message_history[:-2]
     finally:
         manager.close()
 
@@ -1564,37 +1196,14 @@ async def test_resume_session_agents_multi_agent_skips_empty_and_surfaces_warnin
         assert [m.first_text() for m in runtime_foo.message_history] == ["hello foo", "done foo"]
         assert [m.first_text() for m in runtime_bar.message_history] == ["hello bar", "done bar"]
 
-        # Corrupt active_agent + missing history file surfaces hydrator warnings in notices.
-        warn_session = manager.create_session()
-        snap = warn_session.load_snapshot()
-        payload = snap.model_dump(mode="json")
-        payload["continuation"]["active_agent"] = "missing"
-        payload["continuation"]["agents"]["foo"] = {
-            "history_file": "missing.json",
-            "resolved_prompt": "Stored foo prompt",
-            "card_provenance": [],
-            "attachment_refs": [],
-            "model_overlay_refs": [],
-        }
-        (warn_session.directory / "session.json").write_text(
-            json.dumps(payload, indent=2),
-            encoding="utf-8",
-        )
-        warn_foo = _StubAgent("foo")
-        warn_foo.config.model = None
-        warn_foo.instruction = "Runtime foo prompt"
+        # A smaller runtime should restore the selected agent and explain omissions.
         resumed = await manager.resume_session_agents_async(
-            {"foo": cast("AgentProtocol", warn_foo)},
-            warn_session.session_id,
+            {"foo": cast("AgentProtocol", runtime_foo)}, saved_id, fallback_agent_name="foo"
         )
         assert resumed is not None
-        assert resumed.loaded == {}
-        assert warn_foo.instruction == "Stored foo prompt"
-        warning_messages = [warning.message for warning in resumed.warnings]
-        assert any("Persisted active agent 'missing'" in msg for msg in warning_messages)
-        assert any(
-            "Persisted history file 'missing.json' is missing" in msg for msg in warning_messages
-        )
+        assert set(resumed.loaded) == {"foo"}
+        assert resumed.active_agent == "foo"
+        assert any(w.code == "missing-agent" and w.agent_name == "bar" for w in resumed.warnings)
     finally:
         manager.close()
 
@@ -1632,16 +1241,12 @@ def test_child_subagent_aliases_numbered_and_root_list_excludes_child_linked(
         assert (first_run.alias, first_run.ordinal) == ("01_investigate_item", 1)
         assert (second_run.alias, second_run.ordinal) == ("02_review_api", 2)
 
-        # Even if a child-linked snapshot directory is placed at root, root list_sessions excludes it,
-        # while a non-resumable root session remains listed.
-        (first.directory / "history_subagent.json").write_text("[]", encoding="utf-8")
+        # Even a misplaced child journal is not a top-level resume target.
         non_resumable_root = manager.create_session()
         non_resumable_root.set_title("Non-resumable root")
-        root_metadata = non_resumable_root.directory / "session.json"
-        root_snapshot = json.loads(root_metadata.read_text(encoding="utf-8"))
-        root_snapshot["execution"]["resumable"] = False
-        root_metadata.write_text(json.dumps(root_snapshot), encoding="utf-8")
+        non_resumable_root.patch_snapshot(lambda snap: setattr(snap.execution, "resumable", False))
 
+        manager.release_session(first)
         first.directory.rename(manager.base_dir / first.session_id)
         expected = {parent.session_id, non_resumable_root.session_id}
         assert {entry.session_id for entry in manager.list_sessions()} == expected
@@ -1653,7 +1258,7 @@ def test_child_subagent_aliases_numbered_and_root_list_excludes_child_linked(
 
 
 @pytest.mark.asyncio
-async def test_fork_current_session_clones_multi_agent_snapshot_and_history_files(
+async def test_fork_current_session_clones_multi_agent_snapshot_and_journal_roots(
     tmp_path: Path,
 ) -> None:
     manager = _make_manager(tmp_path)
@@ -1661,6 +1266,7 @@ async def test_fork_current_session_clones_multi_agent_snapshot_and_history_file
         source = manager.create_session(metadata={"acp_session_id": "acp-123"})
         saved_foo = _StubAgent("foo", [Prompt.user("hello foo"), Prompt.assistant("done foo")])
         saved_foo.instruction = "Stored foo prompt"
+        saved_foo.shell_runtime_enabled = True
         saved_bar = _StubAgent("bar", [Prompt.user("hello bar"), Prompt.assistant("done bar")])
         saved_bar.instruction = "Stored bar prompt"
         registry = cast("dict[str, AgentProtocol]", {"foo": saved_foo, "bar": saved_bar})
@@ -1678,13 +1284,14 @@ async def test_fork_current_session_clones_multi_agent_snapshot_and_history_file
         assert forked_snapshot.continuation.active_agent == "bar"
         assert forked_snapshot.continuation.lineage.forked_from == source.session_id
         assert forked_snapshot.continuation.lineage.acp_session_id is None
+        assert source.load_snapshot().continuation.agents["foo"].shell_enabled is True
+        assert forked_snapshot.continuation.agents["foo"].shell_enabled is None
         assert set(forked_snapshot.continuation.agents) == {"foo", "bar"}
         assert forked_snapshot.continuation.agents["foo"].resolved_prompt == "Stored foo prompt"
         assert forked_snapshot.continuation.agents["bar"].resolved_prompt == "Stored bar prompt"
 
-        foo_history = forked_snapshot.continuation.agents["foo"].history_file
-        bar_history = forked_snapshot.continuation.agents["bar"].history_file
-        assert foo_history is not None and (forked.directory / foo_history).exists()
-        assert bar_history is not None and (forked.directory / bar_history).exists()
+        saved = inspect_session(forked.directory)
+        assert saved.messages("foo") == saved_foo.message_history
+        assert saved.messages("bar") == saved_bar.message_history
     finally:
         manager.close()

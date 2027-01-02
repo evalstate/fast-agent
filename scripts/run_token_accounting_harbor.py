@@ -10,6 +10,15 @@ import subprocess
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from fast_agent.session.format import session_root
+from fast_agent.session.journal import application, retention
+from fast_agent.session.journal.catalog import Pinned
+from fast_agent.session.journal.export import export_saved
+
+if TYPE_CHECKING:
+    from fast_agent.session.trace_export_models import ExportFormat
 
 try:
     from scripts.token_accounting_validation import validate_artifacts, validate_atif
@@ -169,31 +178,16 @@ def _config(
 def _export_session(
     *,
     session_dir: Path,
-    workspace: Path,
     output: Path,
-    export_format: str,
-    log_path: Path,
-    wheel: Path,
+    export_format: ExportFormat,
 ) -> None:
-    _run(
-        [
-            "uvx",
-            "--from",
-            str(wheel),
-            "fast-agent",
-            "--quiet",
-            "--workspace",
-            str(workspace),
-            "export",
-            str(session_dir),
-            "--format",
-            export_format,
-            "--output",
-            str(output),
-        ],
-        cwd=REPO_ROOT,
-        log_path=log_path,
-    )
+    # Harbor copied a closed journal from a container. The container workspace
+    # has no local equivalent, so inspect the explicit artifact without a manager.
+    with retention.reading(session_dir):
+        snapshot = application.read_snapshot(session_dir)
+    if len(snapshot.view.agents) != 1:
+        raise RuntimeError(f"expected one agent history in {session_dir}")
+    export_saved(Pinned(snapshot, next(iter(snapshot.view.agents))), output, format=export_format)
 
 
 def run_scenario(
@@ -261,7 +255,7 @@ def run_scenario(
     for runtime_atif in trajectory_paths:
         trial_dir = runtime_atif.parents[1]
         home = trial_dir / "agent" / "fast-agent-home"
-        sessions = sorted(home.glob("sessions/*/session.json"))
+        sessions = sorted(session_root(home).glob("*/session.json"))
         if len(sessions) != 1:
             raise RuntimeError(f"expected one persisted session below {home}, found {sessions}")
         session_dir = sessions[0].parent
@@ -271,19 +265,13 @@ def run_scenario(
         atif_path = artifact_dir / "session.atif.json"
         _export_session(
             session_dir=session_dir,
-            workspace=trial_dir / "agent",
             output=codex_path,
             export_format="codex",
-            log_path=artifact_dir / "export-codex.log",
-            wheel=wheel,
         )
         _export_session(
             session_dir=session_dir,
-            workspace=trial_dir / "agent",
             output=atif_path,
             export_format="atif",
-            log_path=artifact_dir / "export-atif.log",
-            wheel=wheel,
         )
 
         validation: dict[str, object] = {}

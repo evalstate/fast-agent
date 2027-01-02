@@ -70,7 +70,6 @@ if TYPE_CHECKING:
         SessionTimingSummarySnapshot,
         SessionUsageSummarySnapshot,
         StoredSession,
-        capture_session_snapshot,
         clone_session_snapshot_for_fork,
         load_session_snapshot,
     )
@@ -162,7 +161,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "SessionTimingSummarySnapshot": ".snapshot",
     "SessionUsageSummarySnapshot": ".snapshot",
     "StoredSession": ".snapshot",
-    "capture_session_snapshot": ".snapshot",
     "clone_session_snapshot_for_fork": ".snapshot",
     "load_session_snapshot": ".snapshot",
     "SubagentRun": ".subagent_runs",
@@ -263,7 +261,6 @@ __all__ = [
     "UnsupportedTraceExportFormatError",
     "apply_session_window",
     "build_session_entry_summaries",
-    "capture_session_snapshot",
     "clone_session_snapshot_for_fork",
     "display_session_name",
     "extract_session_title",

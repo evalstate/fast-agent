@@ -444,11 +444,12 @@ async def test_model_switch_opens_sheet_idle_and_queues_mid_turn(
         assert isinstance(sheet, ModelPickerSheet)
         return ModelPickerOutcome(
             provider="openai",
-            selected_model="gpt-5",
-            resolved_model="openai.gpt-5",
+            selected_model="openai.gpt-5",
         )
 
+    emitted = []
     io_adapter = LiveCommandIO(
+        emit_callback=emitted.append,
         store=store,
         reducer=reducer,
         run_sheet_callback=_fake_run_sheet,
@@ -480,7 +481,7 @@ async def test_model_switch_opens_sheet_idle_and_queues_mid_turn(
     assert outcome.handled is True
     assert len(opened_sheets) == 2
     assert outcome.requeue_text == "/model switch openai.gpt-5"
-    assert any("queued" in m.plain_text() for m in io_adapter.emitted_messages)
+    assert any("queued" in m.plain_text() for m in emitted)
 
 
 # ---------------------------------------------------------------------------
@@ -528,7 +529,6 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
     assert len(opened) == 1
 
     # /a2a list opens A2AAgentSheet in browse mode (no text dump).
-    io_adapter.emitted_messages.clear()
     list_outcome = await dispatch_live_slash_command(
         "/a2a list",
         prompt_provider=provider,
@@ -544,7 +544,6 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
     assert len(opened) == 2
 
     # /a2a status researcher opens A2AAgentSheet in browse mode focused on researcher.
-    io_adapter.emitted_messages.clear()
     status_outcome = await dispatch_live_slash_command(
         "/a2a status researcher",
         prompt_provider=provider,
@@ -560,7 +559,10 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
     assert len(opened) == 3
 
     # Non-sheet-host fallback still emits markdown listing via commands/handlers/a2a.py.
-    plain_io = LiveCommandIO(store=store, reducer=reducer, agent_name="dev")
+    emitted = []
+    plain_io = LiveCommandIO(
+        emit_callback=emitted.append, store=store, reducer=reducer, agent_name="dev"
+    )
     fallback_outcome = await dispatch_live_slash_command(
         "/a2a list",
         prompt_provider=provider,
@@ -572,7 +574,7 @@ async def test_a2a_bare_opens_sheet_and_subcommands_delegate() -> None:
         is_turn_active=False,
     )
     assert fallback_outcome.handled is True
-    fallback_text = "\n".join(m.plain_text() for m in plain_io.emitted_messages)
+    fallback_text = "\n".join(m.plain_text() for m in emitted)
     assert "researcher" in fallback_text
 
 
@@ -887,8 +889,7 @@ async def test_mid_turn_model_switch_commit_time_transition_runs_immediately(
         turn_active = False
         return ModelPickerOutcome(
             provider="openai",
-            selected_model="gpt-5",
-            resolved_model="openai.gpt-5",
+            selected_model="openai.gpt-5",
         )
 
     async def _fake_dispatch_standard(payload: Any, **_kwargs: Any) -> CommandOutcome:
@@ -939,8 +940,7 @@ async def test_models_alias_opens_picker_and_queues_selection_mid_turn() -> None
         assert isinstance(sheet, ModelPickerSheet)
         return ModelPickerOutcome(
             provider="openai",
-            selected_model="gpt-5",
-            resolved_model="openai.gpt-5",
+            selected_model="openai.gpt-5",
         )
 
     io_adapter = LiveCommandIO(store=store, run_sheet_callback=_fake_run_sheet, agent_name="dev")
@@ -995,7 +995,10 @@ async def test_mid_turn_a2a_enter_queues_agent_switch_and_respects_visibility() 
         seen_summary_names.append([s.name for s in sheet._summaries])
         return A2ASheetResult(action="switch_agent", agent_name="remote_helper")
 
-    io_adapter = LiveCommandIO(store=store, run_sheet_callback=_drive_a2a, agent_name="dev")
+    emitted = []
+    io_adapter = LiveCommandIO(
+        emit_callback=emitted.append, store=store, run_sheet_callback=_drive_a2a, agent_name="dev"
+    )
     outcome = await dispatch_live_slash_command(
         "/a2a",
         prompt_provider=provider,
@@ -1011,17 +1014,16 @@ async def test_mid_turn_a2a_enter_queues_agent_switch_and_respects_visibility() 
     assert outcome.switch_agent is None
     assert outcome.requeue_text == "@remote_helper"
     assert seen_summary_names == [["remote_helper"]]
-    assert any(
-        "Queued switch to @remote_helper" in m.plain_text() for m in io_adapter.emitted_messages
-    )
+    assert any("Queued switch to @remote_helper" in m.plain_text() for m in emitted)
 
     # Verify _build_register_agent_fn calls _apply_agent_registry
-    from fast_agent.ui.live.command_io import _build_register_agent_fn
+    from fast_agent.ui.live.command_io import LiveSlashOutcome, _build_register_agent_fn
 
     agents_map = dict(provider._agents)
     avail = ["dev", "remote_helper"]
-    meta: dict[str, Any] = {}
-    reg = _build_register_agent_fn(provider, agents_map, avail, meta)
+    actions = LiveSlashOutcome()
+    reg = _build_register_agent_fn(provider, agents_map, avail, actions)
     assert reg is not None
     reg("new_a2a", _make_remote_a2a_agent("new_a2a"))
     assert registry_applied == 1
+    assert actions.available_agents == ["dev", "remote_helper", "new_a2a"]

@@ -17,6 +17,7 @@ from fast_agent.mcp.app_integrations import (
 from fast_agent.mcp.app_integrations.mcp_apps import MCP_APPS_MIME_TYPE
 from fast_agent.mcp.app_integrations.openai_apps_sdk import OPENAI_APPS_SDK_MIME_TYPE
 from fast_agent.mcp.mcp_aggregator import MCPAggregator, NamespacedTool
+from tests.support.mcp_lifecycle import seed_attachment
 
 
 def _tool_with_meta(name: str, input_schema: dict[str, Any], meta: dict[str, Any]) -> Tool:
@@ -416,8 +417,7 @@ async def test_routine_tool_listing_avoids_resource_rescan_only_without_apps(
 ) -> None:
     aggregator = _create_aggregator()
     aggregator.initialized = True
-    aggregator._attached_server_names.append("test")
-    aggregator._attachment_configs["test"] = MCPServerSettings(zero_ttl_policy="step")
+    seed_attachment(aggregator, "test", MCPServerSettings(zero_ttl_policy="step"))
     aggregator.get_capabilities = AsyncMock(
         return_value=ServerCapabilities(resources=ResourcesCapability(list_changed=list_changed))
     )

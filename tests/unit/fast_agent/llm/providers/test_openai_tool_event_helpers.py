@@ -1,7 +1,6 @@
 from types import SimpleNamespace
 
 from fast_agent.llm.provider.openai.tool_event_helpers import (
-    fallback_tool_spec,
     first_nonempty_string,
     item_is_responses_tool,
     item_type_is_responses_function_tool_call,
@@ -166,34 +165,6 @@ def test_tool_stream_log_record_marks_terminal_and_fallback_events() -> None:
     assert data["tool_terminal"] is True
     assert data["fallback"] is True
     assert data["tool_event"] == "stop"
-
-
-def test_fallback_tool_spec_uses_canonical_provider_tool_helpers() -> None:
-    cases = [
-        (
-            SimpleNamespace(type="tool_search_call", id="ts_1", call_id="call_1"),
-            ("tool_search", "call_1", "remote_tool_search"),
-        ),
-        (
-            SimpleNamespace(type="web_search_call", id="ws_1"),
-            ("web_search", "ws_1", "web_search"),
-        ),
-        (
-            SimpleNamespace(type="mcp_list_tools", id="mlt_1", server_label="stripe"),
-            ("stripe/mcp_list_tools", "mlt_1", "remote_tool_listing"),
-        ),
-        (
-            SimpleNamespace(type="mcp_call", id="mcp_1", server_label="stripe", name="pay"),
-            ("stripe/pay", "mcp_1", "remote_tool"),
-        ),
-        (
-            SimpleNamespace(type="function_call", call_id="fn_1", name="lookup"),
-            ("lookup", "fn_1", "tool"),
-        ),
-    ]
-
-    for item, expected in cases:
-        assert fallback_tool_spec(item, index=3) == expected
 
 
 def test_responses_tool_use_id_ignores_blank_and_non_string_provider_ids() -> None:

@@ -14,8 +14,11 @@ from fast_agent.human_input.elicitation_handler import (
     elicitation_input_callback,
     use_live_elicitation_prompt,
 )
+from fast_agent.human_input.elicitation_state import ElicitationState
 from fast_agent.human_input.types import HumanInputRequest
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
+from fast_agent.ui import elicitation_form
+from fast_agent.ui.live.model import ElicitationResponsePayload, ElicitationSheetRequest
 
 
 @pytest.mark.asyncio
@@ -23,30 +26,18 @@ async def test_unrelated_task_outside_live_context_is_not_intercepted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     live_calls: list[str] = []
-    legacy_calls: list[str] = []
+    standalone_calls: list[str] = []
     live_active = asyncio.Event()
 
-    async def live_prompt(
-        req: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        del agent_name, server_name, schema
-        live_calls.append(req.request_id or "")
-        return "FROM_LIVE"
+    async def live_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        live_calls.append(request.request_id)
+        return ElicitationResponsePayload(action="accept", data={"response": "FROM_LIVE"})
 
-    async def legacy_prompt(
-        *,
-        request: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-    ) -> str:
-        del agent_name, server_name
-        legacy_calls.append(request.request_id or "")
-        return "FROM_LEGACY"
+    async def standalone_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        standalone_calls.append(request.request_id)
+        return ElicitationResponsePayload(action="accept", data={"response": "FROM_STANDALONE"})
 
-    monkeypatch.setattr(elicitation_handler, "_prompt_for_text", legacy_prompt)
+    monkeypatch.setattr(elicitation_form, "run_standalone_elicitation", standalone_prompt)
 
     async def unrelated_session() -> str:
         await live_active.wait()
@@ -66,24 +57,18 @@ async def test_unrelated_task_outside_live_context_is_not_intercepted(
         live_active.set()
         result = await unrelated_task
 
-    assert result == "FROM_LEGACY"
+    assert result == "FROM_STANDALONE"
     assert live_calls == []
-    assert legacy_calls == ["other-1"]
+    assert standalone_calls == ["other-1"]
 
 
 @pytest.mark.asyncio
 async def test_child_task_inside_live_context_routes_to_live() -> None:
     live_calls: list[tuple[str, str, str]] = []
 
-    async def live_prompt(
-        req: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        del schema
-        live_calls.append((req.request_id or "", agent_name, server_name))
-        return "LIVE_OK"
+    async def live_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        live_calls.append((request.request_id, request.agent_name, request.server_name))
+        return ElicitationResponsePayload(action="accept", data={"response": "LIVE_OK"})
 
     with use_live_elicitation_prompt(live_prompt):
         child = asyncio.create_task(
@@ -105,30 +90,17 @@ async def test_preconnected_mcp_callback_routes_only_to_owning_live_session(
 ) -> None:
     """Pre-connected MCP receive tasks route to Live iff their owner belongs to that Live session."""
     live_calls: list[tuple[str, str]] = []
-    legacy_calls: list[tuple[str, str]] = []
+    standalone_calls: list[tuple[str, str]] = []
 
-    async def live_prompt(
-        req: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        del req, schema
-        live_calls.append((agent_name, server_name))
-        return '{"value": "LIVE_ANSWER"}'
+    async def live_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        live_calls.append((request.agent_name, request.server_name))
+        return ElicitationResponsePayload(action="accept", data={"value": "LIVE_ANSWER"})
 
-    async def legacy_prompt(
-        *,
-        schema: dict[str, Any],
-        request: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-    ) -> str:
-        del schema, request
-        legacy_calls.append((agent_name, server_name))
-        return '{"value": "LEGACY_ANSWER"}'
+    async def standalone_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        standalone_calls.append((request.agent_name, request.server_name))
+        return ElicitationResponsePayload(action="accept", data={"value": "STANDALONE_ANSWER"})
 
-    monkeypatch.setattr(elicitation_handler, "_prompt_for_schema", legacy_prompt)
+    monkeypatch.setattr(elicitation_form, "run_standalone_elicitation", standalone_prompt)
 
     # Even if two sessions share a Context object, distinct aggregators keep them isolated.
     shared_ctx = Context()
@@ -187,7 +159,7 @@ async def test_preconnected_mcp_callback_routes_only_to_owning_live_session(
         trigger_other.set()
         res_other = await task_other
 
-    # Trigger owning server again after Live has exited -> must fall back to legacy.
+    # Trigger owning server again after Live has exited -> must fall back to standalone.
     trigger_after_exit.set()
     res_live_during, res_live_after = await task_live
 
@@ -197,14 +169,14 @@ async def test_preconnected_mcp_callback_routes_only_to_owning_live_session(
 
     assert isinstance(res_other, ElicitResult)
     assert res_other.action == "accept"
-    assert res_other.content == {"value": "LEGACY_ANSWER"}
+    assert res_other.content == {"value": "STANDALONE_ANSWER"}
 
     assert isinstance(res_live_after, ElicitResult)
     assert res_live_after.action == "accept"
-    assert res_live_after.content == {"value": "LEGACY_ANSWER"}
+    assert res_live_after.content == {"value": "STANDALONE_ANSWER"}
 
     assert live_calls == [("agent_live", "srv_live")]
-    assert legacy_calls == [("agent_other", "srv_other"), ("agent_live", "srv_live")]
+    assert standalone_calls == [("agent_other", "srv_other"), ("agent_live", "srv_live")]
 
 
 @pytest.mark.asyncio
@@ -212,30 +184,17 @@ async def test_callback_runtime_without_explicit_owner_does_not_match_global_con
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     live_calls: list[str] = []
-    legacy_calls: list[str] = []
+    standalone_calls: list[str] = []
 
-    async def live_prompt(
-        req: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        del agent_name, server_name, schema
-        live_calls.append(req.request_id or "")
-        return '{"value": "FROM_LIVE"}'
+    async def live_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        live_calls.append(request.request_id)
+        return ElicitationResponsePayload(action="accept", data={"value": "FROM_LIVE"})
 
-    async def legacy_prompt(
-        *,
-        schema: dict[str, Any],
-        request: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-    ) -> str:
-        del schema, agent_name, server_name
-        legacy_calls.append(request.request_id or "")
-        return '{"value": "FROM_LEGACY"}'
+    async def standalone_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        standalone_calls.append(request.request_id)
+        return ElicitationResponsePayload(action="accept", data={"value": "FROM_STANDALONE"})
 
-    monkeypatch.setattr(elicitation_handler, "_prompt_for_schema", legacy_prompt)
+    monkeypatch.setattr(elicitation_form, "run_standalone_elicitation", standalone_prompt)
 
     global_ctx = Context()
     runtime = MCPClientCallbackRuntime(
@@ -270,9 +229,9 @@ async def test_callback_runtime_without_explicit_owner_does_not_match_global_con
         res = await task
 
     assert isinstance(res, ElicitResult)
-    assert res.content == {"value": "FROM_LEGACY"}
+    assert res.content == {"value": "FROM_STANDALONE"}
     assert live_calls == []
-    assert len(legacy_calls) == 1
+    assert len(standalone_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -280,25 +239,13 @@ async def test_nested_owner_live_prompts_restore_previous_owner_handler() -> Non
     owner = object()
     seen: list[str] = []
 
-    async def outer_prompt(
-        req: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        del req, agent_name, server_name, schema
+    async def outer_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
         seen.append("outer")
-        return "OUTER"
+        return ElicitationResponsePayload(action="accept", data={"response": "OUTER"})
 
-    async def inner_prompt(
-        req: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        del req, agent_name, server_name, schema
+    async def inner_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
         seen.append("inner")
-        return "INNER"
+        return ElicitationResponsePayload(action="accept", data={"response": "INNER"})
 
     req = HumanInputRequest(request_id="nest-1", prompt="Proceed?")
 
@@ -314,35 +261,23 @@ async def test_nested_owner_live_prompts_restore_previous_owner_handler() -> Non
 
 
 @pytest.mark.asyncio
-async def test_task_spawned_inside_live_falls_back_to_legacy_after_live_exits(
+async def test_task_spawned_inside_live_falls_back_to_standalone_after_live_exits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Persistent tasks created inside Live (e.g. `/mcp connect`) must stop routing to Live once Live exits."""
     live_calls: list[str] = []
-    legacy_calls: list[str] = []
+    standalone_calls: list[str] = []
     after_exit = asyncio.Event()
 
-    async def live_prompt(
-        req: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-        schema: dict[str, Any] | None,
-    ) -> str:
-        del agent_name, server_name, schema
-        live_calls.append(req.request_id or "")
-        return "FROM_LIVE"
+    async def live_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        live_calls.append(request.request_id)
+        return ElicitationResponsePayload(action="accept", data={"response": "FROM_LIVE"})
 
-    async def legacy_prompt(
-        *,
-        request: HumanInputRequest,
-        agent_name: str,
-        server_name: str,
-    ) -> str:
-        del agent_name, server_name
-        legacy_calls.append(request.request_id or "")
-        return "FROM_LEGACY"
+    async def standalone_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        standalone_calls.append(request.request_id)
+        return ElicitationResponsePayload(action="accept", data={"response": "FROM_STANDALONE"})
 
-    monkeypatch.setattr(elicitation_handler, "_prompt_for_text", legacy_prompt)
+    monkeypatch.setattr(elicitation_form, "run_standalone_elicitation", standalone_prompt)
 
     async def persistent_child() -> str:
         await after_exit.wait()
@@ -359,6 +294,68 @@ async def test_task_spawned_inside_live_falls_back_to_legacy_after_live_exits(
 
     after_exit.set()
     result = await child_task
-    assert result == "FROM_LEGACY"
+    assert result == "FROM_STANDALONE"
     assert live_calls == []
-    assert legacy_calls == ["after-exit-1"]
+    assert standalone_calls == ["after-exit-1"]
+
+
+@pytest.mark.asyncio
+async def test_worker_disable_cancels_queued_prompt_before_callback_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(elicitation_handler, "elicitation_state", ElicitationState())
+    owner = object()
+    prompted: list[str] = []
+
+    async def disable(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        prompted.append(request.message)
+        return ElicitationResponsePayload(action="disable_server")
+
+    async def worker() -> list[str]:
+        results = await asyncio.gather(
+            *(
+                elicitation_input_callback(
+                    HumanInputRequest(prompt=message), server_name="srv", owner=owner
+                )
+                for message in ("First", "Second")
+            )
+        )
+        return [result.response for result in results]
+
+    with use_live_elicitation_prompt(disable, owners=(owner,)):
+        # A custom handler chooses whether to apply a standalone form's disable action.
+        form = elicitation_form.ElicitationForm({"properties": {}}, "Custom", "agent", "srv")
+        assert await form.run_async() == ("disable", None)
+        results = await asyncio.to_thread(lambda: asyncio.run(worker()))
+    assert prompted == ["Custom", "First"]
+    assert results == ["__DISABLE_SERVER__", "__CANCELLED__"]
+
+
+@pytest.mark.asyncio
+async def test_live_host_dismissal_and_caller_cancellation_are_distinct() -> None:
+    waiting = asyncio.Event()
+
+    async def live_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        if request.request_id == "dismissed":
+            raise asyncio.CancelledError
+        if request.request_id == "accepted":
+            return ElicitationResponsePayload(
+                action="accept", data={"response": "  code\n  answer "}
+            )
+        waiting.set()
+        await asyncio.Event().wait()
+        pytest.fail("unreachable")
+
+    async def ask(request_id: str):
+        return await elicitation_input_callback(
+            HumanInputRequest(request_id=request_id, prompt="Answer?")
+        )
+
+    with use_live_elicitation_prompt(live_prompt):
+        task = asyncio.create_task(ask("cancel"))
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert (await ask("dismissed")).response == "__CANCELLED__"
+        assert (await ask("accepted")).response == "  code\n  answer "

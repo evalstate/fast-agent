@@ -53,7 +53,7 @@ def test_ergo_alias_resolves_and_shapes_default_request() -> None:
     assert params.structured_tool_policy == "defer"
     assert params.reasoning == "reasoning_content"
     assert params.reasoning_effort_spec is None
-    assert params.ptc_enabled is False
+    assert params.ptc_enabled is True
     assert params.default_provider is Provider.HUGGINGFACE
     assert "text/plain" in params.tokenizes
     assert "image/png" not in params.tokenizes

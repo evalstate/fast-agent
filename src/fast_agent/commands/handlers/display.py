@@ -32,7 +32,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from fast_agent.commands.context import CommandContext
-    from fast_agent.core.agent_app import AgentApp
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.tools.shell_runtime import ManagedProcessSnapshot, ProcessTerminationOutcome
     from fast_agent.types import PromptMessageExtended
@@ -151,12 +150,10 @@ async def handle_show_mcp_status(
     agent_name: str,
 ) -> CommandOutcome:
     outcome = CommandOutcome()
-    from fast_agent.ui.enhanced_prompt import show_mcp_status
+    from fast_agent.ui.mcp_display import render_mcp_status_text
 
-    await show_mcp_status(
-        agent_name,
-        cast("AgentApp", ctx.agent_provider),
-    )
+    agent = ctx.agent_provider._agent(agent_name)
+    outcome.add_message(await render_mcp_status_text(agent), verbatim=True)
     return outcome
 
 

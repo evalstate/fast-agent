@@ -51,7 +51,7 @@ The `default_headers` option is available for OpenAI-compatible providers (inclu
 | [Tencent Eval](providers/tencent-eval/) | `tencent-eval` | `TENCENT_EVAL_API_KEY` or `HY4_API_KEY` | Native Hy4-flash evaluation Chat Completions API (direct selection only; off model picker) |
 | Aliyun | `aliyun` | `ALIYUN_API_KEY` | Additional provider; DashScope compatible-mode endpoint |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | Additional provider; routed upstream models |
-| Hugging Face | `hf` or `huggingface` | `HF_TOKEN` | Inference Providers router and HF MCP auth |
+| [Hugging Face](providers/huggingface.md#choosing-a-hub-identity) | `hf` or `huggingface` | `HF_PROFILE`, `HF_TOKEN` or Hub login | `--agent-profile` selects a saved OAuth identity for inference and HF MCP |
 | Open Responses | `openresponses` | `OPENRESPONSES_API_KEY` | Additional provider; interoperable Open Responses endpoints |
 | Generic | `generic` | `GENERIC_API_KEY` | Additional provider; local/self-hosted OpenAI-compatible endpoints |
 | TensorZero | `tensorzero` | None | Additional provider; local TensorZero Gateway functions |
@@ -74,5 +74,5 @@ See [Additional Providers](providers/additional/) for the long-tail reference wi
 - [Z.ai](providers/zai/) for native GLM models, reasoning streams, tools, and structured output.
 - [Moonshot](providers/moonshot/) for native Kimi K3 reasoning, streaming, tools, structured output, and vision.
 - [Tencent Eval](providers/tencent-eval/) for native `hy4-flash-dev` reasoning, streaming, tools, structured output, vision, and automatic prompt caching.
-- [Hugging Face](providers/huggingface/) for Inference Providers routing, curated aliases, and HF MCP authentication.
+- [Hugging Face](providers/huggingface.md) for Hub identities, Inference Providers, MCP, sandboxes and Spaces. See also [Hugging Face models and aliases](huggingface-models.md).
 - [Additional Providers](providers/additional/) for Groq, Aliyun, OpenRouter, Open Responses, TensorZero, and generic OpenAI-compatible endpoints.

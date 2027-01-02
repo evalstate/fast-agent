@@ -64,16 +64,13 @@ def test_ui_prompt_reserves_session_naming() -> None:
         if "session" in p.stem.lower()
     ]
     assert not offenders, (
-        "Modules under src/fast_agent/ui/prompt/ must not use `session` in their filename "
-        "(use `input*` for prompt-toolkit runtime modules):\n" + "\n".join(offenders)
+        "Reserve `session` for saved conversations. Use `input*` for prompt input modules.\n"
+        + "\n".join(offenders)
     )
 
 
 def _module_package_parts(py_file: Path) -> tuple[str, ...]:
-    rel = py_file.relative_to(SRC_ROOT.parent)
-    if rel.name == "__init__.py":
-        return rel.parent.parts
-    return rel.parent.parts
+    return py_file.relative_to(SRC_ROOT.parent).parent.parts
 
 
 def _resolve_import_from_module(node: ast.ImportFrom, package_parts: tuple[str, ...]) -> str:
@@ -86,23 +83,35 @@ def _resolve_import_from_module(node: ast.ImportFrom, package_parts: tuple[str, 
     return ".".join(base)
 
 
-def _find_ui_imports(source: str, package_parts: tuple[str, ...], label: str) -> list[str]:
+def _find_ui_imports(
+    source: str, package_parts: tuple[str, ...], label: str, *, forbidden: str = "fast_agent.ui"
+) -> list[str]:
     tree = ast.parse(source, filename=label)
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name == "fast_agent.ui" or alias.name.startswith("fast_agent.ui."):
-                    violations.append(f"{label}:{node.lineno}: import {alias.name}")
+            imports = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            resolved = _resolve_import_from_module(node, package_parts)
-            if resolved == "fast_agent.ui" or resolved.startswith("fast_agent.ui."):
-                violations.append(f"{label}:{node.lineno}: from {resolved} import ...")
-            elif resolved == "fast_agent":
-                for alias in node.names:
-                    if alias.name == "ui":
-                        violations.append(f"{label}:{node.lineno}: from fast_agent import ui")
+            module = _resolve_import_from_module(node, package_parts)
+            imports = [f"{module}.{alias.name}" for alias in node.names]
+        else:
+            continue
+        for name in imports:
+            if name == forbidden or name.startswith(forbidden + "."):
+                violations.append(f"{label}:{node.lineno}: {name}")
     return violations
+
+
+def test_mcp_aggregator_has_no_direct_console_dependency() -> None:
+    """Report recovery via progress events, not the shared UI console."""
+    path = SRC_ROOT / "mcp" / "mcp_aggregator.py"
+    violations = _find_ui_imports(
+        path.read_text(encoding="utf-8"),
+        _module_package_parts(path),
+        str(path.relative_to(REPO_ROOT)),
+        forbidden="fast_agent.ui.console",
+    )
+    assert not violations, violations
 
 
 def test_supporting_runtime_packages_do_not_import_ui() -> None:

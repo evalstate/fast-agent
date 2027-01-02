@@ -1,5 +1,4 @@
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from importlib import import_module
@@ -14,16 +13,18 @@ from fast_agent.constants import (
 )
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol, LLMFactoryProtocol
-from fast_agent.llm.compaction_support import CompactAt, CompactionMode
+from fast_agent.llm.compaction_support import CompactAt, CompactionMode, parse_context_window
 from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES, RETIRED_HF_PICKER_NAMES
-from fast_agent.llm.model_database import ModelDatabase
+from fast_agent.llm.model_database import GPT_63_ASTRA_MODEL, ModelDatabase
 from fast_agent.llm.model_overlays import (
+    LoadedModelOverlay,
     load_model_overlay_registry,
     resolve_profile_model_params,
 )
 from fast_agent.llm.provider.copilot.models import get_copilot_model
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
+    PERSISTENT_REQUIREMENT,
     ReasoningEffortSetting,
     parse_reasoning_setting,
     validate_reasoning_setting,
@@ -773,6 +774,22 @@ def _split_model_suffix(model_spec: str) -> tuple[str, str | None]:
     return base, suffix
 
 
+def _selection_overlay(model_string: str) -> LoadedModelOverlay | None:
+    registry = load_model_overlay_registry()
+    overlay = registry.resolve_model_string(model_string)
+    if overlay is not None:
+        return overlay
+
+    # Expanding an overlay as a plain preset loses its endpoint and auth.
+    base, suffix = _split_model_suffix(model_string.partition("?")[0].strip())
+    if suffix is not None and registry.resolve_model_string(base) is not None:
+        raise ModelConfigError(
+            f"Cannot override the backend of model overlay '{base}' with a suffix. "
+            "Configure the served model in the overlay instead."
+        )
+    return None
+
+
 def _expand_model_preset(
     model_spec: str,
     presets: Mapping[str, str],
@@ -1047,26 +1064,12 @@ def _parse_compact_at_query(query_params: ModelQueryPairs, model_spec: str) -> C
         raise ModelConfigError(f"{exc} in '{model_spec}'.") from exc
 
 
-_CONTEXT_WINDOW_QUERY_RE = re.compile(r"(\d+)(ki|mi|k|m)?")
-_CONTEXT_WINDOW_MULTIPLIERS = {
-    None: 1,
-    "k": 1_000,
-    "m": 1_000_000,
-    "ki": 1_024,
-    "mi": 1_048_576,
-}
-
-
 def _parse_context_window_query(query_params: ModelQueryPairs, model_spec: str) -> int | None:
     if not _has_query_key(query_params, "context_window"):
         return None
     raw_value = _collect_query_values(query_params, ("context_window",))[-1]
-    cleaned = raw_value.strip().lower().replace("_", "")
-    match = _CONTEXT_WINDOW_QUERY_RE.fullmatch(cleaned)
-    if match:
-        tokens = int(match.group(1)) * _CONTEXT_WINDOW_MULTIPLIERS[match.group(2)]
-        if tokens >= 1_000:
-            return tokens
+    if (tokens := parse_context_window(raw_value)) is not None:
+        return tokens
     raise ModelConfigError(
         f"Invalid context_window value '{raw_value}' in '{model_spec}'. "
         "Use a token count of at least 1,000 (e.g. 128k, 256ki, 1m, 262144)."
@@ -1146,11 +1149,57 @@ def _validation_model_name(
 def _validate_query_constraints(
     provider: Provider, model_name: str, overrides: ModelQueryOverrides
 ) -> None:
+    if (
+        overrides.reasoning_effort is not None
+        and overrides.reasoning_effort.value == "persistent"
+        and (
+            provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES}
+            or model_name != GPT_63_ASTRA_MODEL
+        )
+    ):
+        raise ModelConfigError(PERSISTENT_REQUIREMENT)
     _validate_transport_constraints(provider, model_name, overrides.transport)
     _validate_service_tier_constraints(provider, model_name, overrides.service_tier)
     _validate_lite_constraints(provider, model_name, overrides.lite)
     _validate_compaction_constraints(provider, model_name, overrides.compaction)
     _validate_max_tokens_constraints(provider, overrides.max_tokens)
+
+
+def _validated_model_spec(
+    *,
+    raw_input: str,
+    expanded_input: str,
+    provider: Provider,
+    model_name: str,
+    effective_profile: str | None,
+    overrides: ModelQueryOverrides,
+    error_label: str | None = None,
+) -> ParsedModelSpec:
+    """Apply the same query policy to a parsed route and an opaque wire model."""
+    reasoning_effort = overrides.reasoning_effort
+    if overrides.instant is not None:
+        if reasoning_effort is not None:
+            raise ModelConfigError(
+                f"Multiple reasoning settings provided for '{error_label or expanded_input}'."
+            )
+        instant_candidates = _instant_model_candidates(model_name, effective_profile)
+        if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
+            raise ModelConfigError(
+                "Instant mode is only supported for moonshotai/kimi-k2.5 "
+                f"and moonshotai/kimi-k2.6, got '{model_name}'."
+            )
+        reasoning_effort = ReasoningEffortSetting(kind="toggle", value=not overrides.instant)
+
+    validation_model = _validation_model_name(provider, model_name, effective_profile)
+    _validate_query_constraints(provider, validation_model, overrides)
+    return ParsedModelSpec(
+        raw_input=raw_input,
+        expanded_input=expanded_input,
+        provider=provider,
+        model_name=model_name,
+        reasoning_effort=reasoning_effort,
+        query_overrides=overrides,
+    )
 
 
 class ModelFactory:
@@ -1202,7 +1251,8 @@ class ModelFactory:
             presets: Optional custom parser preset map.
         """
         if presets is None:
-            presets = cls.get_runtime_presets()
+            overlay = _selection_overlay(model_string)
+            presets = {overlay.name: overlay.compiled_model_spec} if overlay else cls.MODEL_PRESETS
 
         raw_input = model_string
         model_spec, explicit_overrides = _split_model_spec_and_query(model_string)
@@ -1239,32 +1289,13 @@ class ModelFactory:
             _validate_profile_constraint(provider, default_profile, raw_input)
         effective_profile = merged_overrides.profile or default_profile
 
-        reasoning_effort = merged_overrides.reasoning_effort
-        if merged_overrides.instant is not None:
-            if reasoning_effort is not None:
-                raise ModelConfigError(
-                    f"Multiple reasoning settings provided for '{expanded_model_spec}'."
-                )
-            instant_candidates = _instant_model_candidates(model_name, effective_profile)
-            if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
-                raise ModelConfigError(
-                    "Instant mode is only supported for moonshotai/kimi-k2.5 "
-                    f"and moonshotai/kimi-k2.6, got '{model_name}'."
-                )
-            reasoning_effort = ReasoningEffortSetting(
-                kind="toggle",
-                value=not merged_overrides.instant,
-            )
-
-        validation_model = _validation_model_name(provider, model_name, effective_profile)
-        _validate_query_constraints(provider, validation_model, merged_overrides)
-        return ParsedModelSpec(
+        return _validated_model_spec(
             raw_input=raw_input,
             expanded_input=expanded_model_spec,
             provider=provider,
             model_name=model_name,
-            reasoning_effort=reasoning_effort,
-            query_overrides=merged_overrides,
+            effective_profile=effective_profile,
+            overrides=merged_overrides,
         )
 
     @classmethod
@@ -1289,8 +1320,7 @@ class ModelFactory:
     ) -> ResolvedModelSpec:
         """Hydrate a model selection into a single resolved specification."""
         selected_model_name = model_string.strip()
-        overlay_registry = load_model_overlay_registry()
-        selected_overlay = overlay_registry.resolve_model_string(model_string)
+        selected_overlay = _selection_overlay(model_string)
 
         if selected_overlay is not None:
             source: Literal["overlay", "preset", "direct"] = "overlay"
@@ -1304,31 +1334,14 @@ class ModelFactory:
                 model_name = selected_overlay.model_name
                 _validate_profile_constraint(provider, merged_overrides.profile, model_string)
                 effective_profile = merged_overrides.profile or selected_overlay.manifest.profile
-                reasoning_effort = merged_overrides.reasoning_effort
-                if merged_overrides.instant is not None:
-                    if reasoning_effort is not None:
-                        raise ModelConfigError(
-                            f"Multiple reasoning settings provided for '{selected_overlay.name}'."
-                        )
-                    instant_candidates = _instant_model_candidates(model_name, effective_profile)
-                    if not (instant_candidates & {"moonshotai/kimi-k2.5", "moonshotai/kimi-k2.6"}):
-                        raise ModelConfigError(
-                            "Instant mode is only supported for moonshotai/kimi-k2.5 "
-                            f"and moonshotai/kimi-k2.6, got '{model_name}'."
-                        )
-                    reasoning_effort = ReasoningEffortSetting(
-                        kind="toggle",
-                        value=not merged_overrides.instant,
-                    )
-                validation_model = _validation_model_name(provider, model_name, effective_profile)
-                _validate_query_constraints(provider, validation_model, merged_overrides)
-                parsed = ParsedModelSpec(
+                parsed = _validated_model_spec(
                     raw_input=model_string,
                     expanded_input=selected_overlay.compiled_model_spec,
                     provider=provider,
                     model_name=model_name,
-                    reasoning_effort=reasoning_effort,
-                    query_overrides=merged_overrides,
+                    effective_profile=effective_profile,
+                    overrides=merged_overrides,
+                    error_label=selected_overlay.name,
                 )
             else:
                 parsed = cls.parse_model_spec(
@@ -1337,11 +1350,11 @@ class ModelFactory:
                     default_profile=selected_overlay.manifest.profile,
                 )
         else:
+            selected_token = selected_model_name.partition("?")[0].strip()
             if presets is None:
-                presets = cls.get_runtime_presets()
+                presets = cls.MODEL_PRESETS
 
             parsed = cls.parse_model_spec(model_string, presets=presets)
-            selected_token = selected_model_name.partition("?")[0].strip()
             source = "preset" if selected_token in presets else "direct"
 
         model_config = parsed.to_model_config()

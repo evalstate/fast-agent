@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.mcp.common import AgentSamplingTarget
     from fast_agent.mcp.mcp_aggregator import MCPAggregator
+    from fast_agent.mcp.stdio_startup import StdioStartup
     from fast_agent.mcp.url_elicitation_required import URLElicitationDisplayItem
 
 logger = get_logger(__name__)
@@ -99,6 +100,7 @@ class MCPClientCallbackRuntime:
     context: Context | None = None
     tool_list_changed_callback: ToolListChangedCallback | None = None
     transport_notification_handler: TransportNotificationHandler | None = None
+    stdio_startup: StdioStartup | None = None
     subscription_ready: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     effective_elicitation_mode: str = field(init=False)
     client_info: Implementation = field(init=False)
@@ -308,12 +310,6 @@ class MCPClientCallbackRuntime:
         """Return and clear a completed request's elicitations plus uncorrelated ones."""
         items = [*scope.items, *self._pending_url_elicitations]
         scope.items.clear()
-        self._pending_url_elicitations = []
-        return items
-
-    def consume_pending_url_elicitations(self) -> list[URLElicitationDisplayItem]:
-        """Return and clear URL elicitations received during the active request."""
-        items = self._pending_url_elicitations
         self._pending_url_elicitations = []
         return items
 

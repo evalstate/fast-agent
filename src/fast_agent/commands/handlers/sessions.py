@@ -245,7 +245,7 @@ async def handle_create_session(
         outcome.reset_session = False
         outcome.add_message(str(exc), channel="error", right_info="session")
         return outcome
-    label = session.snapshot.metadata.title or session.session_id
+    label = session.snapshot.metadata.title or display_session_name(session.session_id)
     outcome.add_message(f"Created session: {label}", channel="info", right_info="session")
     return outcome
 
@@ -284,6 +284,13 @@ async def handle_list_sessions(
     summary = runtime.build_list_summary(show_help=show_help)
     if not summary.entries:
         outcome.add_message("No sessions found.", channel="warning", right_info="session")
+        if (runtime.resolve_manager().home_dir / "sessions").is_dir():
+            outcome.add_message(
+                "Run `fast-agent session migrate` to preview older sessions, "
+                "or `fast-agent --resume <id>` to copy and resume one.",
+                channel="info",
+                right_info="session",
+            )
         if show_help:
             outcome.add_message(Text(summary.usage, style="dim"), right_info="session")
         return outcome
@@ -651,6 +658,10 @@ async def _display_resumed_history(
         )
 
 
+class _ACPResumeMismatch(ValueError):
+    """An ACP tab cannot change its journal identity through a slash command."""
+
+
 async def _resume_acp_scoped_agents(
     runtime: "SessionCommandRuntime",
     agents_map: Mapping[str, "AgentProtocol"],
@@ -659,11 +670,9 @@ async def _resume_acp_scoped_agents(
     session_id: str | None,
     fallback_agent_name: str | None,
 ) -> "ResumeSessionAgentsResult | None":
-    import inspect
-
     from fast_agent.commands.session_runtime import SessionManagerCommandRuntime
     from fast_agent.session import ResumeSessionAgentsResult
-    from fast_agent.session.hydrator import SessionHydrator
+    from fast_agent.session.hydrator import SessionHydrationPolicy, SessionHydrator
     from fast_agent.session.session_manager import SessionManager as ConcreteSessionManager
 
     if not isinstance(runtime, SessionManagerCommandRuntime):
@@ -674,7 +683,7 @@ async def _resume_acp_scoped_agents(
         )
 
     manager = runtime.resolve_manager()
-    if not isinstance(manager, ConcreteSessionManager) or not manager.retain_multiple:
+    if not isinstance(manager, ConcreteSessionManager):
         return await runtime.resume_agents(
             agents_map,
             session_id,
@@ -682,7 +691,14 @@ async def _resume_acp_scoped_agents(
         )
 
     if session_id is not None:
-        resolved_id = manager.resolve_session_name(session_id)
+        resolved_id, stored = manager.resolve_session_selection(session_id)
+        if (
+            resolved_id is not None
+            and resolved_id != acp_session_id
+            and stored is None
+            and manager.read_session(resolved_id) is None
+        ):
+            return None
     else:
         resolved_id = None
         for stored in manager.list_sessions(include_empty=False):
@@ -694,40 +710,29 @@ async def _resume_acp_scoped_agents(
     if resolved_id is None:
         return None
 
-    if resolved_id == acp_session_id:
-        return await manager.resume_session_agents_async(
-            agents_map,
-            resolved_id,
-            fallback_agent_name=fallback_agent_name,
-            activate=False,
+    if resolved_id != acp_session_id:
+        raise _ACPResumeMismatch(
+            "Use your ACP client's Load Session command to open a different journal session."
         )
-
-    if manager.is_session_owned(resolved_id):
-        owned_sibling = manager.get_owned_session(resolved_id)
-        owner = (
-            owned_sibling._lease.owner
-            if owned_sibling is not None and owned_sibling._lease is not None
-            else None
-        )
-        raise SessionBusyError(resolved_id, owner)
-
-    stored = manager.read_session(resolved_id)
-    if stored is None:
+    # Bind to this exact writer. Resolving a numeric ID again could select an ordinal.
+    target = manager.get_owned_session(acp_session_id)
+    if target is None:
         return None
+    await target.wait_for_history_save()
 
-    hydration = SessionHydrator().hydrate_session(
-        session=stored,
+    hydration = await SessionHydrator().hydrate_session(
+        session=target,
         agents=agents_map,
         fallback_agent_name=fallback_agent_name,
+        policy=SessionHydrationPolicy(reset_missing=True),
     )
-    resolved_hydration = await hydration if inspect.isawaitable(hydration) else hydration
     return ResumeSessionAgentsResult(
-        session=stored,
-        loaded=dict(resolved_hydration.loaded_agents),
-        missing_agents=list(resolved_hydration.skipped_agents),
-        usage_notices=list(resolved_hydration.usage_notices),
-        warnings=list(resolved_hydration.warnings),
-        active_agent=resolved_hydration.active_agent,
+        session=target,
+        loaded=dict(hydration.loaded_agents),
+        missing_agents=list(hydration.skipped_agents),
+        usage_notices=list(hydration.usage_notices),
+        warnings=list(hydration.warnings),
+        active_agent=hydration.active_agent,
     )
 
 
@@ -773,8 +778,20 @@ async def handle_resume_session(
                 session_id,
                 fallback_agent_name=fallback_agent_name,
             )
-    except SessionBusyError as exc:
+    except (
+        SessionBusyError,
+        SessionCheckpointBusyError,
+        SessionClosedError,
+        _ACPResumeMismatch,
+    ) as exc:
         outcome.add_message(str(exc), channel="error", right_info="session")
+        return outcome
+    except ValueError:
+        outcome.add_message(
+            "Could not verify the saved conversation. Check the session and its helper key.",
+            channel="error",
+            right_info="session",
+        )
         return outcome
 
     if not result:
@@ -782,6 +799,12 @@ async def handle_resume_session(
             outcome.add_message(f"Session not found: {session_id}", channel="error")
         else:
             outcome.add_message("No sessions found.", channel="warning")
+        outcome.add_message(
+            "For older sessions, run `fast-agent session migrate` to preview migration, "
+            "or run `fast-agent --resume <id>` outside this session.",
+            channel="info",
+            right_info="session",
+        )
         return outcome
 
     active_agent_name = result.active_agent or agent_name
@@ -854,6 +877,42 @@ async def handle_title_session(
     return outcome
 
 
+async def _reset_fork_tasks(agents: Mapping[str, object]) -> int:
+    active_dropped = 0
+    for agent in agents.values():
+        if not isinstance(agent, McpAgentProtocol) or not agent.aggregator.has_tracked_tasks():
+            continue
+        active_dropped += sum(
+            1 for entry in agent.aggregator.tasks.entries() if not entry.is_terminal
+        )
+        await agent.aggregator.tasks.reset()
+    return active_dropped
+
+
+async def _install_journal_fork(
+    ctx: CommandContext, forked: Session, outcome: CommandOutcome
+) -> int:
+    from fast_agent.session.hydrator import SessionHydrationPolicy, SessionHydrator
+
+    try:
+        agents = cast("Mapping[str, AgentProtocol]", ctx.agent_provider.registered_agents())
+        active_dropped = await _reset_fork_tasks(agents)
+        restored = await SessionHydrator().hydrate_session(
+            session=forked,
+            agents=agents,
+            fallback_agent_name=ctx.current_agent_name,
+            policy=SessionHydrationPolicy.for_fork(),
+        )
+    except BaseException:
+        # Never let the next turn publish the source's live state to this fork.
+        forked.abort()
+        raise
+
+    for warning in restored.warnings:
+        outcome.add_message(warning.message, channel="warning", right_info="session")
+    return active_dropped
+
+
 async def handle_fork_session(
     ctx: CommandContext,
     *,
@@ -871,7 +930,6 @@ async def handle_fork_session(
     title = _strip_wrapping_quotes(title)
     acp_id = strip_to_none(ctx.acp_session_id)
     await _drain_outgoing_saves(runtime, target_session_id=acp_id)
-    release_unactivated_fork = False
     try:
         if acp_id:
             manager = runtime.resolve_manager()
@@ -883,9 +941,7 @@ async def handle_fork_session(
                     right_info="session",
                 )
                 return outcome
-            activate = not manager.retain_multiple
-            forked = manager.fork_session(acp_source, title=title, activate=activate)
-            release_unactivated_fork = not activate
+            forked = manager.fork_session(acp_source, title=title, activate=False)
         else:
             forked = runtime.fork_current_session(title=title)
     except SessionCheckpointBusyError as exc:
@@ -898,20 +954,25 @@ async def handle_fork_session(
         return outcome
 
     active_dropped = 0
-    if not release_unactivated_fork:
-        for agent in ctx.agent_provider.registered_agents().values():
-            if not isinstance(agent, McpAgentProtocol):
-                continue
-            if not agent.aggregator.has_tracked_tasks():
-                continue
-            active_dropped += sum(
-                1 for entry in agent.aggregator.tasks.entries() if not entry.is_terminal
-            )
-            await agent.aggregator.tasks.reset()
-
     label = forked.snapshot.metadata.title or forked.session_id
-    if release_unactivated_fork:
+    if acp_id:
         await forked.close_cleanly()
+    else:
+        from fast_agent.session.journal.runtime import fence
+
+        # The writer is already active. Block new turns until its live state agrees.
+        forked._journal_moving = True
+        try:
+            active_dropped = await fence(_install_journal_fork(ctx, forked, outcome))
+        except ValueError:
+            outcome.add_message(
+                "Could not restore the forked conversation. Reopen the session before continuing.",
+                channel="error",
+                right_info="session",
+            )
+            return outcome
+        finally:
+            forked._journal_moving = False
     outcome.add_message(f"Forked session: {label}", channel="info", right_info="session")
     if active_dropped > 0:
         outcome.add_message(

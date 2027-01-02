@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 
 from fast_agent.core.logging.logger import get_logger
@@ -11,7 +12,7 @@ from fast_agent.mcp.prompt import Prompt
 from hf_inference_acp.hf_config import (
     CONFIG_FILE,
     copy_toad_cards_from_resources,
-    has_hf_token,
+    discover_hf_token,
     update_mcp_server_load_on_start,
     update_model_in_config,
 )
@@ -129,7 +130,7 @@ class WizardSetupLLM(PassthroughLLM):
             WizardStage.WELCOME: self._handle_welcome,
             WizardStage.TOKEN_CHECK: self._handle_token_check,
             WizardStage.TOKEN_GUIDE: self._handle_token_guide,
-            WizardStage.TOKEN_VERIFY: self._handle_token_verify,
+            WizardStage.TOKEN_VERIFY: self._handle_token_check,
             WizardStage.MODEL_SELECT: self._handle_model_select,
             WizardStage.MCP_CONNECT: self._handle_mcp_connect,
             WizardStage.AGENT_EXAMPLES: self._handle_agent_examples,
@@ -180,15 +181,13 @@ Type any command to continue.
             return self._render_welcome()
 
     async def _handle_token_check(self, user_input: str) -> str:
-        """Check if HF_TOKEN is present and route accordingly."""
-        if has_hf_token():
-            # Token present, verify it
-            self._state.stage = WizardStage.TOKEN_VERIFY
-            return await self._handle_token_verify(user_input)
-        else:
-            # No token, show guide
+        """Verify exactly the credential selected for inference, not the ambient account."""
+        token, _ = await asyncio.to_thread(discover_hf_token, self.context.config)
+        if not token:
             self._state.stage = WizardStage.TOKEN_GUIDE
             return self._render_token_guide()
+        self._state.stage = WizardStage.TOKEN_VERIFY
+        return await self._verify_token(token)
 
     def _render_token_guide(self) -> str:
         """Render token setup instructions."""
@@ -214,7 +213,8 @@ Create a `READ` or `WRITE` token at: https://huggingface.co/settings/tokens
 
 ---
 
-Type `check` after setting your token to continue.
+After `hf auth login`, type `check`. Restart the agent after changing its config or environment.
+Do not paste credentials into chat.
 """
 
     async def _handle_token_guide(self, user_input: str) -> str:
@@ -230,34 +230,29 @@ Type `check` after setting your token to continue.
         else:
             return self._render_token_guide()
 
-    async def _handle_token_verify(self, user_input: str) -> str:
-        """Verify the HF token by calling the API."""
+    async def _verify_token(self, token: str) -> str:
+        from huggingface_hub import whoami
+
         try:
-            from huggingface_hub import whoami
+            user_info = await asyncio.to_thread(whoami, token=token)
+        except Exception:
+            # Hub errors may include request details. Don't retain or echo them.
+            self._state.token_verified = False
+            self._state.error_message = (
+                "Token verification failed. Check your token and connection."
+            )
+            self._state.stage = WizardStage.TOKEN_GUIDE
+            return f"{self._state.error_message}\n\n{self._render_token_guide()}"
 
-            user_info = whoami()
-            username = user_info.get("name", "unknown")
-            self._state.token_verified = True
-            self._state.hf_username = username
+        self._state.error_message = None
+        self._state.token_verified = True
+        self._state.hf_username = user_info.get("name", "unknown")
+        self._state.stage = WizardStage.MODEL_SELECT
+        return f"""## Step 1 - Hugging Face Token Setup
 
-            # Token is already available via huggingface_hub (from hf auth login or HF_TOKEN env)
-            # ProviderKeyManager discovers it automatically, no need to copy to config file
-
-            # Move to model selection
-            self._state.stage = WizardStage.MODEL_SELECT
-            return f"""## Step 1 - Hugging Face Token Setup
-
-Token verified - connected as: `{username}`
+Token verified - connected as: `{self._state.hf_username}`
 
 {self._render_model_selection()}"""
-        except Exception as e:
-            self._state.token_verified = False
-            self._state.error_message = str(e)
-            self._state.stage = WizardStage.TOKEN_GUIDE
-            return f"""
-Token verification failed: {e}
-
-{self._render_token_guide()}"""
 
     def _render_model_selection(self) -> str:
         """Render model selection prompt."""

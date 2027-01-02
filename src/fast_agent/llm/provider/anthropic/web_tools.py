@@ -203,32 +203,6 @@ def _raw_anthropic_block_payload(block: object) -> dict[str, Any] | None:
     return {key: value for key, value in block.items() if isinstance(key, str)}
 
 
-def is_server_tool_trace_payload(payload: Mapping[str, Any] | None) -> bool:
-    """Return True when payload represents provider-managed server tool activity.
-
-    Anthropic can emit server tool use blocks plus many `*_tool_result` variants
-    (web search/fetch, code execution, tool search, etc). We persist these in
-    assistant channels and replay them on subsequent turns so the conversation
-    remains valid.
-    """
-
-    if not isinstance(payload, Mapping):
-        return False
-
-    block_type = payload.get("type")
-    if not isinstance(block_type, str):
-        return False
-
-    if block_type == "server_tool_use":
-        return True
-    if block_type == "mcp_tool_use":
-        return True
-    if block_type == "mcp_tool_result":
-        return True
-
-    return block_type.endswith("_tool_result")
-
-
 def extract_citation_payloads(citations: Sequence[object] | None) -> list[dict[str, str]]:
     if not citations:
         return []
@@ -266,11 +240,3 @@ def extract_citation_payloads(citations: Sequence[object] | None) -> list[dict[s
         payloads.append(payload)
 
     return payloads
-
-
-def web_tool_progress_label(tool_name: str) -> str:
-    if tool_name == "web_search":
-        return "Searching the web"
-    if tool_name == "web_fetch":
-        return "Fetching URL"
-    return f"Running {tool_name}"

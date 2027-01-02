@@ -2,7 +2,8 @@
 
 import base64
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -13,12 +14,15 @@ from mcp_types import CallToolResult, ImageContent, TextContent
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.agents.tool_agent import ToolAgent
-from fast_agent.agents.tool_runner import ToolRunner
+from fast_agent.agents.tool_runner import ToolRunner, ToolRunnerHooks
 from fast_agent.config import CodexResponsesSettings, OpenAISettings, Settings
 from fast_agent.constants import FAST_AGENT_PENDING_MEDIA_ATTACHMENTS
 from fast_agent.context import Context
 from fast_agent.core.exceptions import ModelConfigError
+from fast_agent.core.queued_input import queued_input_source
+from fast_agent.history.turns import tool_loop_message
 from fast_agent.interfaces import AgentProtocol
+from fast_agent.llm.provider.openai import codex_persistent
 from fast_agent.llm.provider.openai.codex_responses import CodexResponsesLLM
 from fast_agent.llm.provider.openai.responses import ResponsesLLM
 from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
@@ -130,7 +134,13 @@ async def simulator(unused_tcp_port: int) -> AsyncIterator[tuple[str, list[dict[
 
 
 async def make_agent(
-    url: str, *, codex: bool, transport: str, model: str = "gpt-6-astra", lite: bool = False
+    url: str,
+    *,
+    codex: bool,
+    transport: str,
+    model: str = "gpt-6-astra",
+    lite: bool = False,
+    tools: Sequence[Callable[..., Any]] | None = None,
 ) -> tuple[LlmAgent, ResponsesLLM]:
     claim = {"https://api.openai.com/auth": {"chatgpt_account_id": "local-test"}}
     token = "test." + base64.urlsafe_b64encode(json.dumps(claim).encode()).decode() + ".test"
@@ -140,7 +150,12 @@ async def make_agent(
             codexresponses=CodexResponsesSettings(api_key=token, base_url=url),
         )
     )
-    agent = LlmAgent(AgentConfig(name="cache-test", model=model), context=context)
+    config = AgentConfig(name="cache-test", model=model)
+    agent = (
+        ToolAgent(config, tools, context=context)
+        if tools is not None
+        else LlmAgent(config, context=context)
+    )
 
     def factory(agent: AgentProtocol, **kwargs: Any) -> ResponsesLLM:
         if codex:
@@ -498,13 +513,7 @@ async def turn_state_simulator(
     def respond(payload: dict[str, Any], turn_state: str | None) -> tuple[str, list[dict]]:
         seen.append({"payload": payload, "turn_state": turn_state})
         number = len(seen)
-        texts = [
-            block.get("text")
-            for item in payload["input"]
-            if item.get("type") == "message"
-            for block in item.get("content", [])
-        ]
-        if texts[-1:] == ["Call tool"]:
+        if number == 1:
             output = {
                 "type": "function_call",
                 "id": f"fc_{number}",
@@ -574,14 +583,21 @@ async def turn_state_simulator(
 
 
 @pytest.mark.parametrize("transport", ["sse", "websocket"])
+@pytest.mark.parametrize(
+    ("model", "effort"), [("gpt-6.2-sol", "low"), ("gpt-6.3-astra", "persistent")]
+)
+@pytest.mark.parametrize("queued_input", [False, True])
 async def test_codex_turn_state_is_replayed_within_a_turn_only(
-    turn_state_simulator, transport: str
+    turn_state_simulator, transport: str, model: str, effort: str, queued_input: bool
 ) -> None:
     url, seen = turn_state_simulator
-    _, llm = await make_agent(url, codex=True, transport=transport, model="gpt-6.2-sol")
+    _, llm = await make_agent(url, codex=True, transport=transport, model=model)
+    if effort == "persistent":
+        llm.set_reasoning_effort(ReasoningEffortSetting(kind="effort", value="persistent"))
     history = [Prompt.user("Call tool")]
     try:
         history.append(await llm._apply_prompt_provider_specific(history))
+        assert history[-1].tool_calls and "call_1" in history[-1].tool_calls
         history.append(
             PromptMessageExtended(
                 role="user",
@@ -590,6 +606,10 @@ async def test_codex_turn_state_is_replayed_within_a_turn_only(
                 },
             )
         )
+        if queued_input:
+            history.append(tool_loop_message(Prompt.user("Check the docs too")))
+        if effort == "low":
+            llm.set_reasoning_effort(ReasoningEffortSetting(kind="effort", value="high"))
         history.append(await llm._apply_prompt_provider_specific(history))
         history.append(Prompt.user("Next task"))
         await llm._apply_prompt_provider_specific(history)
@@ -598,6 +618,89 @@ async def test_codex_turn_state_is_replayed_within_a_turn_only(
 
     # The tool continuation keeps the turn's routing; the next user turn starts fresh.
     assert [request["turn_state"] for request in seen] == [None, "state-1", None]
+    if queued_input:
+        assert "Check the docs too" in json.dumps(seen[1]["payload"]["input"])
+    if effort == "low":
+        assert not updates(seen[1]["payload"])
+        assert updates(seen[2]["payload"]) == ["high"]
+    else:
+        assert all(request["payload"]["reasoning"]["effort"] == "disabled" for request in seen)
+        original = seen[0]["payload"]["input"]
+        assert "The task deadline is" in json.dumps(original)
+        continuation = seen[1]["payload"]["input"]
+        if transport == "sse":
+            assert continuation[: len(original)] == original
+            continuation = continuation[len(original) :]
+        assert "The task deadline is" not in json.dumps(continuation)
     if transport == "websocket":
         # Routing metadata must not defeat incremental continuation.
         assert "previous_response_id" in seen[1]["payload"]
+
+
+@pytest.mark.parametrize("transport", ["sse", "websocket"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["hook", "interrupted"])
+@pytest.mark.parametrize("persistent", [False, True], ids=["fixed", "persistent"])
+async def test_new_prompt_resets_routing_and_applies_current_effort(
+    turn_state_simulator,
+    transport: str,
+    interrupted: bool,
+    persistent: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the runner and its history folding, not just the provider."""
+    now = datetime(2026, 12, 30, 0, 0, tzinfo=UTC)
+
+    class Clock:
+        @staticmethod
+        def now(tz: object) -> datetime:
+            return now
+
+    def test_tool() -> str:
+        return "Tool result"
+
+    async def interrupt(runner: ToolRunner, messages: list[PromptMessageExtended]) -> None:
+        if runner.iteration:
+            raise RuntimeError("interrupted after tool")
+
+    async def annotate(runner: ToolRunner, messages: list[PromptMessageExtended]) -> None:
+        runner.append_messages("Notice from hook")
+
+    monkeypatch.setattr(codex_persistent, "datetime", Clock)
+    url, seen = turn_state_simulator
+    agent, llm = await make_agent(
+        url, codex=True, transport=transport, model="gpt-6.3-astra", tools=[test_tool]
+    )
+    try:
+        if persistent:
+            llm.set_reasoning_effort(ReasoningEffortSetting(kind="effort", value="persistent"))
+        if interrupted:
+            agent.tool_runner_hooks = ToolRunnerHooks(before_llm_call=interrupt)
+            with pytest.raises(RuntimeError, match="interrupted after tool"):
+                await agent.generate("Call tool")
+            assert agent.message_history[-1].tool_results
+            agent.tool_runner_hooks = None
+        else:
+            # Input merged with a tool result stays in-turn, unlike the same
+            # kind of input appended to the next prompt by a hook.
+            with queued_input_source(agent, lambda: ["Also check the docs"]):
+                await agent.generate("Call tool")
+            assert seen[1]["turn_state"] == "state-1"
+            assert "Also check the docs" in json.dumps(seen[1]["payload"]["input"])
+            agent.tool_runner_hooks = ToolRunnerHooks(before_llm_call=annotate)
+
+        now += timedelta(hours=6)
+        if not persistent:
+            llm.set_reasoning_effort(ReasoningEffortSetting(kind="effort", value="high"))
+        await agent.generate("Next task")
+    finally:
+        await llm.close()
+
+    payload = seen[-1]["payload"]
+    sent = json.dumps(payload["input"])
+    assert "Next task" in sent
+    assert ("Tool result" if interrupted else "Notice from hook") in sent
+    assert seen[-1]["turn_state"] is None
+    if persistent:
+        assert "deadline is 2026-12-31 06:00:00 UTC" in sent
+    else:
+        assert updates(payload) == ["high"]

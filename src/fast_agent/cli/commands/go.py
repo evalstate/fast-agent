@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -18,7 +19,7 @@ from fast_agent.a2a.connect import (
 from fast_agent.cli.command_support import ensure_context_object
 from fast_agent.cli.constants import MODEL_PICKER_SENTINEL
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
-from fast_agent.cli.prompt_argument_hint import PromptArgumentHintGroup
+from fast_agent.cli.routing import GoGroup
 from fast_agent.cli.runtime.request_builders import (
     DEFAULT_AGENT_CARDS_DIR as _DEFAULT_AGENT_CARDS_DIR,
 )
@@ -43,6 +44,7 @@ from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import (
     CommonAgentOptions,
     McpProtocolOption,
+    apply_agent_profile,
     fold_model_profile_into_spec,
     validate_model_profile_option,
 )
@@ -60,15 +62,16 @@ DEFAULT_TOOL_CARDS_DIR = _DEFAULT_TOOL_CARDS_DIR
 
 
 app = typer.Typer(
-    cls=PromptArgumentHintGroup,
+    cls=GoGroup,
+    subcommand_metavar="",
     help="Run an interactive agent directly from the command line without creating an agent.py file",
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
     add_completion=False,
 )
 local_app = typer.Typer(
-    cls=PromptArgumentHintGroup,
+    cls=GoGroup,
+    subcommand_metavar="",
     help="Connect directly to a running local llama.cpp server (shorthand for 'go --local')",
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    context_settings={"default_map": {"local": True}},
     add_completion=False,
 )
 
@@ -183,13 +186,12 @@ def _maybe_queue_pack_readme_notice(
     if not readme or message is not None or prompt_file is not None:
         return
 
-    from fast_agent.ui.enhanced_prompt import queue_startup_markdown_notice, queue_startup_notice
+    from fast_agent.ui.startup_notices import queue_startup_markdown_notice, queue_startup_notice
 
     queue_startup_notice(f"[dim]Card pack README:[/dim] [cyan]{pack_name}[/cyan]")
     queue_startup_markdown_notice(
         readme,
         title=f"{pack_name} README",
-        right_info="card pack",
     )
 
 
@@ -223,13 +225,28 @@ def _resolve_request_update_notice(
         disabled=no_update_check,
     ):
         return None
+
+    if not os.getenv("CI") and sys.stdin.isatty() and sys.stdout.isatty():
+        from fast_agent.cli.support_notice import support_notice_home
+        from fast_agent.config import resolve_global_plugin_home_path
+
+        # Use the user's global home, not a project-specific --home or --workspace.
+        try:
+            global_home = resolve_global_plugin_home_path(
+                fast_agent_home=context_payload.get("original_fast_agent_home"),
+                home=Path.home(),
+                cwd=Path.cwd(),
+            )
+        except (OSError, RuntimeError):
+            global_home = None
+        token = support_notice_home.set(global_home)
+        ctx.call_on_close(lambda: support_notice_home.reset(token))
+
     return check_for_update_notice(home=home, plugin_roots=default_plugin_roots(home))
 
 
 def _maybe_offer_recommended_plugins(ctx: typer.Context, request: AgentRunRequest) -> None:
     """First interactive run only: offer the recommended plugin bundle (asked once)."""
-    import sys
-
     if not request.is_repl or request.quiet or request.no_home or os.getenv("CI"):
         return
     if ensure_context_object(ctx).get("no_update_check") is True:
@@ -361,7 +378,6 @@ def _resolve_local_llamacpp_model(
     explicit_profile: str | None = None,
 ) -> str:
     import asyncio
-    import sys
 
     from fast_agent.llm.llamacpp_discovery import (
         LlamaCppDiscoveryError,
@@ -379,14 +395,16 @@ def _resolve_local_llamacpp_model(
         query_suffix = raw_query.strip() if sep else ""
 
     async def _discover_and_interrogate():
-        catalog = await discover_local_llamacpp_catalog(url=base_url)
-        selected = None
-        interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        from fast_agent.ui.terminal_streams import supports_interactive_live
+
+        interactive = supports_interactive_live()
         if force_model_picker and not interactive:
             raise typer.BadParameter(
                 "The local model picker requires a terminal. Pass --model <model-id>.",
                 param_hint="--model",
             )
+        catalog = await discover_local_llamacpp_catalog(url=base_url)
+        selected = None
         if (
             allow_model_picker
             and interactive
@@ -418,6 +436,7 @@ def _resolve_local_llamacpp_model(
             picker_result = await run_llamacpp_model_picker_async(
                 catalog.models,
                 runtime_context_loader=_load_ctx,
+                mode="choose",
             )
             if picker_result is None:
                 raise typer.Exit(0)
@@ -759,7 +778,8 @@ def go(
     auth: str | None = CommonAgentOptions.auth(),
     client_metadata_url: str | None = CommonAgentOptions.client_metadata_url(),
     mcp_protocol: McpProtocolOption | None = CommonAgentOptions.mcp_protocol(),
-    model: str | None = CommonAgentOptions.model(),
+    model: str | None = CommonAgentOptions.model(picker=True),
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
     local: bool = typer.Option(
         False,
@@ -854,8 +874,16 @@ def go(
         "--atif2",
         metavar="PATH.atif.jsonl",
         help=(
-            "Capture ATIF v2 and retain the PATH.atif-e.jsonl event journal. "
-            "Both files must be new and may contain sensitive prompts and tool data."
+            "Capture ATIF v2 without saving a session by default. Both this file and "
+            "PATH.atif-e.jsonl must be new and may contain sensitive prompts and tool data."
+        ),
+    ),
+    atif2_with_session: bool = typer.Option(
+        False,
+        "--atif2-with-session",
+        help=(
+            "Save a resumable session alongside --atif2 even if session_history is off. "
+            "Required for --resume with --atif2."
         ),
     ),
     atif2_exclude_tool_errors: bool = typer.Option(
@@ -871,7 +899,11 @@ def go(
     resume: str | None = typer.Option(
         None,
         "--resume",
-        help="Resume the last session or the specified session id",
+        metavar="[ID]",
+        help=(
+            "Resume by ID, short label, or latest if omitted. "
+            "Eligible older sessions are copied once; originals are kept."
+        ),
     ),
     workspace: Path | None = CommonAgentOptions.workspace(),
     home: Path | None = CommonAgentOptions.home(),
@@ -904,8 +936,6 @@ def go(
     watch: bool = CommonAgentOptions.watch(),
     live: bool = CommonAgentOptions.live(),
     live_mode: str | None = CommonAgentOptions.live_mode(),
-    tui: bool = CommonAgentOptions.tui(),
-    no_live: bool = typer.Option(False, "--no-live", hidden=True),
     quiet: bool = typer.Option(
         False,
         "--quiet",
@@ -916,7 +946,7 @@ def go(
         None,
         "--timeout",
         "-t",
-        min=1,
+        ge=1,
         help="Maximum one-shot execution duration in seconds",
     ),
 ) -> None:
@@ -929,19 +959,9 @@ def go(
         )
         raise typer.Exit(1)
 
+    apply_agent_profile(ctx, agent_profile)
+    quiet = quiet or bool(ctx.parent and ctx.parent.params.get("quiet"))
     one_shot = message is not None or prompt_file is not None
-    if tui:
-        if live or live_mode is not None:
-            raise typer.BadParameter(
-                "Cannot combine --tui with --live or --live-mode.", param_hint="--tui"
-            )
-        if one_shot:
-            raise typer.BadParameter(
-                "Cannot combine --tui with --message or --prompt-file.", param_hint="--tui"
-            )
-    if live and no_live:
-        raise typer.BadParameter("Cannot combine --no-live with --live.", param_hint="--no-live")
-
     if herdr_worker_parent is not None:
         herdr_worker_parent = herdr_worker_parent.strip()
         if not herdr_worker_parent:
@@ -966,6 +986,7 @@ def go(
             "--image-gen": image_gen is True,
             "--image-gen-model": image_gen_model is not None,
             "--resume": resume is not None,
+            "--atif2-with-session": atif2_with_session,
             "--reload": reload,
             "--watch": watch,
         },
@@ -1015,6 +1036,17 @@ def go(
     )
     effective_home = resolved_home
 
+    if atif2_with_session:
+        if atif2_output is None:
+            raise typer.BadParameter("Requires --atif2-output.", param_hint="--atif2-with-session")
+        if no_home:
+            raise typer.BadParameter(
+                "Cannot combine with --no-home.", param_hint="--atif2-with-session"
+            )
+    elif atif2_output is not None and resume is not None:
+        raise typer.BadParameter(
+            "With --atif2, add --atif2-with-session to resume.", param_hint="--resume"
+        )
     if atif2_exclude_tool_errors and atif2_output is None:
         raise typer.BadParameter(
             "Requires --atif2-output.", param_hint="--atif2-exclude-tool-errors"
@@ -1182,6 +1214,7 @@ def go(
         result_file=results,
         trajectory_output=trajectory_output,
         atif2_output=atif2_output,
+        atif2_with_session=atif2_with_session,
         atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format="atif",
         resume=resume,
@@ -1213,7 +1246,7 @@ def go(
         watch=watch,
         quiet=quiet,
         timeout_seconds=timeout,
-        live=False if tui or no_live else (True if live else None),
+        live=live,
         live_mode=live_mode,
     )
 
@@ -1233,7 +1266,7 @@ def go(
         home=effective_home,
     )
     if update_notice and not request.quiet:
-        from fast_agent.ui.enhanced_prompt import queue_startup_notice
+        from fast_agent.ui.startup_notices import queue_startup_notice
 
         queue_startup_notice(update_notice)
 

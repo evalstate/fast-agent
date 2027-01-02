@@ -95,7 +95,8 @@ def _parse_subscribe_options(tokens: list[str]) -> _SubscribeOptions:
 
 
 class _EventsAggregator(Protocol):
-    server_names: list[str]
+    @property
+    def server_names(self) -> list[str]: ...
 
     @property
     def events(self) -> EventSubscriptionManager: ...

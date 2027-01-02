@@ -124,7 +124,7 @@ def render_session_list(handler: "SlashCommandHandler") -> str:
             ]
         )
     summary = ctx.session_runtime.build_list_summary(
-        current_session_id=handler.session_id,
+        current_session_id=ctx.acp_session_id,
     )
     return render_session_list_markdown(summary, heading="sessions")
 
@@ -150,7 +150,7 @@ async def handle_session_title(handler: "SlashCommandHandler", argument: str | N
     outcome = await sessions_handlers.handle_title_session(
         ctx,
         title=title,
-        session_id=handler.session_id,
+        session_id=ctx.acp_session_id,
     )
     if title:
         await handler._send_session_info_update()
@@ -169,10 +169,12 @@ async def handle_session_fork(handler: "SlashCommandHandler", argument: str | No
 async def handle_session_new(handler: "SlashCommandHandler", argument: str | None) -> str:
     ctx = handler._build_command_context()
     io = cast("ACPCommandIO", ctx.io)
+    if handler.is_journal_session:
+        return "A journal session cannot be replaced in place. Use your ACP client's New Session command."
     outcome = await sessions_handlers.handle_create_session(
         ctx,
         session_name=strip_to_none(argument),
-        session_id=handler.session_id,
+        session_id=ctx.acp_session_id,
         replace_existing=True,
     )
     await sessions_handlers.apply_session_new_history_reset(ctx, outcome, logger=handler._logger)
@@ -216,7 +218,7 @@ async def handle_session_export(handler: "SlashCommandHandler", intent) -> str:
     ctx = handler._build_command_context()
     io = cast("ACPCommandIO", ctx.io)
     current_session_id = (
-        ctx.session_runtime.active_session_id(fallback_session_id=handler.session_id)
+        ctx.session_runtime.active_session_id(fallback_session_id=ctx.acp_session_id)
         if ctx.session_runtime is not None
         else None
     )

@@ -91,14 +91,17 @@ def test_preflight_checks_aliases_and_existing_journal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exclude_errors", [False, True])
+@pytest.mark.parametrize("with_session", [False, True])
 async def test_live_has_one_journal_across_turns_and_normal_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclude_errors: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclude_errors: bool, with_session: bool
 ) -> None:
     requests: list[AgentRunRequest] = []
     monkeypatch.setattr(go, "run_request", requests.append)
     output = tmp_path / "run.atif.jsonl"
     journal = tmp_path / "run.atif-e.jsonl"
     policy = ["--atif2-exclude-tool-errors"] if exclude_errors else []
+    if with_session:
+        policy.append("--atif2-with-session")
     result = CliRunner().invoke(
         app,
         ["go", "--model", "passthrough", "--live", "--atif2", str(output), *policy],
@@ -111,6 +114,9 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
             "real-session",
             raw_argv=("fast-agent", "go", "--live", *args, *policy),
         )
+        if not with_session:
+            assert resume is None
+            continue
         assert resume is not None
         assert resume.argv[-4:] == ("go", "--live", "--resume", "real-session")
 
@@ -130,13 +136,17 @@ async def test_live_has_one_journal_across_turns_and_normal_exit(
         await agent_setup._run_cli_flow(
             SimpleNamespace(interactive=interactive),
             request,
-            harness_session=cast("Any", SimpleNamespace(id="real-session", session_manager=None)),
+            harness_session=(
+                cast("Any", SimpleNamespace(id="real-session", session_manager=None))
+                if with_session
+                else None
+            ),
         )
 
     records = [json.loads(line) for line in output.read_text().splitlines()]
     trajectories = [r for r in records if r["type"] == "trajectory"]
     assert len(trajectories) == 1
-    assert trajectories[0]["session_id"] == "real-session"
+    assert (trajectories[0]["session_id"] == "real-session") is with_session
     assert trajectories[0]["trajectory"]["status"] == "completed"
     for path in (journal, output):
         raw = path.read_text()

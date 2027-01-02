@@ -18,6 +18,7 @@ from fast_agent.commands.command_catalog import (
     get_command_spec,
     normalize_command_action,
 )
+from fast_agent.commands.context import ModelReferenceSelection
 from fast_agent.commands.option_parsing import ValueOption, is_long_option_token, read_value_option
 from fast_agent.commands.results import CommandChannel, CommandMessage, CommandOutcome
 from fast_agent.commands.summary_utils import optional_string
@@ -1442,6 +1443,7 @@ async def _resolve_reference_mutation_args(
             None,
         )
         model_spec = await ctx.io.prompt_model_selection(
+            reference=ModelReferenceSelection(token, dry_run=mutation_args.dry_run),
             initial_provider=infer_initial_picker_provider(current_model),
             default_model=current_model,
         )
@@ -1578,6 +1580,20 @@ async def _handle_reference_mutation(
             _a3_error_block("model references", "Missing reference mutation arguments."),
             channel="error",
             right_info="model",
+        )
+        return outcome
+
+    if (
+        mutation_args.target == "env"
+        and not mutation_args.dry_run
+        and (ctx.no_home or ctx.resolve_settings()._fast_agent_no_home)
+    ):
+        _add_reference_resolution_error(
+            outcome,
+            message=(
+                "Saving model references in the home is disabled with --no-home. "
+                "Use --dry-run to preview or --target project to update the project config."
+            ),
         )
         return outcome
 

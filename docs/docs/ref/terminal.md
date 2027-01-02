@@ -23,14 +23,79 @@ the View Mode forward. **Shift+F3** cycles backwards.
 Changes apply to this session only. Set [`tui.detail`](config_file.md#terminal-display-settings)
 to choose the starting mode. `/compact` still compacts conversation history.
 
-In long fullscreen sessions, Live initially shows the newest turns. Turns with
-many sandbox calls take more space, even in Clean. Click **Show earlier** at
-the top of the transcript or focus it and press **Enter** to load older turns.
+In fullscreen, Live shows the newest answers first, then fills in older
+turns above them. A page normally holds up to 40 turns or about 500 UI
+widgets. Switching views doesn't trade those turns for script previews.
+In Standard and Detailed, Live shows the newest script first and may leave
+older scripts folded. Expand a step to inspect recorded code and results
+without rerunning it. Folding it frees the display widgets.
+
+When you scroll back, Live holds your place and signals new activity. Press
+**End** or scroll to the bottom to catch up. To load another page, click
+**Show earlier** at the top of the transcript or focus it and press **Enter**.
 This only changes what Live displays, not the conversation sent to the model.
 
 **F4** opens the inspector.
-**F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
+**F5** opens the harness sheet. **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.
+On supported models, **F11** toggles [persistent reasoning](../models/providers/openai.md#persistent-reasoning)
+and restores your previous effort when pressed again. If your terminal captures
+**F11**, use **Ctrl+X** then **L**.
+
+### Inspect the harness
+
+Press **F5** (or **Ctrl+X** then **5**) in either Live view. Use **↑/↓** to
+select a row, **Tab** to change tabs, **?** to show or hide details, and
+**Esc** to close.
+
+- **Capabilities** shows the active agent’s tools. Press **Space** to toggle
+  subagents, harness tools or agent resource discovery independently. Changes
+  take effect for this agent without editing configuration files. You can
+  inspect settings during a turn, but wait for it to finish before changing tools.
+- **Skills** under **Capabilities** shows local skills loaded by the agent,
+  cached MCP skill counts and skill settings. Press **Enter** on this row or
+  **s** from either tab to open `/skills`. **Esc** returns to the harness.
+  Staging a skill instead adds it to the start of your draft and returns to the composer.
+- **MCP Config** lists attached and detached servers. Press **c** to connect
+  the selected server now without changing your draft. For OAuth, press **v**
+  to check for a saved login in the OS keyring. Only **Signed in** confirms
+  that the server accepted it. Press **a** to add an HTTP, npx or uvx
+  entry, or **e** to edit its description. A saved entry defaults to its
+  original **Project** or **Global** file. Choose **Session** for a temporary
+  override. **Connection** defaults to **Keep**; select **Replace** to enter
+  a new target.
+  To [keep a connection](../mcp/client-servers.md#save-an-ad-hoc-connection),
+  **Tab** to **Save to** and select **Project** or **Global**. **Auto-connect**
+  is off by default. **Enter** reviews a file change and **Enter** again writes it.
+  The optional **HTTP header** field accepts `${TOKEN}` for Bearer auth or
+  `X-API-Key: ${KEY}`. For npx and uvx, use **Environment**, e.g. `API_KEY=${KEY}`.
+  Files store the reference, not the value.
+  **Session** edits need only one **Enter** and never write a file.
+  Press **x** to remove a session entry or hide a file-backed one; **r** restores
+  the last hidden entry. Disconnect before changing an attached server’s target.
+
+In `/mcp`, **F5** or **Ctrl+X** then **5** opens
+[MCP Config](../mcp/client-servers.md#manage-server-entries-in-live) for the
+selected server. **Esc** returns to `/mcp` with updated connection status.
+When no server is connected, **Enter** on a saved entry prepares `/connect <name>`
+for review; **c** in `/mcp` opens a prompt for a different target.
+
+On a Herdr coordinator, `herdr_delegate` can take the place of `subagent`
+when you want an interactive worker you can follow up with. You can keep
+`subagent` available for short, self-contained tasks.
+
+### Choose or change a model
+
+Run `fast-agent go --model` before a chat, or use `/model switch`
+(**Ctrl+x** then **m**) to start a fresh conversation on a different model.
+In the [picker](../models/index.md#model-picker-and-defaults), type to search
+and press **Tab** to move between **Ready**, **My Models** and **Not ready**.
+**Alt+A** or **Ctrl+L** changes catalog scope. **F3** now tunes the highlighted
+model. Press **Esc** to clear a search, then **Esc** again to return.
+
+To change a shared name such as `$system.fast`, open
+[model references](../models/index.md#set-a-model-reference). For questions
+from an MCP server, see [form controls and URL consent](../mcp/elicitations.md).
 
 ### Mention a model without switching chats
 
@@ -135,11 +200,58 @@ cached listing can count as an operation without sending an HTTP request.
 For HTTP POST JSON, `resp` counts JSON-RPC replies, including errors. A dash
 means unavailable or unmeasured, for example on SSE streams.
 
+When an agent saves a [Python helper](../guides/ptc.md#inspecting-session-helpers),
+**F4 → 5** also shows its signature, revision and author model when known.
+Native helpers show total calls and the number of later cells that used the
+revision. Stored helpers show the key and checked reloads, not calls.
+Use `/helpers` to open the interactive helpers sheet (or jump there with
+`ctrl+o` from `/tools` when helpers exist), `/helpers list` for a transcript
+listing, `/helpers show <name>` for syntax-highlighted source, `/helpers log`
+for activity, and `/helpers diff <name>` to compare revisions. [Local resume](../guides/ptc.md#resuming-a-saved-helper)
+keeps the current native revisions and call counts, not earlier diffs or events.
+**Restored · source only** identifies a stored literal, not a callable helper.
+
 The Cost tab shows the active agent’s session total, including its workers
 and subagents. Turns appear newest first. When a turn finishes, its total
 includes the main agent, each named `hc` worker and in-process subagents
 grouped together. Indented rows break down that total; don't add them again.
 Workers that span turns contribute only their new calls to each turn.
+
+Resuming a session restores the saved breakdown. Older sessions and
+compacted histories may lack per-turn attribution. In that case, the
+**Worker totals** section shows worker and subagent usage for the whole
+session. Those costs are already included in the session total. If a worker
+ledger goes missing or shrinks, the total retains the costs already recorded
+on that worker’s turn receipts.
+
+For local `hc` workers, the row names the harness and worker, for example
+`fast-agent · review`, `Claude · tests` or `Codex · build`. In a saved Live
+session, fast-agent can also meter `claude` and `codex` launched directly
+by `hc` without wrappers or hooks. It matches Claude Code’s PID file or
+Codex’s open rollout file (`/proc` on Linux, system `lsof` on macOS), then
+reads usage records from that session’s local transcript. Only the worker
+identity and usage are saved with the parent, not the transcript.
+
+The agent running the turn owns the worker, even if you switch agents
+before the worker starts responding. `pending` means the worker is still
+busy and has no new calls to show. `unavailable` means a matched session
+didn't report readable usage.
+
+CLI metering is best effort:
+
+- Only the main Claude Code or Codex session is followed. Subagents that
+  these CLIs run in separate transcripts aren't included.
+- Overlapping launches of the same CLI session share one meter. If they
+  belong to different agents or parent sessions, fast-agent skips ambiguous
+  calls rather than guessing who made them.
+- A shared Codex daemon, disabled history, or a very short run can prevent
+  matching. Use `codex --no-daemon` for a dedicated local Codex process.
+- When Live exits or loses its Herdr connection, it tries one last read.
+  Saved usage survives a restart, but monitoring doesn't resume for workers
+  that were already running.
+
+Set `FAST_AGENT_DISABLE_NATIVE_USAGE=1` before starting fast-agent to
+disable this discovery.
 
 Pricing works offline without a plugin. Fast-agent uses positive costs
 reported by the provider or looks up rates in its bundled pricing catalog.
@@ -581,9 +693,16 @@ Interactive fast-agent sessions emit the
 [Program Status Protocol (OSC 7501)](https://www.superlogical.com/rex/docs/build/program-status)
 by default. Supporting terminals and managers, including herdr-core and the new
 Herdr app, can show when fast-agent is idle, working, or waiting for human input.
-The report includes a session title and a compact context/model and cost summary
-(or token counts when pricing is unavailable). Metadata changes retain the current
-state; exiting clears the report.
+The report includes a session title, context usage, model and the active agent's
+running cost. In saved sessions, each fast-agent worker updates its own cost
+as it makes model calls, even during its first turn. It uses the same pricing
+catalog as [F4 → Cost](#live-inference-and-cost). `≈` marks a list-price
+estimate, not a bill. If any call can't be priced, the report shows token
+counts instead of an incomplete total.
+
+A plugin can replace the cost line after a turn, for example with
+`$turn ($session)`. The next model call updates the running cost again.
+Metadata changes retain the current state; exiting clears the report.
 
 For example, when the live terminal waits for [MCP sign-in](../mcp/mcp-oauth.md),
 it reports `state=blocked:app=fast-agent:kind=auth`. Herdr can show **Needs you**
@@ -704,8 +823,8 @@ prompt cache warm while idle or check recent keep-warm requests.
 
 ### Typing ahead and messages sent while working
 
-While a turn is running, fast-agent holds terminal input instead of echoing it into
-the output. Submitted text is queued in arrival order, using the active prompt mode:
+In both Live modes, you can keep typing while a turn is running. Submitted text
+is queued in arrival order. The active prompt mode determines how you submit it.
 Enter submits and Ctrl+J inserts a newline in normal mode. In multiline mode
 (Ctrl+T), Ctrl+J submits and Enter inserts a newline. Shift+Enter, Alt+Enter
 (Option+Enter on Mac) and Ctrl+M insert a newline in either mode when the
@@ -719,7 +838,7 @@ finishing its answer. Consumed messages remain part of the current conversation
 turn and are not replayed into the next prompt.
 
 Shell commands (`!`, `!!`, `!!!`) wait until the turn ends and then run through the
-normal shell path. The dock marks their previews in red. Read-only slash commands
+normal shell path. Read-only slash commands
 such as `/usage` can run during the turn. Other deferred commands, resource or
 attachment mentions, and pasted image paths stay on the normal prompt path.
 Later messages cannot overtake deferred input. Text without the active submit key remains a draft. Messages
@@ -734,30 +853,25 @@ draft stays in the input line. hc messages are never held back as commands.
 multiline mode enabled, its message remains a draft. Multiline message content
 still works in normal mode through paste or Ctrl+J newlines followed by Enter.
 
-While a turn is running, an inline input dock stays visible at the bottom of the
-live streaming or progress display showing your active draft and queued message
-previews (while the OSC 7501 status message continues reporting the queued count).
-Standard editing keys work inside the dock, and pressing ++up++ on an empty draft
-pulls the last queued message back into the editor. Submitted input remaining at
-turn completion keeps the status working through the prompt handoff; an unfinished
-draft does not. Consumed messages appear before the next model response.
+The composer shows your draft and queued messages. Press ++up++ with an empty
+draft to edit the last queued message. The OSC 7501 status reports the queued
+count and stays busy while submitted input is waiting for the next turn.
+An unfinished draft does not keep the session busy. Consumed messages appear
+before the next model response.
 
 Press ++escape++ (or Ctrl+C) to cancel the current turn; `hc interrupt` sends
 Escape. Messages already queued are still sent after the cancellation. Forms such as
 elicitation receive input normally while they are open.
 
-This applies to interactive POSIX terminals. To keep the previous behavior, set:
-
-```bash
-export FAST_AGENT_DISABLE_TURN_INPUT=1
-```
+With `--quiet`, a dumb terminal, or piped input, fast-agent reads one line
+at a time between turns. Input waits for the current turn to finish.
 
 During a terminal's first 10 seconds, `hc 0.1.17` requires 800 ms of quiet output
 before sending, waiting at most 5 seconds per attempt. Continuous progress redraws
 can therefore cause “still starting: its output has not settled” even after the
 agent has accepted an earlier turn. This startup check happens before input reaches
 fast-agent and is bypassed once the terminal is 10 seconds old; it is not a
-restriction on established sessions. `--quiet` avoids this startup interaction.
+restriction on established sessions. `--quiet` skips the Live redraws.
 See [hc's startup check](https://github.com/herdrdev/herdr-core/blob/v0.1.17/crates/herdr-core/src/input.rs#L215-L246).
 
 The opt-in real-terminal regression suite covers this separately from input queueing:
@@ -775,7 +889,7 @@ fast-agent does not take its first message as a positional argument
 send the task once it reports `idle`:
 
 ```bash
-hc run --bg --name helper fast-agent
+hc run --bg --name helper -- fast-agent go
 hc wait helper
 hc send helper "Review src/x.py and report with hc send $HC_TERMINAL_ID"
 ```
@@ -795,66 +909,6 @@ Review the requested files. Read-only.
 
 `hc run` starts programs with herdr-core's environment, not your shell's: use an
 absolute path to run a development or virtual-environment build.
-
-## Classic prompt (`--tui`)
-
-### Agent and model feature toggles
-
-Use the function keys in the prompt to cycle agent and model runtime features:
-
-| Key    | Action                                               |
-| ------ | ---------------------------------------------------- |
-| ++f5++ | Cycle Standard → Delegate → Orchestrate → Harness-only |
-| ++f6++ | Cycle reasoning effort                               |
-| ++f7++ | Cycle text verbosity                                 |
-| ++f8++ | Toggle or cycle web search                           |
-| ++f9++ | Toggle or cycle web fetch                            |
-
-Delegate enables the built-in subagent tool. Orchestrate also enables the
-parent agent's harness tools for allow-listed commands and resources.
-Harness-only keeps those harness tools enabled without subagent delegation. The
-toolbar shows these capabilities as `↳⌘`, with active capabilities highlighted.
-Agent modes apply only to compatible agents and cannot override an explicit
-subagent disable. Model toggles apply when the selected model/provider supports
-the feature. Web search, web fetch, and the agent capability mode are saved in
-the session checkpoint and restored on resume.
-
-### Status bar
-
-Run `/help status` in the interactive prompt for this legend. The bar reads from
-left to right:
-
-```text
-status bar
-├─ Agent
-│  └─ <name>  active agent
-├─ Activity
-│  ├─ ↻  managed shell processes: dim idle, yellow active, red near the limit
-│  ├─ ↳  subagent delegation: green enabled, dim disabled
-│  └─ ⌘  harness tools: green enabled, dim disabled
-├─ Model
-│  ├─ T V D  text, vision, and document support
-│  │  └─ green supported; reversed white unsupported; red related content error
-│  ├─ ▲ / ▲1…▲9 / ▲+  no draft attachments / count / ten or more
-│  │  └─ green usable; red missing, unknown, or unsupported
-│  ├─ ⣀…⣿ (paired: ⢀…⢸ ⡀…⡇)  reasoning, then verbosity gauges
-│  │  └─ fuller and green → yellow → red mean higher; dim inactive; blue auto
-│  ├─ ∞<model>  plan (OAuth login/monthly token plan)
-│  ├─ ▼<model>  overlay
-│  ├─ »  service tier: dim standard, blue flex, red fast
-│  ├─ ⊕  web search: green enabled, dim disabled
-│  └─ ⇣  web fetch: green enabled, dim disabled
-├─ Context
-│  └─ <percent> used, or a zero-padded turn count when usage is unavailable
-├─ Mode
-│  └─ NRM normal input; MLT multiline input
-└─ Right side
-   ├─ <working directory> / fast-agent <version>
-   ├─ ◀  notifications, sampling, elicitation, warnings, or tool updates
-   └─ transient copy notice
-```
-
-Unsupported controls are omitted.
 
 ## Colours, Markdown streaming and scrollback
 
@@ -902,9 +956,11 @@ Save a modified copy and point `logger.theme_file` at it to override these style
 
 ## Changing settings
 
-Use `fast-agent config` to configure your preferences:
+Open a settings form from the shell. **Tab** moves between fields. Check the
+description below the list, then press **Ctrl+S** to save or **Esc** to cancel.
+[Standalone form controls](../mcp/elicitations.md#form-controls) also apply.
 
-- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live display and View Mode under `tui` in `fast-agent.yaml`.
+- `fast-agent config display` edits `logger` settings for console display, Markdown rendering, streaming, and prompt marks. Set the Live display and View Mode under [`tui`](config_file.md#terminal-display-settings) in `fast-agent.yaml`.
 - `fast-agent config shell` edits shell execution and file preview settings.
 
 !!! tip "Environment variables"

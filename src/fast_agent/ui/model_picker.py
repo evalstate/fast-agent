@@ -1,788 +1,411 @@
+"""Model selection before chat and for standalone setup commands."""
+
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import replace
+from datetime import UTC, datetime
+from functools import partial
+from typing import TYPE_CHECKING, Literal
 
-from prompt_toolkit.application import Application
-from prompt_toolkit.data_structures import Point
-from prompt_toolkit.filters import Condition
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, VSplit, Window
-from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.layout.dimension import Dimension
-from prompt_toolkit.layout.margins import ScrollbarMargin
-from prompt_toolkit.utils import get_cwidth
-from prompt_toolkit.widgets import Frame
-
-if TYPE_CHECKING:
-    from collections.abc import Coroutine
-    from pathlib import Path
-
-    from prompt_toolkit.formatted_text import StyleAndTextTuples
+from rich.cells import cell_len
+from rich.text import Text
 
 from fast_agent.core.keyring_utils import maybe_print_keyring_access_notice
 from fast_agent.llm.provider_types import Provider
+from fast_agent.ui.live.model_picker_sheet import ModelPickerSheet
+from fast_agent.ui.live.sheet_host import (
+    FilterListNav,
+    InputEvent,
+    KeyEvent,
+    ListItem,
+    ListSheet,
+    SheetStep,
+    compact_viewport,
+)
+from fast_agent.ui.live.styles import resolve_style, sanitize_display_text
 from fast_agent.ui.model_picker_common import (
-    GENERIC_CUSTOM_MODEL_SENTINEL,
-    LLAMACPP_PROVIDER_KEY,
-    REFER_TO_DOCS_PROVIDERS,
-    VERTEX_DOCTOR_COMMANDS,
-    ModelAvailability,
-    ModelOption,
-    ModelSource,
-    ProviderActivation,
-    ProviderOption,
-    build_snapshot,
-    find_provider,
-    model_identity,
-    model_options_for_option,
-    model_options_for_provider,
-    provider_activation_action,
-    provider_option_count_label,
+    ProviderCredentialSummary,
+    oauth_credential_summary,
+    preflight_copilot_auth,
 )
 from fast_agent.ui.model_picker_state import (
+    READY_TAB_KEY,
+    ModelPickerController,
     ModelPickerResult,
-    ProviderAvailability,
-    is_generic_custom_model,
-    is_llamacpp_import_model,
+    StartupSession,
 )
-from fast_agent.ui.picker_theme import build_picker_style
-from fast_agent.ui.single_list_picker_layout import picker_terminal_size, truncate_picker_text
-from fast_agent.utils.text import strip_to_none
+from fast_agent.ui.model_recents import load_recents
+from fast_agent.ui.sheet_hints import PRIO_ACTION, action_hint, enter_hint, esc_hint
+from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame
+from fast_agent.utils.async_utils import run_in_daemon_thread
+from fast_agent.utils.time import format_duration
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+    from pathlib import Path
+
+    from fast_agent.commands.context import ModelReferenceSelection
 
 
-@dataclass(frozen=True)
-class ModelAvailabilityDisplay:
-    availability: ModelAvailability
-    marker: str
+type StartupChoice = ModelPickerResult | StartupSession | None
 
 
-@dataclass
-class PickerState:
-    provider_index: int
-    model_index: int
-    source: ModelSource
+def session_age(session: StartupSession) -> str:
+    seconds = (datetime.now(UTC) - session.last_activity).total_seconds()
+    return "just now" if seconds < 60 else f"{format_duration(seconds).split()[0]} ago"
 
 
-PROVIDER_DISPLAY_NAME_OVERRIDES = {
-    "responses": "OpenAI",
-    "openai": "OpenAI (Legacy)",
-    "codexresponses": "Codex (Plan)",
-    "generic": "Generic (ollama)",
-    "fast-agent": "fast-agent",
-}
+def resume_line(session: StartupSession, cols: int, *, focused: bool) -> Text:
+    line = Text("  ")
+    line.append("❯" if focused else "↑", style=resolve_style("role.peer_strong"))
+    line.append(" Resume previous  ", style=resolve_style("strong"))
+    separator = " · "
+    age = session_age(session)
+    model = Text((session.model_spec or "").partition("?")[0])
+
+    # Reserve space for a readable title and age; abbreviate long model specs.
+    budget = cols - line.cell_len
+    trail = separator + age if budget >= 8 + cell_len(separator + age) else ""
+    model.truncate(max(0, budget - 12 - cell_len(trail + separator)), overflow="ellipsis")
+    if model.plain:
+        trail = separator + model.plain + trail
+    title = Text(sanitize_display_text(session.title, preserve_newlines=False))
+    title.truncate(max(0, budget - cell_len(trail)), overflow="ellipsis")
+    line.append_text(title)
+    line.append(trail, style=resolve_style("muted"))
+    if focused:
+        line = Text(line.plain, style=resolve_style("row.cursor"))
+    line.apply_meta({"resume": True})
+    return line
 
 
-_MODEL_AVAILABILITY_MARKERS: dict[ModelAvailability, str] = {
-    "active": "✓",
-    "attention": "○",
-    "inactive": "✗",
-}
+class _AllSessions(ListSheet[StartupSession]):
+    def __init__(self) -> None:
+        super().__init__(
+            "Resume session", (), enter_verb="resume", esc_step="back", navigation=FilterListNav()
+        )
+        self.loading = True
+
+    async def load(self, read: Callable[[], tuple[StartupSession, ...]]) -> None:
+        sessions = await run_in_daemon_thread(read, name="picker-sessions")
+        self.set_items(
+            [
+                ListItem(
+                    key=session.session_id,
+                    label=session.title,
+                    meta=session.model_spec or "",
+                    trail=session_age(session),
+                    search_blob=f"{session.session_id} {session.resume_label}",
+                    value=session,
+                )
+                for session in sessions
+            ]
+        )
+        self.loading = False
+
+    def frame(self, *, compact: bool = False) -> SheetFrame:
+        frame = super().frame()
+        empty = "Loading sessions…" if self.loading else "No resumable sessions found."
+        selected = self._filtered[frame.cursor].value if frame.rows else None
+        return replace(
+            frame,
+            summary=f"{frame.summary} sessions" if frame.query else "All sessions",
+            echo=f"--resume {selected.resume_label}" if selected is not None else None,
+            query_placeholder="title, model or ID…" if not compact else "search…",
+            empty_message="No matching sessions." if frame.query and not self.loading else empty,
+            fit_rows=True,
+            compact_controls=compact,
+            hints=frame.hints if frame.rows or frame.query else (esc_hint("back"),),
+        )
 
 
-def _model_availability_display(
-    model: ModelOption,
-    *,
-    provider_available: bool,
-) -> ModelAvailabilityDisplay:
-    if model.activation_action is not None:
-        availability: ModelAvailability = "attention"
-    elif provider_available:
-        availability = "active"
-    else:
-        availability = "inactive"
-    return ModelAvailabilityDisplay(
-        availability=availability,
-        marker=_MODEL_AVAILABILITY_MARKERS[availability],
-    )
-
-
-class _SplitListPicker:
-    LIST_VISIBLE_ROWS = 15
+class StandaloneModelPicker:
+    """Host-independent picker. Only startup adds resume above the unfiltered model list."""
 
     def __init__(
         self,
+        controller: ModelPickerController,
         *,
-        config_path: Path | None,
-        config_payload: dict[str, object] | None = None,
-        start_path: Path | None = None,
-        initial_provider: str | None = None,
-        initial_model_spec: str | None = None,
-        copilot_authenticated: bool = False,
+        purpose: Literal["start", "setup"] = "start",
+        reference: ModelReferenceSelection | None = None,
+        load_session: Callable[[], StartupSession | None] | None = None,
+        load_sessions: Callable[[], tuple[StartupSession, ...]] | None = None,
+        header: bool = False,
     ) -> None:
-        self._config_path = config_path
-        self._start_path = start_path
-        self._copilot_preflight: asyncio.Task[bool] | None = None
-        self.snapshot = build_snapshot(
-            config_path,
-            config_payload=config_payload,
-            start_path=start_path,
-            copilot_authenticated=copilot_authenticated,
+        self.models = ModelPickerSheet(
+            controller,
+            startup=purpose == "start",
+            reference=reference,
+            copilot_preflight=preflight_copilot_auth,
         )
-        if not self.snapshot.providers:
-            raise ValueError("No providers found in model catalog.")
-        self._initial_provider_name = initial_provider
-        self._initial_model_spec = strip_to_none(initial_model_spec)
-
-        self.state = PickerState(
-            provider_index=self._initial_provider_index(),
-            model_index=0,
-            source="curated",
+        self._load_session = load_session
+        self._header = header
+        self._finish: Callable[[StartupChoice], None]
+        self._redraw: Callable[[], None]
+        self._load_sessions = load_sessions
+        self._all_sessions: _AllSessions | None = None
+        self._compact = False
+        self._cols, self._rows = 100, 24
+        self.session: StartupSession | None = None
+        self.pending_choice: ModelPickerResult | None = None
+        # If only the built-in fallback is available on first paint, prefer
+        # a newly discovered account until the user starts navigating.
+        self.prefer_account = (
+            purpose == "start"
+            and controller.current_model_spec is None
+            and self.highlighted_provider == Provider.FAST_AGENT.config_name
         )
-
-        self.provider_control = FormattedTextControl(
-            self._render_provider_panel,
-            focusable=True,
-            show_cursor=False,
-            get_cursor_position=self._provider_cursor_position,
-        )
-        self.model_control = FormattedTextControl(
-            self._render_model_panel,
-            focusable=True,
-            show_cursor=False,
-            get_cursor_position=self._model_cursor_position,
-        )
-        self.status_control = FormattedTextControl(self._render_status_bar)
-
-        self.provider_window = Window(
-            self.provider_control,
-            wrap_lines=False,
-            height=self._list_height,
-            dont_extend_height=True,
-            ignore_content_width=True,
-            always_hide_cursor=True,
-            right_margins=[ScrollbarMargin(display_arrows=False)],
-        )
-
-        self.model_window = Window(
-            self.model_control,
-            wrap_lines=False,
-            height=self._list_height,
-            dont_extend_height=True,
-            ignore_content_width=True,
-            always_hide_cursor=True,
-            right_margins=[ScrollbarMargin(display_arrows=False)],
-        )
-
-        wide = Condition(lambda: not self._is_narrow())
-        models_focused = Condition(self._models_focused)
-        picker_columns = VSplit(
-            [
-                ConditionalContainer(
-                    Frame(
-                        self.provider_window, title="Providers", width=self._provider_frame_width
-                    ),
-                    wide | ~models_focused,
-                ),
-                ConditionalContainer(Window(width=1), wide),
-                ConditionalContainer(
-                    Frame(self.model_window, title=self._model_frame_title),
-                    wide | models_focused,
-                ),
-            ]
-        )
-
-        body = HSplit(
-            [
-                picker_columns,
-                Window(height=Dimension(preferred=1, max=1), char="─", style="class:muted"),
-                Window(self.status_control, height=Dimension(preferred=2, max=2)),
-            ]
-        )
-
-        self.app = Application(
-            layout=Layout(body, focused_element=self.provider_window),
-            key_bindings=self._create_key_bindings(),
-            style=build_picker_style(),
-            full_screen=False,
-            mouse_support=False,
-            erase_when_done=True,
-        )
-
-        self._apply_initial_model_selection()
+        self.resume_focused = False
 
     @property
-    def current_provider(self) -> ProviderOption:
-        return self.snapshot.providers[self.state.provider_index]
-
-    def _provider_is_available(self, option: ProviderOption) -> bool:
-        return self._provider_availability(option).available
-
-    def _provider_requires_docs_only(self) -> bool:
-        provider = self.current_provider.provider
-        return provider in REFER_TO_DOCS_PROVIDERS if provider is not None else False
-
-    def _provider_activation_action(
-        self,
-        option: ProviderOption | None = None,
-    ) -> ProviderActivation | None:
-        provider_option = option or self.current_provider
-        if provider_option.provider is None:
-            return None
-        return provider_activation_action(self.snapshot, provider_option.provider)
+    def highlighted_provider(self) -> str | None:
+        row = self.models.controller.selected_row()
+        return row.provider_key if row is not None else None
 
     @property
-    def current_models(self) -> list[ModelOption]:
-        provider = self.current_provider.provider
-        if provider is not None:
-            return model_options_for_provider(
-                self.snapshot,
-                provider,
-                source=self.state.source,
-            )
-        return model_options_for_option(
-            self.current_provider,
-            source=self.state.source,
-        )
-
-    def _selected_model(self) -> ModelOption | None:
-        models = self.current_models
-        if not models:
-            return None
-        self._clamp_model_index()
-        return models[self.state.model_index]
-
-    def _model_cursor_position(self) -> Point | None:
-        models = self.current_models
-        if not models:
-            return None
-        self._clamp_model_index()
-        return Point(x=0, y=self.state.model_index)
-
-    def _provider_cursor_position(self) -> Point | None:
-        return Point(x=0, y=self.state.provider_index)
-
-    def _providers_focused(self) -> bool:
-        return self.app.layout.has_focus(self.provider_window)
-
-    def _models_focused(self) -> bool:
-        return self.app.layout.has_focus(self.model_window)
-
-    def _focused_panel_name(self) -> str:
-        return "models" if self._models_focused() else "providers"
-
-    def _focus_providers(self) -> None:
-        self.app.layout.focus(self.provider_window)
-
-    def _focus_models(self) -> None:
-        self.app.layout.focus(self.model_window)
-
-    def _terminal_cols(self) -> int:
-        return picker_terminal_size().columns
-
-    def _terminal_rows(self) -> int:
-        return picker_terminal_size().rows
-
-    def _is_narrow(self) -> bool:
-        return self._terminal_cols() < 72
-
-    def _list_height(self) -> Dimension:
-        # Two frame borders, the separator, and two footer lines.
-        rows = min(self.LIST_VISIBLE_ROWS, max(1, self._terminal_rows() - 5))
-        return Dimension(preferred=rows, max=rows)
-
-    def _provider_width(self) -> int:
-        cols = self._terminal_cols()
-        return cols if self._is_narrow() else max(30, min(42, cols // 3))
-
-    def _provider_frame_width(self) -> Dimension:
-        return Dimension() if self._is_narrow() else Dimension.exact(self._provider_width())
-
-    def _model_frame_title(self) -> str:
-        if not self._is_narrow():
-            return "Models"
-        name = self._provider_display_name_for_option(self.current_provider)
-        return truncate_picker_text(f"Models — {name}", self._terminal_cols() - 6)
-
-    def _initial_provider_index(self) -> int:
-        if self._initial_provider_name:
-            for index, option in enumerate(self.snapshot.providers):
-                if option.option_key == self._initial_provider_name:
-                    return index
-        for index, option in enumerate(self.snapshot.providers):
-            if option.active:
-                return index
-        return 0
-
-    def _apply_initial_model_selection(self) -> None:
-        if not self._initial_model_spec:
-            return
-
-        provider_option = find_provider(
-            self.snapshot,
-            self.current_provider.option_key,
-        )
-        for source in ("curated", "all"):
-            if provider_option.provider is None:
-                models = model_options_for_option(provider_option, source=source)
-            else:
-                models = model_options_for_provider(
-                    self.snapshot,
-                    provider_option.provider,
-                    source=source,
-                )
-            match_index = _find_initial_model_index(models, self._initial_model_spec)
-            if match_index is None:
-                continue
-            self.state.source = source
-            self.state.model_index = match_index
-            self._focus_models()
-            return
-
-    def _clamp_model_index(self) -> None:
-        model_count = len(self.current_models)
-        if model_count == 0:
-            self.state.model_index = 0
-            return
-        if self.state.model_index >= model_count:
-            self.state.model_index = model_count - 1
-
-    def _move_provider(self, delta: int) -> None:
-        count = len(self.snapshot.providers)
-        self.state.provider_index = (self.state.provider_index + delta) % count
-        self.state.model_index = 0
-
-    def _move_model(self, delta: int) -> None:
-        models = self.current_models
-        if not models:
-            self.state.model_index = 0
-            return
-        self.state.model_index = (self.state.model_index + delta) % len(models)
-
-    def _toggle_source(self) -> None:
-        self.state.source = "all" if self.state.source == "curated" else "curated"
-        self.state.model_index = 0
-
-    def _row_style(
-        self,
-        *,
-        selected: bool,
-        availability: ModelAvailability,
-    ) -> str:
-        parts: list[str] = []
-        if selected:
-            parts.append("class:selected")
-        parts.append(f"class:{availability}")
-        return " ".join(parts)
-
-    def _provider_availability_label(self, option: ProviderOption) -> str:
-        return self._provider_availability(option).label
-
-    def _provider_availability_style(
-        self,
-        option: ProviderOption,
-    ) -> ModelAvailability:
-        return self._provider_availability(option).style
-
-    def _provider_availability(self, option: ProviderOption) -> ProviderAvailability:
-        if option.option_key == LLAMACPP_PROVIDER_KEY:
-            return ProviderAvailability("available", "active", True)
-        if option.overlay_group and not option.curated_entries:
-            return ProviderAvailability("none yet", "inactive", False)
-        if option.active:
-            label = option.credential_label or "available"
-            return ProviderAvailability(label, "active", True)
-        if option.disabled_reason is not None:
-            return ProviderAvailability("disabled", "attention", False)
-        if self._provider_activation_action(option) is not None:
-            return ProviderAvailability("auth on select", "attention", False)
-        return ProviderAvailability("not configured", "inactive", False)
-
-    @staticmethod
-    def _provider_display_name(config_name: str, default_name: str) -> str:
-        return PROVIDER_DISPLAY_NAME_OVERRIDES.get(config_name, default_name)
-
-    @classmethod
-    def _provider_display_name_for_option(cls, option: ProviderOption) -> str:
-        if option.display_name is not None:
-            return option.display_name
-        provider = option.provider
-        if provider is None:
-            raise ValueError("Provider option requires display_name when provider is unset")
-        return cls._provider_display_name(
-            provider.config_name,
-            provider.display_name,
-        )
-
-    def _model_panel_width(self) -> int:
-        cols = self._terminal_cols()
-        frame_width = cols if self._is_narrow() else cols - self._provider_width() - 1
-        return max(0, frame_width - 3)  # Frame borders and scrollbar.
-
-    @staticmethod
-    def _tabulate_model_label(label: str, *, panel_width: int) -> str:
-        if " → " not in label or panel_width < 12:
-            return truncate_picker_text(label, panel_width)
-
-        left, right = label.split(" → ", 1)
-        name_width = min(22, panel_width // 3)
-        detail_width = panel_width - name_width - 2
-        name = truncate_picker_text(left.strip(), name_width)
+    def browsing(self) -> bool:
         return (
-            f"{name}{' ' * (name_width - get_cwidth(name))}  "
-            f"{truncate_picker_text(right.strip(), detail_width)}"
+            self._all_sessions is None
+            and self.models.mode == "browse"
+            and not self.models.controller.exact_entry
+            and not self.models.inspecting
         )
 
-    def _render_provider_panel(self) -> StyleAndTextTuples:
-        fragments: StyleAndTextTuples = []
-        width = self._provider_width() - 5  # Frame, scrollbar, and cursor.
-        for index, option in enumerate(self.snapshot.providers):
-            selected = index == self.state.provider_index
-            cursor = "❯ " if self._providers_focused() and selected else "  "
-            line_style = self._row_style(
-                selected=selected,
-                availability=self._provider_availability_style(option),
-            )
-            availability = self._provider_availability_label(option)
-            provider_name = self._provider_display_name_for_option(option)
-            count_label = provider_option_count_label(option)
-            details = f"[{availability}] ({count_label})"
-            name_width = min(16, max(width // 2, width - get_cwidth(details) - 1))
-            name = truncate_picker_text(provider_name, name_width)
-            padding = " " * max(1, name_width - get_cwidth(name) + 1)
-            text = truncate_picker_text(f"{name}{padding}{details}", width)
-            fragments.append((line_style, f"{cursor}{text}\n"))
-        return fragments
+    @property
+    def show_sessions_in_header(self) -> bool:
+        return (
+            self._header
+            and self._cols >= 76
+            and self._rows >= 16
+            and self._load_sessions is not None
+            and self.browsing
+            and self.previous_session is None
+        )
 
-    def _render_model_panel(self) -> StyleAndTextTuples:
-        fragments: StyleAndTextTuples = []
-        models = self.current_models
-        self._clamp_model_index()
+    @property
+    def previous_session(self) -> StartupSession | None:
+        """Keep resume separate from the catalog and unavailable in filtered views."""
+        if not self.browsing:
+            return None
+        controller = self.models.controller
+        if controller.active_tab.key != READY_TAB_KEY or controller.query:
+            return None
+        return self.session
 
-        provider_available = self._provider_is_available(self.current_provider)
-        panel_width = self._model_panel_width()
-        if not models:
-            empty_message = (
-                "  No local overlays found."
-                if self.current_provider.overlay_group
-                else "  No models in this scope."
-            )
-            fragments.append(
-                ("class:muted", truncate_picker_text(empty_message, panel_width) + "\n")
-            )
-            return fragments
+    def initial_effect(self) -> Callable[[], Awaitable[None]] | None:
+        return self._prepare
 
-        for index, model in enumerate(models):
-            selected = index == self.state.model_index
-            cursor = "❯ " if self._models_focused() and selected else "  "
-            availability_display = _model_availability_display(
-                model,
-                provider_available=provider_available,
-            )
-            line_style = self._row_style(
-                selected=selected,
-                availability=availability_display.availability,
-            )
-            fragments.append(
-                (
-                    line_style,
-                    (
-                        f"{cursor}{availability_display.marker} "
-                        f"{self._tabulate_model_label(model.label, panel_width=panel_width - 4)}\n"
-                    ),
+    async def _prepare(self) -> None:
+        """Check availability alongside the first paint. The sheet host owns cancellation."""
+        checks = []
+        if self._load_session is not None:
+            checks.append(self._find_session(self._load_session))
+        providers = self.models.controller.snapshot.providers
+        if any(p.oauth_pending for p in providers):
+            checks.append(self._check_oauth())
+        if probe := self.models.initial_effect():
+            checks.append(probe())
+        if checks:
+            await asyncio.gather(*checks)
+
+    def set_redraw_callback(self, redraw: Callable[[], None]) -> None:
+        self._redraw = redraw
+        self.models.set_redraw_callback(redraw)
+
+    def set_finish_callback(self, finish: Callable[[StartupChoice], None]) -> None:
+        self._finish = finish
+        self.models.set_finish_callback(finish)
+
+    def set_viewport(self, cols: int, rows: int) -> None:
+        self._cols, self._rows = cols, rows
+        self._compact = compact_viewport(cols, rows)
+        self.models.set_viewport(cols, rows)
+
+    def frame(self) -> SheetFrame:
+        if self._all_sessions is not None:
+            return self._all_sessions.frame(compact=self._compact)
+        frame = self.models.frame()
+        if self._header and self.browsing:
+            frame = replace(frame, title="Models")
+        if self.pending_choice is not None:
+            return replace(frame, status="Waiting for credentials… · esc cancel")
+        actions = []
+        session = self.previous_session
+        if session is not None:
+            actions.append(action_hint("ctrl+r", "resume", priority=PRIO_ACTION))
+            if not self._header:
+                line = resume_line(session, self._cols - 1, focused=self.resume_focused)
+                frame = replace(frame, prompt=line.plain.lstrip())
+        if self.browsing and self._load_sessions is not None and not self.show_sessions_in_header:
+            actions.append(
+                action_hint(
+                    "ctrl+o", "sessions" if self._compact else "all sessions", priority=PRIO_ACTION
                 )
             )
-
-        return fragments
-
-    def _render_status_bar(self) -> StyleAndTextTuples:
-        provider = self.current_provider
-        provider_name = self._provider_display_name_for_option(provider)
-        scope = "curated" if self.state.source == "curated" else "all catalog"
-        status = self._provider_availability_label(provider)
-        warning = ""
-        if self._provider_requires_docs_only():
-            warning = " · see docs"
-        elif provider.disabled_reason is not None:
-            warning = f" · {provider.disabled_reason}"
-        elif self._provider_activation_action(provider) is not None:
-            warning = " · press Enter to authenticate"
-
-        models = self.current_models
-        model_count = len(models)
-        model_position = self.state.model_index + 1 if model_count > 0 else 0
-
-        doctor_command = VERTEX_DOCTOR_COMMANDS.get(provider.option_key)
-        vertex_hint = (
-            f"{doctor_command} · {provider.disabled_reason or status}"
-            if doctor_command and not provider.active
-            else None
-        )
-        if provider.provider is Provider.ANTHROPIC_VERTEX and provider.active:
-            status = "ADC found · model access not checked"
-
-        if self._is_narrow():
-            width = self._terminal_cols()
-            if self._models_focused():
-                status_line = (
-                    f"{scope.capitalize()} · {model_position}/{model_count} · {status}{warning}"
-                )
-                action = "auth" if self._provider_activation_action(provider) else "pick"
-                keys = f"↑↓ Enter {action} ← back c scope q"
-            else:
-                status_line = f"{scope.capitalize()} · {model_count} models · {status}"
-                keys = "↑↓ Enter/→ models c scope q"
-            return [
-                ("class:focus", truncate_picker_text(vertex_hint or status_line, width) + "\n"),
-                ("class:muted", truncate_picker_text(keys, width)),
-            ]
-
-        status_line = vertex_hint or (
-            f"Provider: {provider_name} ({status}) | "
-            f"Scope: {scope} | Focus: {self._focused_panel_name()} | "
-            f"Model: {model_position}/{model_count}{warning}"
-        )
-        return [
-            ("class:focus", status_line + "\n"),
-            (
-                "class:muted",
-                (
-                    "Keys: ←/→ focus · ↑/↓ move · Tab swap · c scope · "
-                    "Enter select/authenticate · q quit"
+        if session is None or not self.resume_focused:
+            if self._header and session is not None and frame.cursor == 0 and not frame.query:
+                frame = replace(frame, query_placeholder="↑ resume  ·  " + frame.query_placeholder)
+            if actions:
+                if frame.compact_controls:
+                    return replace(frame, compact_actions=(*actions, *frame.compact_actions))
+                return replace(frame, hints=(*frame.hints, *actions))
+            return frame
+        detail = SheetDetail(
+            title="Resume session",
+            lines=[
+                Text(session.title),
+                Text(
+                    f"{session.model_spec or 'Original model'} · {session_age(session)}",
+                    style=resolve_style("muted"),
                 ),
+            ],
+        )
+        return replace(
+            frame,
+            cursor=-1,
+            compact_actions=tuple(actions) if frame.compact_controls else (),
+            preview=detail.lines if self.models.show_detail else (),
+            detail=None,
+            echo=f"--resume {session.resume_label}",
+            hints=(
+                (esc_hint("back"), action_hint("↓", "models"), enter_hint("resume"))
+                if frame.compact_controls
+                else (enter_hint("resume"), action_hint("↓", "models"), esc_hint("back"), *actions)
             ),
-        ]
-
-    def _create_key_bindings(self) -> KeyBindings:
-        kb = KeyBindings()
-
-        @kb.add("left")
-        def _left(event) -> None:
-            self._left(event)
-
-        @kb.add("right")
-        def _right(event) -> None:
-            self._right(event)
-
-        @kb.add("tab")
-        @kb.add("s-tab")
-        def _tab(event) -> None:
-            self._tab(event)
-
-        @kb.add("up")
-        def _up(event) -> None:
-            self._up(event)
-
-        @kb.add("down")
-        def _down(event) -> None:
-            self._down(event)
-
-        @kb.add("c")
-        def _toggle_scope(event) -> None:
-            self._toggle_scope(event)
-
-        @kb.add("enter")
-        def _accept(event) -> None:
-            self._accept(event)
-
-        @kb.add("backspace")
-        def _backspace(event) -> None:
-            if self._is_narrow() and self._models_focused():
-                self._left(event)
-
-        @kb.add("escape")
-        def _escape(event) -> None:
-            if self._is_narrow() and self._models_focused():
-                self._left(event)
-            else:
-                self._quit(event)
-
-        @kb.add("q")
-        @kb.add("c-c")
-        def _quit(event) -> None:
-            self._quit(event)
-
-        return kb
-
-    def _left(self, event) -> None:
-        self._focus_providers()
-        event.app.invalidate()
-
-    def _right(self, event) -> None:
-        self._focus_models()
-        event.app.invalidate()
-
-    def _tab(self, event) -> None:
-        if self._models_focused():
-            self._left(event)
-        else:
-            self._right(event)
-
-    def _up(self, event) -> None:
-        if event.app.layout.has_focus(self.provider_window):
-            self._move_provider(-1)
-        else:
-            self._move_model(-1)
-        event.app.invalidate()
-
-    def _down(self, event) -> None:
-        if event.app.layout.has_focus(self.provider_window):
-            self._move_provider(1)
-        else:
-            self._move_model(1)
-        event.app.invalidate()
-
-    def _toggle_scope(self, event) -> None:
-        self._toggle_source()
-        event.app.invalidate()
-
-    def _accept(self, event) -> None:
-        if self._is_narrow() and self._providers_focused():
-            self._right(event)
-            return
-        result = self._selected_result()
-        if result is not None:
-            event.app.exit(result=result)
-
-    def _quit(self, event) -> None:
-        event.app.exit(result=None)
-
-    def _selected_result(self) -> ModelPickerResult | None:
-        selected_model = self._selected_model()
-        if selected_model is None:
-            return None
-
-        provider = self.current_provider
-        selected_value = self._selected_model_value(provider, selected_model)
-
-        if selected_model.activation_action is not None:
-            return self._picker_result(
-                provider,
-                selected_model=selected_value,
-                resolved_model=None,
-                refer_to_docs=False,
-                activation_action=selected_model.activation_action,
-            )
-        if self._is_generic_custom_model(provider, selected_model):
-            return self._picker_result(
-                provider,
-                selected_model=selected_value,
-                resolved_model=None,
-                refer_to_docs=False,
-            )
-        if self._is_llamacpp_import_model(provider, selected_model):
-            return self._picker_result(
-                provider,
-                selected_model=selected_model.spec,
-                resolved_model=None,
-                refer_to_docs=False,
-            )
-        if self._provider_requires_docs_only():
-            return self._picker_result(
-                provider,
-                selected_model=None,
-                resolved_model=None,
-                refer_to_docs=True,
-            )
-        return self._picker_result(
-            provider,
-            selected_model=selected_value,
-            resolved_model=selected_value,
-            refer_to_docs=False,
         )
 
-    def _picker_result(
-        self,
-        provider: ProviderOption,
-        *,
-        selected_model: str | None,
-        resolved_model: str | None,
-        refer_to_docs: bool,
-        activation_action: ProviderActivation | None = None,
-    ) -> ModelPickerResult:
-        return ModelPickerResult(
-            provider=provider.option_key,
-            provider_available=self._provider_is_available(provider),
-            selected_model=selected_model,
-            resolved_model=resolved_model,
-            source=self.state.source,
-            refer_to_docs=refer_to_docs,
-            activation_action=activation_action,
+    def handle(self, event: InputEvent) -> SheetStep[StartupChoice] | None:
+        # Navigation cancels a queued Enter. Never launch a sign-in flow just
+        # because the keyring hasn't replied yet.
+        self.prefer_account = False
+        if self.pending_choice and isinstance(event, KeyEvent) and event.name == "escape":
+            self.pending_choice = None
+            return SheetStep()
+        self.pending_choice = None
+        step = self._handle(event)
+        if step and isinstance(step.result, ModelPickerResult) and step.result.activation_action:
+            row = self.models.controller.selected_row()
+            if row is not None and row.credential_pending:
+                self.pending_choice = step.result
+                return SheetStep()
+        return step
+
+    def _handle(self, event: InputEvent) -> SheetStep[StartupChoice] | None:
+        key = event.name if isinstance(event, KeyEvent) else None
+        if self._all_sessions is not None:
+            step = self._all_sessions.handle(event)
+            if key == "ctrl_o" or (key == "escape" and step and step.done):
+                self._all_sessions = None
+                return SheetStep()
+            return step
+        if self.browsing and key == "ctrl_o" and self._load_sessions is not None:
+            self._all_sessions = chooser = _AllSessions()
+            return SheetStep(effect=partial(chooser.load, self._load_sessions))
+
+        session = self.previous_session
+        if session is None:
+            self.resume_focused = False
+            return self.models.handle(event)
+        if key == "ctrl_r" or (self.resume_focused and key == "enter"):
+            return SheetStep(done=True, result=session)
+        if self.resume_focused:
+            if key in ("up", "ctrl_p"):
+                return SheetStep()
+            self.resume_focused = False
+            if key in ("down", "ctrl_n", "escape"):
+                return SheetStep()
+            # Tab/row changes and typing continue in the catalog.
+        elif key in ("up", "ctrl_p"):
+            controller = self.models.controller
+            if controller.cursor == 0 and not controller.query:
+                self.resume_focused = True
+                return SheetStep()
+        return self.models.handle(event)
+
+    async def _find_session(self, load: Callable[[], StartupSession | None]) -> None:
+        session = await asyncio.to_thread(load)
+        if session is not None:
+            self.session = session
+            self._redraw()
+
+    async def _check_oauth(self) -> None:
+        controller = self.models.controller
+        pending = [p for p in controller.snapshot.providers if p.oauth_pending]
+        highlighted_provider = self.highlighted_provider
+        pending.sort(key=lambda p: p.option_key != highlighted_provider)
+        # Serialize OS keyring access, prioritizing the last-used provider.
+        for option in pending:
+            provider = option.provider
+            assert provider is not None
+            try:
+                summary = await run_in_daemon_thread(
+                    partial(oauth_credential_summary, provider),
+                    name="picker-oauth",
+                )
+            except Exception:
+                summary = ProviderCredentialSummary(False)
+            controller.apply_oauth_status(provider, summary)
+            if summary.active and self.prefer_account:
+                self.prefer_account = False
+                for idx, row in enumerate(controller.visible_rows()):
+                    if row.provider_key == option.option_key:
+                        controller.set_cursor(idx)
+                        break
+            choice = self.pending_choice
+            if choice is not None and choice.provider == option.option_key:
+                self.pending_choice = None
+                current = controller.selected_result()
+                if (
+                    current is not None
+                    and current.resolved_model
+                    and current.resolved_model == choice.selected_model
+                ):
+                    self._finish(current)
+                    return
+            self._redraw()
+
+
+async def run_startup_model_picker(
+    *,
+    config_path: Path | None,
+    config_payload: dict[str, object] | None,
+    start_path: Path,
+    initial_provider: str | None,
+    initial_model_spec: str | None,
+    load_session: Callable[[], StartupSession | None] | None = None,
+    load_sessions: Callable[[], tuple[StartupSession, ...]] | None = None,
+    recents_path: Path | None = None,
+    no_home: bool = False,
+    fullscreen: bool = True,
+) -> StartupChoice:
+    controller = ModelPickerController.from_config(
+        config_path=config_path,
+        config_payload=config_payload,
+        start_path=start_path,
+        initial_provider=initial_provider,
+        initial_model_spec=initial_model_spec,
+        defer_oauth=True,
+        no_home=no_home,
+        recent_models=load_recents(recents_path),
+    )
+    # Never print a notice from the background credential check.
+    maybe_print_keyring_access_notice(purpose="checking provider credentials")
+
+    if fullscreen:
+        from fast_agent.ui.live.sheets import run_sheet_app
+        from fast_agent.ui.live.startup_model_picker import StartupModelPickerApp
+
+        app = StartupModelPickerApp(
+            controller, load_session=load_session, load_sessions=load_sessions
         )
+        return await run_sheet_app(app)
 
-    @staticmethod
-    def _selected_model_value(
-        provider: ProviderOption,
-        selected_model: ModelOption,
-    ) -> str:
-        if provider.overlay_group and selected_model.preset_token is not None:
-            return selected_model.preset_token
-        return selected_model.spec
+    from fast_agent.ui.live.standalone import run_standalone_sheet
 
-    @staticmethod
-    def _is_generic_custom_model(
-        provider: ProviderOption,
-        selected_model: ModelOption,
-    ) -> bool:
-        return is_generic_custom_model(provider, selected_model)
-
-    @staticmethod
-    def _is_llamacpp_import_model(
-        provider: ProviderOption,
-        selected_model: ModelOption,
-    ) -> bool:
-        return is_llamacpp_import_model(provider, selected_model)
-
-    def run(self) -> ModelPickerResult | None:
-        result = self.app.run()
-        if result is None:
-            return None
-        if isinstance(result, ModelPickerResult):
-            return result
-        return None
-
-    async def run_async(self) -> ModelPickerResult | None:
-        try:
-            result = await self.app.run_async()
-        finally:
-            preflight = self._copilot_preflight
-            if preflight is not None and not preflight.done():
-                preflight.cancel()
-                with suppress(asyncio.CancelledError):
-                    await preflight
-        if result is None:
-            return None
-        if isinstance(result, ModelPickerResult):
-            return result
-        return None
-
-    def schedule_copilot_preflight(self, check: Coroutine[Any, Any, bool]) -> None:
-        """Run the Copilot auth probe in the background so the picker draws immediately."""
-        task = asyncio.ensure_future(check)
-        task.add_done_callback(self._on_copilot_preflight_done)
-        self._copilot_preflight = task
-
-    def _on_copilot_preflight_done(self, task: asyncio.Task[bool]) -> None:
-        if task.cancelled() or not task.result():
-            return
-        current_key = self.current_provider.option_key
-        self.snapshot = build_snapshot(
-            self._config_path,
-            config_payload=self.snapshot.config_payload,
-            start_path=self._start_path,
-            copilot_authenticated=True,
-        )
-        for index, option in enumerate(self.snapshot.providers):
-            if option.option_key == current_key:
-                self.state.provider_index = index
-                break
-        self._clamp_model_index()
-        self.app.invalidate()
-
-
-async def _preflight_copilot_auth(config_payload: dict[str, object]) -> bool:
-    """Resolve Copilot credentials, refreshing if needed; no login or inference."""
-    from fast_agent.config import CopilotSettings
-    from fast_agent.llm.provider.copilot.broker import CopilotBroker
-
-    try:
-        settings = CopilotSettings.model_validate(config_payload.get("copilot") or {})
-        return await CopilotBroker(settings).has_credentials(timeout=2.0)
-    except Exception:
-        # Selection retains the activation flow and its actionable setup/auth errors.
-        return False
+    return await run_standalone_sheet(
+        StandaloneModelPicker(controller, load_session=load_session, load_sessions=load_sessions)
+    )
 
 
 async def run_model_picker_async(
@@ -792,51 +415,22 @@ async def run_model_picker_async(
     start_path: Path | None = None,
     initial_provider: str | None = None,
     initial_model_spec: str | None = None,
+    reference: ModelReferenceSelection | None = None,
 ) -> ModelPickerResult | None:
-    """Run the interactive model picker from within an active asyncio event loop."""
-    if config_payload is None:
-        from fast_agent.config import get_settings
+    """Choose a model for a command without starting a chat or changing the recent list."""
+    from fast_agent.ui.live.standalone import run_standalone_sheet
 
-        config_payload = get_settings(str(config_path) if config_path else None).model_dump()
-    picker = _SplitListPicker(
+    controller = ModelPickerController.from_config(
         config_path=config_path,
         config_payload=config_payload,
         start_path=start_path,
         initial_provider=initial_provider,
         initial_model_spec=initial_model_spec,
+        defer_oauth=True,
     )
-    # The preflight may touch the OS keyring; print its one-time notice now, since
-    # writing to stderr once the picker is drawn corrupts the display.
-    maybe_print_keyring_access_notice(purpose="checking Copilot credentials")
-    # Probe native auth alongside the picker so it draws immediately. Until the
-    # check resolves, Copilot shows "auth on select" and uses the activation flow.
-    picker.schedule_copilot_preflight(_preflight_copilot_auth(config_payload))
-    return await picker.run_async()
-
-
-def _find_initial_model_index(
-    options: list[ModelOption],
-    initial_model_spec: str,
-) -> int | None:
-    normalized_spec = initial_model_spec.strip()
-    if not normalized_spec:
-        return None
-
-    for index, option in enumerate(options):
-        if normalized_spec in (option.spec, option.preset_token):
-            return index
-
-    target_identity = model_identity(normalized_spec)
-    if target_identity is None:
-        return None
-
-    for index, option in enumerate(options):
-        if model_identity(option.spec) == target_identity:
-            return index
-
-    if target_identity[0] == Provider.GENERIC:
-        for index, option in enumerate(options):
-            if option.spec == GENERIC_CUSTOM_MODEL_SENTINEL:
-                return index
-
-    return None
+    maybe_print_keyring_access_notice(purpose="checking provider credentials")
+    result = await run_standalone_sheet(
+        StandaloneModelPicker(controller, purpose="setup", reference=reference)
+    )
+    assert not isinstance(result, StartupSession)
+    return result

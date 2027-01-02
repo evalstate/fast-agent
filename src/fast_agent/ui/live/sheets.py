@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 from typing import TYPE_CHECKING, Any
 
@@ -10,6 +11,7 @@ from textual.widget import Widget
 
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.ui.live.chrome import ChromeStatic, DetailStatic
+from fast_agent.ui.live.fullscreen import FullscreenApp
 from fast_agent.ui.live.sheet_host import (
     CARET_SENTINEL,
     InputEvent,
@@ -17,14 +19,35 @@ from fast_agent.ui.live.sheet_host import (
     PasteEvent,
     SheetHost,
     TextEvent,
-    layout_frame,
     normalize_sheet_key,
 )
 from fast_agent.ui.live.styles import resolve_style
+from fast_agent.ui.terminal_streams import mark_live_stdin_owner
 
 if TYPE_CHECKING:
     from textual import events
-    from textual.app import ComposeResult
+    from textual.app import App, ComposeResult
+
+    from fast_agent.ui.live.sheet_host import InteractiveSheet
+
+
+async def run_sheet_app[T](app: App[T]) -> T | None:
+    """Run a dedicated sheet app without changing the caller's task scheduling."""
+    loop = asyncio.get_running_loop()
+    task_factory = loop.get_task_factory()
+    mark_live_stdin_owner(1)
+    try:
+        result = await app.run_async()
+    finally:
+        mark_live_stdin_owner(-1)
+        # Textual installs an eager task factory on the caller's loop.
+        loop.set_task_factory(task_factory)
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError
+    if app.return_code:
+        raise RuntimeError(f"{type(app).__name__} exited after an internal error")
+    return result
 
 
 def _app_handle_hc_paste(widget: Widget, raw_text: str) -> bool:
@@ -127,6 +150,7 @@ class WorkbenchSheetWidget(Widget):
     DEFAULT_CSS = """
     WorkbenchSheetWidget {
         dock: bottom;
+        layout: vertical;
         height: auto;
         max-height: 28;
         width: 100%;
@@ -174,12 +198,6 @@ class WorkbenchSheetWidget(Widget):
             or 80,
         )
         app_h = (self.app.size.height if self.app else 30) or 30
-        self.host.set_viewport(cols, app_h)
-        frame = self.host.frame()
-        self._compact_controls = frame.compact_controls
-        cap = 26 if frame.tall else 18
-        max_rows = min(cap, max(5, app_h - self._reserved_rows))
-
         # A separate Static keeps multi-line selections out of the list and gutter.
         detail = self._detail
         detail_text: Text | None = None
@@ -190,11 +208,13 @@ class WorkbenchSheetWidget(Widget):
             detail.styles.offset = (x, y)
             detail.styles.width = width
 
-        lines = layout_frame(frame, cols, max_rows, place_detail=place_detail)
+        frame, lines = self.host.layout(
+            cols, app_h, reserved_rows=self._reserved_rows, place_detail=place_detail
+        )
+        self._compact_controls = frame.compact_controls
         detail.display = detail_text is not None
         if detail_text is not None:
             detail.update_detail(detail_text)
-        self.host.note_rendered_rows(len(lines), cols=cols, max_rows=max_rows)
         out = Text()
         for idx, (ln, has_caret) in enumerate(lines):
             if idx > 0:
@@ -249,13 +269,10 @@ class WorkbenchSheetWidget(Widget):
             self.host.handle_event(KeyEvent("down"))
 
     def on_paste(self, event: events.Paste) -> None:
-        if is_hc_message(event.text):
-            event.prevent_default()
-            event.stop()
-            _app_handle_hc_paste(self, event.text)
-            return
         event.prevent_default()
         event.stop()
+        if is_hc_message(event.text) and _app_handle_hc_paste(self, event.text):
+            return
         self.host.handle_event(PasteEvent(event.text))
 
     def on_key(self, event: events.Key) -> None:
@@ -268,3 +285,25 @@ class WorkbenchSheetWidget(Widget):
             event.prevent_default()
             event.stop()
             self.host.handle_event(ev)
+
+
+class StandaloneSheetApp[T](FullscreenApp[T]):
+    """Use Textual's console driver when raw POSIX input is unavailable."""
+
+    ENABLE_COMMAND_PALETTE = False
+    CSS = "Screen { background: ansi_default; }"
+
+    def __init__(self, sheet: InteractiveSheet[T]) -> None:
+        super().__init__(ansi_color=True)
+        self.host = SheetHost(sheet, on_redraw=self.refresh_sheet, on_finish=self.exit)
+        self.picker = WorkbenchSheetWidget(self.host, reserved_rows=1)
+
+    def compose(self) -> ComposeResult:
+        yield self.picker
+
+    def refresh_sheet(self) -> None:
+        if self.is_running and self.picker.is_mounted and not self.host.closed:
+            self.picker.refresh_sheet()
+
+    def on_resize(self) -> None:
+        self.call_later(self.refresh_sheet)

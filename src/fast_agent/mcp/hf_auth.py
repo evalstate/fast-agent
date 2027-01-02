@@ -1,11 +1,11 @@
 """HuggingFace authentication utilities for hosted and remote connections."""
 
-import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlparse
 
+from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
 from fast_agent.utils.text import strip_casefold
 
 # Type alias for token provider functions
@@ -13,13 +13,6 @@ TokenProvider = Callable[[], str | None]
 HFAuthHeader = Literal["Authorization", "X-HF-Authorization"]
 _HF_HOSTNAMES = frozenset({"hf.co", "huggingface.co"})
 _HF_AUTH_HEADER_NAMES = frozenset({"authorization", "x-hf-authorization"})
-
-
-def _default_hub_token_provider() -> str | None:
-    """Default token provider that uses huggingface_hub.get_token()."""
-    from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
-
-    return get_huggingface_hub_token()
 
 
 def _is_hf_space_hostname(hostname: str | None) -> bool:
@@ -48,7 +41,7 @@ def _has_hf_auth_header(headers: Mapping[str, str] | None) -> bool:
 
 def is_huggingface_url(url: str) -> bool:
     """
-    Check if a URL is a HuggingFace URL that should receive HF_TOKEN authentication.
+    Check if a URL is a HuggingFace URL that should receive implicit Hub authentication.
 
     Args:
         url: The URL to check
@@ -84,25 +77,8 @@ def is_hf_space_url(url: str) -> bool:
 def get_hf_token_from_env(
     hub_token_provider: TokenProvider | None = None,
 ) -> str | None:
-    """
-    Get the HuggingFace token from the HF_TOKEN environment variable.
-
-    Falls back to `huggingface_hub.get_token()` when available, so users who have
-    authenticated via `hf auth login` don't need to manually export HF_TOKEN.
-
-    Args:
-        hub_token_provider: Optional callable that returns a token. Defaults to
-            using huggingface_hub.get_token(). Pass a custom provider for testing.
-
-    Returns:
-        The HF_TOKEN value if set, None otherwise
-    """
-    token = os.environ.get("HF_TOKEN")
-    if token:
-        return token
-
-    provider = hub_token_provider if hub_token_provider is not None else _default_hub_token_provider
-    return provider()
+    """Return the Hub-selected credential; a missing profile must not fall back to HF_TOKEN."""
+    return get_huggingface_hub_token(hub_token_provider)
 
 
 def _bearer(value: str) -> str:

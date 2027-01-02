@@ -1424,8 +1424,18 @@ def _render_server_status_block(
     total_width: int,
     template_expected: bool,
 ) -> None:
-    primary_caps, secondary_caps = _format_capability_shorthand(status, template_expected)
     _render_server_header(server, index, indent=indent, total_width=total_width)
+    if status.startup_failure:
+        out = _status_console()
+        out.print(Text(f"{indent}Connection failed", style=Colours.TEXT_ERROR))
+        out.print(Text(status.startup_failure.details))
+        out.print(Text(f"{indent}Retry: /mcp reconnect {shlex.quote(server)}"))
+        out.print(Text(f"{indent}Dismiss: /mcp disconnect {shlex.quote(server)}"))
+        if index != total_count:
+            out.print()
+        return
+
+    primary_caps, secondary_caps = _format_capability_shorthand(status, template_expected)
     _render_server_metadata(status, indent=indent)
     _render_server_state(status, indent=indent, template_expected=template_expected)
     _render_server_calls(status, indent=indent)

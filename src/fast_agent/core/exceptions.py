@@ -64,6 +64,14 @@ class ProviderKeyError(FastAgentError):
     """
 
 
+class ProviderCredentialRejectedError(ProviderKeyError):
+    """A provider confirmed a credential must be renewed or replaced."""
+
+    def __init__(self, message: str, details: str, *, status_code: int) -> None:
+        super().__init__(message, details)
+        self.status_code = status_code
+
+
 class ProviderAccessError(ProviderKeyError):
     """A provider access problem with its own guidance instead of an API key hint."""
 
@@ -104,8 +112,12 @@ class ServerInitializationError(FastAgentError):
         details: str = "",
         *,
         server_name: str | None = None,
+        stdio_stderr: str = "",
     ) -> None:
         self.server_name = server_name
+        self.stdio_stderr = stdio_stderr
+        if stdio_stderr:
+            details = f"{details}\n\n{stdio_stderr}" if details else stdio_stderr
         super().__init__(message, details)
 
 
@@ -124,7 +136,7 @@ class CircularDependencyError(FastAgentError):
 
 
 class PromptExitError(FastAgentError):
-    """Raised from enhanced_prompt when the user requests hard exits"""
+    """Raised when the user exits an interactive session or cancels startup."""
 
     # TODO an exception for flow control :(
 

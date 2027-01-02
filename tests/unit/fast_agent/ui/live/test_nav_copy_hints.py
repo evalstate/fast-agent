@@ -65,17 +65,21 @@ async def test_sandbox_local_commands_survive_resize(
         assert "copy:" in _bar(app) and "esc back" in _bar(app)
         for cols in (104, 80, 53):
             await pilot.resize_terminal(cols, 32)
-            await pilot.pause()
+            await pilot.wait_for_scheduled_animations()
             bar = _bar(app)
             assert f"{enter} expand" in bar and "s expand" in bar
             assert "c code" in bar and "o stdout" in bar and "r result" in bar
             assert bar.isascii() == (term == "dumb")
 
+        # A card can consume its key before the layout pass that updates NAV.
         await pilot.press("enter")
+        await pilot.pause()
         assert f"{enter} fold" in _bar(app) and "s expand" in _bar(app)
         await pilot.press("space")
+        await pilot.pause()
         assert f"{enter} open" in _bar(app) and "s toggle" in _bar(app)
         await pilot.press("s")
+        await pilot.pause()
         assert app.focused is cell
         assert f"{enter} expand" in _bar(app) and "s toggle" in _bar(app)
 
@@ -116,6 +120,7 @@ async def test_stdout_label_and_child_hints(monkeypatch: pytest.MonkeyPatch) -> 
         assert "enter open" in bar and "c result" in bar
         assert "stdout" not in bar and "s toggle" not in bar
         await pilot.press("enter")
+        await pilot.pause()
         assert "enter fold" in _bar(app)
 
 
@@ -146,9 +151,13 @@ async def test_tool_promotion_and_patch(monkeypatch: pytest.MonkeyPatch) -> None
         await pilot.pause()
         assert not app._sticky_bottom
         assert "enter expand" in _bar(app) and "c result" in _bar(app)
-        await pilot.click(tool.query_one("#tool-header"))
+        body = tool.query_one("#tool-body", PayloadStatic)
+        assert await pilot.click(tool.query_one("#tool-header"))
+        assert body.display and str(body.render()) == tool.item.result_text.rstrip()
         assert "enter fold" in _bar(app)
         await pilot.press("enter")
+        await pilot.pause()
+        assert app.focused is tool and not body.display
         assert "enter open" in _bar(app)
         await pilot.press("down")
         assert app.focused is edit
@@ -171,6 +180,7 @@ async def test_rollup_offers_no_copy_and_short_result_folds(
         await pilot.pause()
         assert "enter open" in _bar(app) and "copy" not in _bar(app)
         await pilot.press("right", "down", "enter")
+        await pilot.pause()
         assert isinstance(app.focused, SandboxCellWidget)
         bar = _bar(app)
         assert "enter fold" in bar and "r result" in bar

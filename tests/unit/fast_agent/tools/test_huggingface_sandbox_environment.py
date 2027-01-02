@@ -9,6 +9,7 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -345,6 +346,63 @@ async def test_open_creates_configured_cwd() -> None:
     await environment.open()
 
     assert sandbox.test_files.created == ["/workspace/project"]
+
+
+@pytest.mark.asyncio
+async def test_close_releases_borrowed_sandbox_without_killing_it() -> None:
+    sandbox = Mock(spec=_Sandbox())
+    environment = HuggingFaceSandboxEnvironment(sandbox=sandbox)
+
+    await environment.open()
+    await environment.close()
+
+    sandbox.close.assert_called_once_with()
+    sandbox.kill.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("creation_fails", [False, True])
+async def test_cancel_open_does_not_wait_for_sandbox_creation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, creation_fails: bool
+) -> None:
+    environment = HuggingFaceSandboxEnvironment()
+    started = threading.Event()
+    release = threading.Event()
+    killed = threading.Event()
+    loop_thread = threading.get_ident()
+
+    class LateSandbox(_Sandbox):
+        def kill(self) -> None:
+            assert threading.get_ident() != loop_thread
+            killed.set()
+
+    sandbox = LateSandbox()
+
+    def create() -> _Sandbox:
+        started.set()
+        assert release.wait(timeout=5)
+        if creation_fails:
+            raise RuntimeError("late creation failure")
+        return sandbox
+
+    monkeypatch.setattr(environment, "_create_sandbox", create)
+    task = asyncio.create_task(environment.open())
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=2)
+        await environment.close()
+    finally:
+        release.set()
+
+    if creation_fails:
+        async with asyncio.timeout(2):
+            while "late creation failure" not in caplog.text:
+                await asyncio.sleep(0.01)
+    else:
+        assert await asyncio.to_thread(killed.wait, 2)
+        assert sandbox.test_files.created == []
 
 
 @pytest.mark.asyncio
@@ -733,6 +791,21 @@ def _install_fake_hub(
         SimpleNamespace(Sandbox=FakeSandbox, Volume=FakeVolume),
     )
     return captured
+
+
+def test_create_sandbox_bounds_scheduling_separately_from_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _install_fake_hub(monkeypatch)
+    HuggingFaceSandboxEnvironment(token="hf_test")._create_sandbox()
+    assert captured["scheduling_timeout"] == 120
+    assert captured["start_timeout"] == 120
+
+    HuggingFaceSandboxEnvironment(
+        token="hf_test", scheduling_timeout=30, start_timeout=45
+    )._create_sandbox()
+    assert captured["scheduling_timeout"] == 30
+    assert captured["start_timeout"] == 45
 
 
 def test_create_sandbox_adds_fast_agent_version_label(

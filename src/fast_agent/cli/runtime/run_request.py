@@ -9,12 +9,22 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.config import MCPServerSettings, TUISettings
-    from fast_agent.config.logging import LiveUIMode
     from fast_agent.llm.request_params import StructuredToolPolicy
     from fast_agent.trace.propagation import TraceContext
+    from fast_agent.ui.live_mode import LiveUIMode
 
 Mode = Literal["interactive", "serve"]
 ExecutionMode = Literal["repl", "one_shot_message", "one_shot_prompt_file"]
+
+
+def validate_live_execution(*, mode: Mode, repl: bool, quiet: bool) -> None:
+    """Explicit Live selection requires an interactive, visible prompt."""
+    if mode != "interactive" or not repl:
+        raise ValueError(
+            "--live requires interactive mode (cannot combine with --message, --prompt-file, or serve)"
+        )
+    if quiet:
+        raise ValueError("--live cannot be combined with --quiet")
 
 
 def resolve_execution_mode(
@@ -93,6 +103,7 @@ class AgentRunRequest:
     workspace: Path | None = None
     trajectory_output: Path | None = None
     atif2_output: Path | None = None
+    atif2_with_session: bool = False
     atif2_exclude_tool_errors: bool = False
     atif_parent: TraceContext | None = field(default=None, init=False, repr=False, compare=False)
     # Execution-only correlation for dual output, including isolated runs.
@@ -107,13 +118,14 @@ class AgentRunRequest:
     model_base_url: str | None = None
     resume_endpoint: ResumeEndpoint | None = None
     resume_model_override: str | None = None
+    resume_instance: str | None = field(default=None, repr=False, kw_only=True)
     isolated: bool = False
     ptc: bool | None = None
     ptc_search: bool | None = None
     force_model_picker: bool = False
     ptc_search_forced: bool = False
-    live: bool | None = None
-    live_mode: Literal["fullscreen", "scrollback"] | None = None
+    live: bool = False
+    live_mode: LiveUIMode | None = None
 
     def __post_init__(self) -> None:
         self._validate_environment_options()
@@ -124,7 +136,28 @@ class AgentRunRequest:
         self._validate_live_options()
         if self.atif2_output is not None and self.mode != "interactive":
             raise ValueError("--atif2-output is only supported by go")
+        if self.atif2_with_session and (self.atif2_output is None or self.no_home or self.isolated):
+            raise ValueError("--atif2-with-session requires --atif2-output and a session home")
+        if (
+            self.atif2_output is not None
+            and self.resume is not None
+            and not self.atif2_with_session
+        ):
+            raise ValueError("--resume with --atif2-output requires --atif2-with-session")
         self._validate_structured_options()
+        if self.resume is not None and self.resume.startswith("journal-v9/"):
+            # A terminal record must never degrade to a bare ID or legacy lookup.
+            from typer import BadParameter
+
+            from fast_agent.session.journal import application, wire
+
+            _, _, target = self.resume.partition("/")
+            instance, _, name = target.partition("/")
+            try:
+                self.resume_instance = wire.FILE_ID.validate_python(instance, strict=True)
+                self.resume = application.SESSION_ID.validate_python(name, strict=True)
+            except ValueError as exc:
+                raise BadParameter("Invalid journal address.", param_hint="--resume") from exc
 
     def _validate_environment_options(self) -> None:
         if self.no_home and self.home is not None:
@@ -171,27 +204,12 @@ class AgentRunRequest:
 
     def _validate_live_options(self) -> None:
         if self.live_mode is not None:
-            normalized_mode = self.live_mode.strip().casefold()
-            if normalized_mode in ("workbench", "screen", "reflow"):
-                normalized_mode = "fullscreen"
-            elif normalized_mode == "stream":
-                normalized_mode = "scrollback"
-            if normalized_mode not in ("fullscreen", "scrollback"):
-                raise ValueError(
-                    "--live-mode must be 'fullscreen', 'scrollback', 'workbench', 'screen', or 'stream'"
-                )
-            self.live_mode = normalized_mode  # type: ignore[assignment]
-            if self.live is False:
-                raise ValueError("--live-mode cannot be combined with --no-live")
-            if self.live is None:
-                self.live = True
-        if self.live is True:
-            if self.mode != "interactive" or not self.is_repl:
-                raise ValueError(
-                    "--live requires interactive mode (cannot combine with --message, --prompt-file, or serve)"
-                )
-            if self.quiet:
-                raise ValueError("--live cannot be combined with --quiet")
+            from fast_agent.ui.live_mode import normalize_live_mode
+
+            self.live_mode = normalize_live_mode(self.live_mode)
+            self.live = True
+        if self.live:
+            validate_live_execution(mode=self.mode, repl=self.is_repl, quiet=self.quiet)
 
     def _validate_force_model_picker(self) -> None:
         if not self.force_model_picker:
@@ -234,7 +252,13 @@ class AgentRunRequest:
 
     @property
     def allow_sessions(self) -> bool:
-        return not (self.no_home or self.isolated)
+        # A worker can inherit capture after joining its parent's live session.
+        trace_only = (
+            self.atif2_output is not None
+            and not self.atif2_with_session
+            and self.atif_parent is None
+        )
+        return not (self.no_home or self.isolated or trace_only)
 
     @property
     def is_repl(self) -> bool:
@@ -244,12 +268,13 @@ class AgentRunRequest:
         """Choose the configured REPL layout before checking terminal capabilities."""
         if self.mode != "interactive" or not self.is_repl or self.quiet:
             return None
-        if not (tui.live if self.live is None else self.live):
-            return None
         return self.live_mode or tui.live_mode
 
     def to_agent_setup_kwargs(self) -> dict[str, Any]:
         """Convert to the legacy kwargs shape used by `_run_agent` wrappers."""
+        resume = self.resume
+        if self.resume_instance is not None:
+            resume = f"journal-v9/{self.resume_instance}/{resume or ''}"
         return {
             "name": self.name,
             "instruction": self.instruction,
@@ -267,9 +292,10 @@ class AgentRunRequest:
             "result_file": self.result_file,
             "trajectory_output": self.trajectory_output,
             "atif2_output": self.atif2_output,
+            "atif2_with_session": self.atif2_with_session,
             "atif2_exclude_tool_errors": self.atif2_exclude_tool_errors,
             "trajectory_format": self.trajectory_format,
-            "resume": self.resume,
+            "resume": resume,
             "startup_mcp_servers": self.startup_mcp_servers,
             "mcp_startup_notices": self.mcp_startup_notices,
             "agent_name": self.agent_name,

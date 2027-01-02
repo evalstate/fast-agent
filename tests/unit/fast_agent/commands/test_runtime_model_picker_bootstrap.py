@@ -11,9 +11,9 @@ Testing notes:
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 import yaml
@@ -23,7 +23,6 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.cli.runtime.agent_setup import (
     _agent_config_defines_startup_model,
     _explicit_agent_cards_define_startup_model,
-    _generic_model_prompt_default,
     _last_used_model_reference,
     _load_request_settings,
     _persist_model_picker_last_used_selection,
@@ -34,32 +33,32 @@ from fast_agent.cli.runtime.agent_setup import (
     _should_prompt_for_model_picker,
     run_agent_request,
 )
+from fast_agent.cli.runtime.harness_startup import initial_harness_session_id
 from fast_agent.cli.runtime.output_paths import split_requested_models
 from fast_agent.cli.runtime.run_request import AgentRunRequest
 from fast_agent.config import Settings
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.llm.provider_types import Provider
-from fast_agent.session import SessionCheckpointBusyError
+from fast_agent.session import SessionCheckpointBusyError, SessionManager
 from fast_agent.ui.live.model_picker_sheet import ModelPickerOutcome
-from fast_agent.ui.model_picker_common import (
-    LLAMACPP_PROVIDER_KEY,
-    ProviderActivation,
-    normalize_generic_model_spec,
-)
-from fast_agent.ui.model_picker_state import ModelPickerResult, StartupSession
+from fast_agent.ui.model_picker_common import ProviderActivation
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from fast_agent.session.snapshot import SessionSnapshot
+    from fast_agent.ui.model_picker_state import StartupSession
 
 
 def _picker_result(
     *,
     provider: str = "overlays",
     selected_model: str = "haikutiny",
-    resolved_model: str | None = "haikutiny",
     activation_action: ProviderActivation | None = None,
 ) -> ModelPickerOutcome:
     return ModelPickerOutcome(
         provider=provider,
         selected_model=selected_model,
-        resolved_model=resolved_model,
         activation_action=activation_action,
     )
 
@@ -73,7 +72,7 @@ def _make_request(
     card_tools: list[str] | None = None,
     resume: str | None = None,
     force_model_picker: bool = False,
-    live: bool | None = None,
+    live: bool = False,
     live_mode: Literal["fullscreen", "scrollback"] | None = None,
     quiet: bool = False,
     home: Path | None = None,
@@ -118,6 +117,7 @@ def _make_request(
 
 
 def _set_tty(monkeypatch: pytest.MonkeyPatch, *, is_tty: bool) -> None:
+    monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.setattr("sys.stdin.isatty", lambda: is_tty)
     monkeypatch.setattr("sys.stdout.isatty", lambda: is_tty)
 
@@ -127,24 +127,23 @@ def _read_saved_last_used(config_path: Path) -> str | None:
     return saved["model_references"]["system"]["last_used"]
 
 
-def _seed_session_model(home: Path, session_id: str, model_spec: str) -> None:
-    from fast_agent.session.session_manager import SessionManager
-    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot
-
-    manager = SessionManager(home_override=home)
-    session = manager.create_session_with_id(session_id)
-    history_file = "history_agent.json"
-    (session.directory / history_file).write_text("[]", encoding="utf-8")
+async def _seed_session_model(home: Path, session_id: str, model_spec: str) -> None:
+    from fast_agent.agents.tool_agent import ToolAgent
+    from fast_agent.mcp.prompt import Prompt
 
     def _patch(snapshot: SessionSnapshot) -> None:
-        snapshot.continuation.active_agent = "agent"
-        snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
-            history_file=history_file,
-            model_spec=model_spec,
-        )
+        snapshot.continuation.agents["agent"].model_spec = model_spec
 
-    session.patch_snapshot(_patch)
-    manager.close()
+    manager = SessionManager(home_override=home)
+    agent = ToolAgent(AgentConfig("agent"))
+    try:
+        session = manager.create_session_with_id(session_id)
+        agent.load_message_history([Prompt.user("saved context")])
+        await session.save_history(agent, checkpoint=True)
+        session.patch_snapshot(_patch)
+    finally:
+        manager.close()
+        await agent.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -159,17 +158,13 @@ def _seed_session_model(home: Path, session_id: str, model_spec: str) -> None:
 def test_should_prompt_for_model_picker(
     request_kwargs: dict[str, Any],
     expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _make_request(**request_kwargs)
-
-    assert (
-        _should_prompt_for_model_picker(
-            request,
-            stdin_is_tty=True,
-            stdout_is_tty=True,
-        )
-        is expected
-    )
+    _set_tty(monkeypatch, is_tty=True)
+    assert _should_prompt_for_model_picker(request) is expected
+    monkeypatch.setenv("TERM", "dumb")
+    assert not _should_prompt_for_model_picker(request)
 
 
 @pytest.mark.asyncio
@@ -197,10 +192,102 @@ async def test_startup_model_selection_uses_resumed_session_model(
 
     monkeypatch.setattr("fast_agent.cli.runtime.agent_setup._select_model_from_picker", _fail)
     request = _make_request(resume=resume, home=tmp_path)
-    _seed_session_model(tmp_path, session_id, model_spec)
+    await _seed_session_model(tmp_path, session_id, model_spec)
 
     assert await _select_startup_model_if_needed(request) == "session resumption"
     assert request.model == model_spec
+
+
+@pytest.mark.asyncio
+async def test_resume_rejects_busy_or_ambiguous_legacy_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.session.locking import SessionLockStore
+    from tests.support.legacy_session import write_legacy_session
+
+    monkeypatch.chdir(tmp_path)
+    first, second = "2701011000-abc123", "2701011010-abc123"
+    legacy = write_legacy_session(tmp_path, tmp_path, first)
+    lease = SessionLockStore(legacy.parent).acquire_owner(
+        legacy, started_at="2026-01-01T00:00:00Z", surface="test", token="old-process"
+    )
+    try:
+        with pytest.raises(AgentConfigError, match=rf"busy \(local PID {os.getpid()}\)"):
+            await _select_startup_model_if_needed(_make_request(home=tmp_path, resume="abc123"))
+    finally:
+        lease.release()
+    write_legacy_session(tmp_path, tmp_path, second)
+    with pytest.raises(AgentConfigError, match="ambiguous legacy session label"):
+        await _select_startup_model_if_needed(_make_request(home=tmp_path, resume="abc123"))
+    reserved = tmp_path / "sessions-v9" / first
+    reserved.mkdir()
+    before = reserved.stat()
+    with pytest.raises(AgentConfigError, match="selector conflicts with the v9 store"):
+        await _select_startup_model_if_needed(_make_request(home=tmp_path, resume=first))
+    assert reserved.stat().st_ino == before.st_ino
+    assert not list(reserved.parent.glob("*/session.json"))
+
+
+@pytest.mark.asyncio
+async def test_journal_resume_binds_latest_before_model_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    request = _make_request(resume="latest", home=tmp_path)
+    with pytest.raises(AgentConfigError, match="Session not found"):
+        await _select_startup_model_if_needed(request)
+    with pytest.raises(SystemExit):
+        initial_harness_session_id(request)
+
+    await _seed_session_model(tmp_path, "original", "first-model")
+    await _select_startup_model_if_needed(request)
+    assert request.model == "first-model"
+    await _seed_session_model(tmp_path, "newer", "another-model")
+    assert initial_harness_session_id(_make_request(resume="latest", home=tmp_path)) == "newer"
+    assert initial_harness_session_id(request) == "original"
+
+    manager = SessionManager(home_override=tmp_path)
+    try:
+        assert manager.delete_session("original")
+        await _seed_session_model(tmp_path, "original", "replacement-model")
+        with pytest.raises(SystemExit):
+            initial_harness_session_id(request)
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replacement", "alias", "foreign-replacement"])
+async def test_journal_resume_verifies_supplied_pin_before_binding_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    await _seed_session_model(tmp_path, "original", "first-model")
+    manager = SessionManager(home_override=tmp_path)
+    try:
+        original = manager.read_session("original")
+        assert original is not None and original.instance is not None
+        target = "1" if change == "alias" else "original"
+        if change == "alias":
+            assert manager.resolve_session_name(target) == "original"
+        else:
+            assert manager.delete_session("original")
+            with monkeypatch.context() as patch:
+                if change == "foreign-replacement":
+                    other = tmp_path / "other"
+                    other.mkdir()
+                    patch.chdir(other)
+                await _seed_session_model(tmp_path, "original", "replacement-model")
+        request = _make_request(resume=target, home=tmp_path)
+        request.resume_instance = original.instance
+        with pytest.raises(AgentConfigError, match="Cannot resume session"):
+            await _select_startup_model_if_needed(request)
+        with pytest.raises(SystemExit):
+            initial_harness_session_id(request)
+        assert request.model is None
+        assert request.resume_instance == original.instance
+    finally:
+        manager.close()
 
 
 @pytest.mark.asyncio
@@ -472,20 +559,17 @@ async def test_force_model_picker_errors_without_tty(
 @pytest.mark.parametrize(
     ("live", "live_mode", "configured", "quiet", "term", "expected"),
     [
-        (None, None, {}, False, "xterm-256color", "sheet"),
-        (None, None, {}, True, "xterm-256color", "inline"),
-        (None, None, {}, False, "dumb", "inline"),
-        (None, None, {"live": False}, False, "xterm-256color", "inline"),
-        (False, None, {"live": True}, False, "xterm-256color", "inline"),
-        (True, None, {"live": False}, False, "xterm-256color", "sheet"),
-        (None, "scrollback", {"live": True}, False, "xterm-256color", "inline"),
+        (False, None, {}, True, "xterm-256color", "inline"),
+        (False, None, {"live": False}, False, "xterm-256color", "fullscreen"),
+        (False, None, {}, False, "xterm-256color", "fullscreen"),
+        (False, "scrollback", {}, False, "xterm-256color", "inline"),
         (True, None, {"live_mode": "stream"}, False, "xterm-256color", "inline"),
-        (None, "fullscreen", {"live_mode": "scrollback"}, False, "xterm-256color", "sheet"),
+        (False, "fullscreen", {"live_mode": "scrollback"}, False, "xterm-256color", "fullscreen"),
     ],
 )
 async def test_startup_picker_matches_interactive_renderer(
     monkeypatch: pytest.MonkeyPatch,
-    live: bool | None,
+    live: bool,
     live_mode: Literal["fullscreen", "scrollback"] | None,
     configured: dict[str, object],
     quiet: bool,
@@ -495,22 +579,10 @@ async def test_startup_picker_matches_interactive_renderer(
     request = _make_request(live=live, live_mode=live_mode, quiet=quiet)
     monkeypatch.setenv("TERM", term)
 
-    async def inline(**_kwargs: Any) -> ModelPickerResult:
-        return ModelPickerResult(
-            provider="overlays",
-            provider_available=True,
-            selected_model="inline",
-            resolved_model="inline",
-            source="curated",
-            refer_to_docs=False,
-        )
+    async def choose(*, fullscreen: bool, **_kwargs: Any) -> ModelPickerOutcome:
+        return _picker_result(selected_model="fullscreen" if fullscreen else "inline")
 
-    async def sheet(**_kwargs: Any) -> ModelPickerOutcome:
-        return _picker_result(resolved_model="sheet")
-
-    monkeypatch.setattr("fast_agent.ui.model_picker.run_model_picker_async", inline)
-    monkeypatch.setattr("fast_agent.ui.live.startup_model_picker.run_startup_model_picker", sheet)
-
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose)
     assert await _select_model_from_picker(request, config_payload={"tui": configured}) == expected
 
 
@@ -520,7 +592,7 @@ async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_u
 ) -> None:
     config = tmp_path / "fast-agent.yaml"
     config.write_text("model_references:\n  system:\n    last_used: playback\n", encoding="utf-8")
-    _seed_session_model(tmp_path, "session-first", "passthrough")
+    await _seed_session_model(tmp_path, "session-first", "passthrough")
     request = _make_request(
         home=tmp_path, config_path=str(config), force_model_picker=True, live=True
     )
@@ -530,12 +602,10 @@ async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_u
     async def choose_resume(**kwargs: Any) -> StartupSession:
         session = kwargs["load_session"]()
         assert session.session_id == "session-first"
-        _seed_session_model(tmp_path, "session-newer", "other-model")
+        await _seed_session_model(tmp_path, "session-newer", "other-model")
         return session
 
-    monkeypatch.setattr(
-        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose_resume
-    )
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose_resume)
     assert await _select_startup_model_if_needed(request) == "session resumption"
     assert request.resume == "session-first"
     assert request.model == "passthrough"
@@ -544,18 +614,78 @@ async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_u
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("all_sessions", [False, True], ids=["recent", "all-sessions"])
+async def test_startup_picker_rejects_replacement_of_displayed_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, all_sessions: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _set_tty(monkeypatch, is_tty=True)
+    await _seed_session_model(tmp_path, "displayed", "first-model")
+    request = _make_request(home=tmp_path, force_model_picker=True)
+
+    async def choose_resume(**kwargs: Any) -> StartupSession:
+        displayed = kwargs["load_sessions"]()[0] if all_sessions else kwargs["load_session"]()
+        assert displayed.session_id == "displayed"
+        manager = SessionManager(home_override=tmp_path)
+        try:
+            assert manager.delete_session(displayed.session_id)
+        finally:
+            manager.close()
+        await _seed_session_model(tmp_path, displayed.session_id, "replacement-model")
+        return displayed
+
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose_resume)
+    with pytest.raises(AgentConfigError, match="removed or replaced"):
+        await _select_startup_model_if_needed(request)
+    assert request.model is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_menu", [False, True])
+async def test_import_without_a_model_keeps_the_target_while_picking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, from_menu: bool
+) -> None:
+    from fast_agent.session.journal.migrate import import_session
+    from tests.support.legacy_session import write_legacy_session
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_module, "_settings", None)
+    monkeypatch.delenv("FAST_AGENT_MODEL", raising=False)
+    write_legacy_session(tmp_path, tmp_path, "old")
+    # Like journals created before saved routes, cross-home imports have no model.
+    home = tmp_path / "new"
+    sid = await import_session(home, "old", workspace=tmp_path, source_home=tmp_path)
+    _set_tty(monkeypatch, is_tty=True)
+    request = _make_request(
+        home=home, resume=None if from_menu else f"j{sid[:8]}", force_model_picker=from_menu
+    )
+
+    async def choose(**kwargs: Any) -> ModelPickerOutcome | StartupSession:
+        if request.resume is None:
+            return kwargs["load_session"]()
+        assert request.resume == sid and request.resume_instance
+        assert kwargs["load_session"] is None and kwargs["load_sessions"] is None
+        return _picker_result(selected_model="passthrough")
+
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose)
+    assert await _select_startup_model_if_needed(request) == "model picker"
+    assert request.model == "passthrough"
+    assert initial_harness_session_id(request) == sid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_home", [True, False])
 async def test_startup_picker_omits_resume_without_sessions(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, no_home: bool
 ) -> None:
     async def choose_model(**kwargs: Any) -> ModelPickerOutcome:
         assert kwargs["load_session"] is None
         return _picker_result()
 
-    monkeypatch.setattr(
-        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker", choose_model
-    )
-    request = _make_request(no_home=True, live=True)
-    assert await _select_model_from_picker(request, config_payload={}) == "haikutiny"
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose_model)
+    request = _make_request(no_home=no_home, live=True)
+    payload = {} if no_home else {"session_history": False}
+    assert await _select_model_from_picker(request, config_payload=payload) == "haikutiny"
 
 
 @pytest.mark.asyncio
@@ -568,7 +698,7 @@ async def test_select_model_from_picker_preserves_overlay_token_when_resolved_mo
         return _picker_result()
 
     monkeypatch.setattr(
-        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
+        "fast_agent.ui.model_picker.run_startup_model_picker",
         fake_run_startup_model_picker,
     )
 
@@ -597,7 +727,6 @@ async def test_select_model_from_picker_handles_expired_oauth_provider(
         return _picker_result(
             provider=Provider.XAI.config_name,
             selected_model="xai.grok-4",
-            resolved_model="xai.grok-4",
             activation_action=ProviderActivation(Provider.XAI),
         )
 
@@ -617,7 +746,7 @@ async def test_select_model_from_picker_handles_expired_oauth_provider(
         login=login,
     )
     monkeypatch.setattr(
-        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
+        "fast_agent.ui.model_picker.run_startup_model_picker",
         fake_run_startup_model_picker,
     )
     monkeypatch.setattr(
@@ -648,7 +777,7 @@ async def test_select_model_from_picker_passes_config_start_path(
         return _picker_result()
 
     monkeypatch.setattr(
-        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
+        "fast_agent.ui.model_picker.run_startup_model_picker",
         fake_run_startup_model_picker,
     )
 
@@ -656,66 +785,6 @@ async def test_select_model_from_picker_passes_config_start_path(
 
     assert selected == "haikutiny"
     assert captured_kwargs["start_path"] == config_path.parent
-
-
-@pytest.mark.asyncio
-async def test_select_model_from_picker_can_import_llamacpp_overlay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    request = _make_request(live=True)
-    captured_import_kwargs: dict[str, object] = {}
-
-    async def fake_run_startup_model_picker(**_kwargs: Any) -> ModelPickerOutcome:
-        return _picker_result(
-            provider=LLAMACPP_PROVIDER_KEY,
-            selected_model="llamacpp.__import__",
-            resolved_model=None,
-        )
-
-    async def fake_import_llamacpp_overlay_from_default_url(**kwargs: Any) -> str:
-        captured_import_kwargs.update(kwargs)
-        return "llamacpp-qwen"
-
-    monkeypatch.setattr(
-        "fast_agent.ui.live.startup_model_picker.run_startup_model_picker",
-        fake_run_startup_model_picker,
-    )
-    monkeypatch.setattr(
-        "fast_agent.cli.commands.model.import_llamacpp_overlay_from_default_url",
-        fake_import_llamacpp_overlay_from_default_url,
-    )
-
-    selected = await _select_model_from_picker(request, config_payload={})
-
-    assert selected == "llamacpp-qwen"
-    assert isinstance(captured_import_kwargs["start_path"], Path)
-    assert captured_import_kwargs["home"] is not None
-
-
-@pytest.mark.parametrize(
-    ("raw_spec", "expected"),
-    [
-        pytest.param("llama3.2", "generic.llama3.2", id="adds-generic-prefix"),
-        pytest.param("generic.llama3.2:latest", "generic.llama3.2:latest", id="preserves-generic"),
-        pytest.param("openai/gpt-4.1", "openai/gpt-4.1", id="preserves-provider-slash"),
-        pytest.param("   ", None, id="blank-returns-none"),
-    ],
-)
-def test_normalize_generic_model_spec(raw_spec: str, expected: str | None) -> None:
-    assert normalize_generic_model_spec(raw_spec) == expected
-
-
-@pytest.mark.parametrize(
-    ("initial_model_spec", "expected"),
-    [
-        pytest.param("generic.llama3.2", "llama3.2", id="strips-generic-prefix"),
-        pytest.param("   ", "llama3.2", id="blank-falls-back"),
-        pytest.param("  generic.qwen3  ", "qwen3", id="trims-and-strips-generic"),
-        pytest.param("responses.gpt-5-mini", "llama3.2", id="ignores-non-generic-provider"),
-    ],
-)
-def test_generic_model_prompt_default(initial_model_spec: str, expected: str) -> None:
-    assert _generic_model_prompt_default(initial_model_spec) == expected
 
 
 @pytest.mark.parametrize(
@@ -974,7 +1043,7 @@ def test_persist_model_picker_last_used_selection_with_symlink_home(
     link = tmp_path / "alias"
     link.symlink_to(home, target_is_directory=True)
     config = home / "fast-agent.yaml"
-    config.write_text("tui:\n  live: true\n", encoding="utf-8")
+    config.write_text("tui:\n  live_mode: fullscreen\n", encoding="utf-8")
     request = _make_request(home=link)
     settings = _load_request_settings(request)
     assert _persist_model_picker_last_used_selection(
@@ -1061,6 +1130,36 @@ async def test_run_agent_request_persists_and_reloads_last_used_for_shell_mode(
     initial_selection = _resolve_model_picker_initial_selection(settings=settings)
     assert initial_selection.provider == "openai"
     assert initial_selection.model_spec == "gpt-4.1-mini"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["cli", "env", "config", "card", "card-tool", "mcp"])
+async def test_acp_setup_does_not_hide_invalid_configuration_or_start_for_other_transports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FAST_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("FAST_AGENT_HOME", raising=False)
+    monkeypatch.setattr("fast_agent.integrations.hc_children.is_hc_child_terminal", lambda: False)
+    monkeypatch.setattr(config_module, "_settings", None)
+    request = _make_request()
+    request.mode = "serve"
+    request.transport = "acp"
+    if source == "cli":
+        request.model = "$missing.model"
+    elif source == "env":
+        monkeypatch.setenv("FAST_AGENT_MODEL", "$missing.model")
+    elif source == "config":
+        (tmp_path / "fast-agent.yaml").write_text('default_model: "$missing.model"\n')
+    elif source == "card":
+        request.agent_cards = ["missing.md"]
+    elif source == "card-tool":
+        request.card_tools = ["missing.md"]
+    else:
+        request.transport = "http"
+
+    # Leave startup and validation to the regular runner, not the setup responder.
+    assert await _select_startup_model_if_needed(request) is None
 
 
 @pytest.mark.asyncio

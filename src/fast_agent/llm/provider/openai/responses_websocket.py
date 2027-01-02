@@ -22,6 +22,7 @@ from fast_agent.llm.provider.openai.responses_events import (
     is_responses_failure_event,
     is_responses_terminal_event,
 )
+from fast_agent.llm.provider.openai.responses_persistent import is_hosted_request
 from fast_agent.llm.provider.openai.tool_event_helpers import (
     item_type_is_responses_function_tool_call,
 )
@@ -460,6 +461,7 @@ class StatefulContinuationResponsesWsPlanner:
         self._last_signature: dict[str, Any] | None = None
         self._last_input_fingerprints: list[str] | None = None
         self._last_response_id: str | None = None
+        self._last_output_ids: set[str] = set()
 
     def plan(self, full_arguments: Mapping[str, Any], *, warmup: bool = False) -> PlannedWsRequest:
         """Plan the next request; ``warmup`` prepares its state without generating."""
@@ -493,7 +495,7 @@ class StatefulContinuationResponsesWsPlanner:
             return self._planned_create(full_arguments)
 
         incremental_items = copy.deepcopy(input_items[len(prior_input) :])
-        incremental_items = _strip_replayed_response_items(incremental_items)
+        incremental_items = _strip_replayed_response_items(incremental_items, self._last_output_ids)
         if not incremental_items and not warmup:
             return self._planned_create(full_arguments)
 
@@ -523,6 +525,18 @@ class StatefulContinuationResponsesWsPlanner:
         self._last_signature = signature
         self._last_input_fingerprints = input_fingerprints
         self._last_response_id = response_id
+        # Stateless Persistent replay includes *all* hosted output, e.g. web
+        # searches interleaved with clock items. The active socket has it already.
+        self._last_output_ids.clear()
+        if is_hosted_request(full_arguments):
+            output = (
+                final_response.get("output")
+                if isinstance(final_response, Mapping)
+                else getattr(final_response, "output", None)
+            )
+            self._last_output_ids.update(
+                item_id for item in output or () if (item_id := _extract_response_id(item))
+            )
 
     def rollback(self, error: BaseException, *, stream_started: bool) -> None:
         del error, stream_started
@@ -532,6 +546,7 @@ class StatefulContinuationResponsesWsPlanner:
         self._last_signature = None
         self._last_input_fingerprints = None
         self._last_response_id = None
+        self._last_output_ids.clear()
 
     @staticmethod
     def _planned_create(full_arguments: Mapping[str, Any]) -> PlannedWsRequest:
@@ -731,7 +746,7 @@ def _extract_input_items(arguments: Mapping[str, Any]) -> list[Any] | None:
     return input_items
 
 
-def _strip_replayed_response_items(items: list[Any]) -> list[Any]:
+def _strip_replayed_response_items(items: list[Any], output_ids: set[str]) -> list[Any]:
     """Drop replayed assistant output from the front of continuation input.
 
     When using ``previous_response_id`` the service already has prior model output
@@ -741,7 +756,7 @@ def _strip_replayed_response_items(items: list[Any]) -> list[Any]:
     """
     first_new_index = 0
     for item in items:
-        if _is_replayed_response_item(item):
+        if _is_replayed_response_item(item) or _extract_response_id(item) in output_ids:
             first_new_index += 1
             continue
         break
@@ -838,6 +853,8 @@ class WebSocketResponsesStream:
     ) -> None:
         self._websocket = websocket
         self._on_failure_event = on_failure_event
+        self.on_event: Callable[[Any], None] | None = None
+        self.steer_sent = False
         self._stream_started = False
         self._saw_terminal_event = False
         self._stop_after_next = False
@@ -859,6 +876,22 @@ class WebSocketResponsesStream:
     def __aiter__(self) -> WebSocketResponsesStream:
         return self
 
+    async def steer(self, response_id: str, text: str) -> None:
+        # Replaying response.create alone after this point could ignore the steer.
+        self.steer_sent = True
+        self._stream_started = True
+        await self._websocket.send_str(
+            json.dumps(
+                {"type": "response.steer", "previous_response_id": response_id, "input": text}
+            )
+        )
+
+    def continuation(self) -> WebSocketResponsesStream:
+        """Read a server-created continuation with fresh output indices and usage."""
+        stream = WebSocketResponsesStream(self._websocket, on_failure_event=self._on_failure_event)
+        stream._stream_started = True
+        return stream
+
     async def __anext__(self) -> Any:
         if self._stop_after_next:
             raise StopAsyncIteration
@@ -867,6 +900,8 @@ class WebSocketResponsesStream:
             message = await self._websocket.receive()
             should_return, event = self._event_from_message(message)
             if should_return:
+                if self.on_event:
+                    self.on_event(event)
                 return event
 
     def _event_from_message(self, message: Any) -> tuple[bool, Any | None]:

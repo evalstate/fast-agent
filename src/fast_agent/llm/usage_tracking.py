@@ -14,14 +14,16 @@ from uuid import uuid4
 from pydantic import (
     BaseModel,
     Field,
+    JsonValue,
     PrivateAttr,
+    ValidationInfo,
     computed_field,
     field_validator,
     model_validator,
 )
 
 import fast_agent.trace as trace
-from fast_agent.core.logging.json_serializer import JsonValue, snapshot_json_value
+from fast_agent.core.logging.json_serializer import snapshot_json_value
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.response_telemetry import RequestTimingCapture
@@ -110,6 +112,13 @@ class InferenceTiming(BaseModel):
 class TurnUsage(BaseModel):
     """Canonical usage observation for one completed provider inference."""
 
+    _merged_subagent: bool = PrivateAttr(default=False)
+
+    @property
+    def merged_subagent(self) -> bool:
+        """A copy in a parent's total, not an inference on the parent's context."""
+        return self._merged_subagent
+
     provider: Provider
     upstream_provider: str | None = None
     usage_schema: UsageSchema
@@ -121,6 +130,8 @@ class TurnUsage(BaseModel):
     requested_service_tier: str | None = None
     service_tier: str | None = None
     cost_usd: CostUsd | None = None
+    cost_is_approx: bool = Field(default=False, exclude_if=lambda value: not value)
+    """The source represents list-price usage, not a billed amount."""
     discarded: bool = Field(default=False, exclude_if=lambda value: not value)
     """Billed response discarded before completion; never advances conversation context."""
     timestamp: float | None = Field(default_factory=time.time)
@@ -144,7 +155,11 @@ class TurnUsage(BaseModel):
 
     @field_validator("raw_usage", mode="before")
     @classmethod
-    def snapshot_raw_usage(cls, value: object | None) -> JsonValue:
+    def snapshot_raw_usage(cls, value: object | None, info: ValidationInfo) -> object:
+        # The JSON parser already detached the entire tree. Still validate it
+        # as JsonValue, but don't walk it again looking for live SDK objects.
+        if info.mode == "json":
+            return value
         return snapshot_json_value(value)
 
     @model_validator(mode="after")
@@ -168,6 +183,11 @@ class TurnUsage(BaseModel):
         if self.prompt.total is None or self.completion.total is None:
             return None
         return self.prompt.total + self.completion.total
+
+    @property
+    def effective_context_tokens(self) -> int | None:
+        """Use the provider's context measurement, including an explicit zero."""
+        return self.context_tokens if self.context_tokens is not None else self.total
 
 
 @dataclass(frozen=True, slots=True)
@@ -674,6 +694,15 @@ class UsageAccumulator(BaseModel):
         request = _request_usage.get()
         return request if request is not None and request.source is self else None
 
+    def add_subagent_turn(self, turn: TurnUsage, subtotal: UsageAccumulator) -> None:
+        """Include delegated spend in totals, not in context or active request metrics."""
+        merged = turn.model_copy(deep=True)
+        merged._merged_subagent = True
+        self.turns.append(merged)
+        direct = turn.model_copy(deep=True)
+        direct._merged_subagent = False
+        subtotal.add_turn(direct)
+
     def add_turn(self, turn: TurnUsage) -> None:
         if not turn.discarded:
             self._context_estimate = None
@@ -691,10 +720,6 @@ class UsageAccumulator(BaseModel):
         if (turn.prompt.cache_read or 0) > 0 or (turn.prompt.cache_write or 0) > 0:
             self.last_cache_activity_time = turn.timestamp
 
-    def count_tools(self, tool_calls: int) -> None:
-        if self.turns:
-            self.turns[-1].tool_calls = tool_calls
-
     def record_timing(self, timing: InferenceTiming, *, start_index: int) -> None:
         """Attach request timing to the final attempt recorded since ``start_index``."""
         if len(self.turns) > start_index:
@@ -710,8 +735,8 @@ class UsageAccumulator(BaseModel):
         if self._context_estimate is not None:
             return self._context_estimate
         for turn in reversed(self.turns):
-            if not turn.discarded:
-                return turn.context_tokens if turn.context_tokens is not None else turn.total
+            if not turn.discarded and not turn.merged_subagent:
+                return turn.effective_context_tokens
         return None
 
     @computed_field

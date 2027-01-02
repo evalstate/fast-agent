@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.cli.runtime.run_request import ExecutionMode
     from fast_agent.core.agent_card_types import AgentCardData
 
@@ -44,16 +43,6 @@ class ShellCwdCreationResult:
 
     created_paths: list[Path]
     errors: list[ShellCwdCreationError]
-
-
-@runtime_checkable
-class ShellRuntimeConfiguredAgent(Protocol):
-    """Runtime agent surface required for shell cwd validation."""
-
-    @property
-    def shell_runtime_enabled(self) -> bool: ...
-
-    config: "AgentConfig"
 
 
 def resolve_missing_shell_cwd_policy(
@@ -128,49 +117,6 @@ def collect_shell_cwd_issues(
             shell_enabled=config.shell,
             skills_configured=bool(config.skill_manifests),
         ):
-            continue
-
-        resolved_cwd = _resolve_configured_cwd(configured_cwd, base_dir)
-        if not resolved_cwd.exists():
-            issues.append(
-                ShellCwdIssue(
-                    agent_name=agent_name,
-                    configured_path=configured_cwd,
-                    resolved_path=resolved_cwd,
-                    kind="missing",
-                )
-            )
-            continue
-
-        if not resolved_cwd.is_dir():
-            issues.append(
-                ShellCwdIssue(
-                    agent_name=agent_name,
-                    configured_path=configured_cwd,
-                    resolved_path=resolved_cwd,
-                    kind="not_directory",
-                )
-            )
-
-    return issues
-
-
-def collect_shell_cwd_issues_from_runtime_agents(
-    agents: Mapping[str, object],
-    *,
-    cwd: Path | None = None,
-) -> list[ShellCwdIssue]:
-    """Collect invalid shell cwd entries from instantiated runtime agents."""
-    base_dir = cwd or Path.cwd()
-    issues: list[ShellCwdIssue] = []
-
-    for agent_name in sorted(agents):
-        agent = agents[agent_name]
-        if not isinstance(agent, ShellRuntimeConfiguredAgent) or not agent.shell_runtime_enabled:
-            continue
-
-        configured_cwd = agent.config.cwd
-        if not isinstance(configured_cwd, Path):
             continue
 
         resolved_cwd = _resolve_configured_cwd(configured_cwd, base_dir)

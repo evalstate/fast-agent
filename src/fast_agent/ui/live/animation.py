@@ -6,13 +6,13 @@ import functools
 import math
 import random
 import time
+from dataclasses import dataclass
 
-# Exact 110ms per-frame cadence matching classic fast-agent `_BRAILLE_DENSE["interval"] = 110`.
 SPINNER_FRAME_SECONDS: float = 0.110
 
 
 def current_spinner_tick(now: float | None = None) -> int:
-    """Return the monotonic 110ms spinner frame index matching classic fast-agent."""
+    """Return the monotonic 110ms spinner frame index."""
     ts = time.monotonic() if now is None else now
     return int(ts / SPINNER_FRAME_SECONDS)
 
@@ -64,12 +64,45 @@ TV_LINE_TICKS = len(_TV_LINE_FRAMES)
 TV_SWITCH_OFF_TICKS = TV_LINE_TICKS + 3 + 3  # Phosphor dot, then darkness.
 
 
-def render_tv_static(cells: int, rng: random.Random, *, ascii_mode: bool = False) -> str:
-    """Randomize the texture without pulsing the overall brightness."""
+@dataclass(frozen=True, slots=True)
+class StartupSnowRamp:
+    """Braille dot fill in percent, with ramp times in seconds since startup."""
+
+    early: int = 30
+    late: int = 75
+    start: float = 2.0
+    end: float = 9.0
+
+    def density_at(self, elapsed: float) -> float:
+        fraction = min(1.0, max(0.0, (elapsed - self.start) / (self.end - self.start)))
+        return (self.early + (self.late - self.early) * fraction) / 100
+
+
+DEFAULT_STARTUP_SNOW_RAMP = StartupSnowRamp()
+
+
+def render_tv_static(
+    cells: int, rng: random.Random, *, ascii_mode: bool = False, density: float = 0.45
+) -> str:
+    """Randomize the texture at a fixed dot fill for this frame."""
     if ascii_mode:
         return "".join(rng.choices(".:;*+", k=cells))
-    dots = rng.sample(range(cells * 8), round(cells * 8 * 0.45))
+    dots = rng.sample(range(cells * 8), round(cells * 8 * density))
     return _render_braille_lit(cells, {divmod(dot, 4) for dot in dots})
+
+
+def render_startup_tv_static(
+    cells: int,
+    elapsed: float,
+    *,
+    ascii_mode: bool = False,
+    ramp: StartupSnowRamp = DEFAULT_STARTUP_SNOW_RAMP,
+) -> str:
+    # Use the frame clock for both the seed and the fill so repainting the
+    # same frame (e.g. while typing) does not change the snow.
+    tick = int(elapsed / TV_FRAME_SECONDS)
+    density = ramp.density_at(tick * TV_FRAME_SECONDS)
+    return render_tv_static(cells, random.Random(tick), ascii_mode=ascii_mode, density=density)
 
 
 def render_tv_switch_off(cells: int, tick: int, *, ascii_mode: bool = False) -> str:

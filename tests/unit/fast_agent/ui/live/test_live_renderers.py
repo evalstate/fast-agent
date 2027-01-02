@@ -9,6 +9,8 @@ import pytest
 
 if TYPE_CHECKING:
     from rich.text import Text
+
+    from fast_agent.types.view_mode import LiveDetailLevel
 from rich.cells import cell_len
 
 from fast_agent.ui.live.model import (
@@ -1044,11 +1046,38 @@ def test_payload_capping_cache_and_expanded_ceiling() -> None:
     assert len(updates) == 2
 
 
-def test_mcp_event_disclosure_in_scrollback_and_fullscreen() -> None:
+def test_event_steps_name_the_operation_and_target_once() -> None:
+    from fast_agent.ui.live.rollup import render_step_rows
+
+    reducer = ActivityReducer(SessionActivityStore())
+    reducer.begin_turn("Set a clock", agent_name="dev")
+    cell = reducer.start_sandbox_cell("sandbox", "await events()")
+    reducer.start_sandbox_child_call(
+        "sub", "events", {"action": "subscribe", "server": "croncierge", "name": "clocks"}
+    )
+    reducer.finish_sandbox_child_call("sub")
+    reducer.finish_sandbox_cell("sandbox", result_text="ok")
+    row = reducer.start_tool_call(
+        "events", {"action": "unsubscribe", "id": "sub-123"}, tool_use_id="unsub"
+    )
+    assert row is not None
+    reducer.finish_tool_call("unsub")
+
+    [subscribe] = render_step_rows(cell, cols=80)
+    [unsubscribe] = render_step_rows(row, cols=80)
+    assert subscribe.plain.endswith("events subscribe croncierge/clocks")
+    assert unsubscribe.plain.endswith("events unsubscribe sub-123")
+    assert "events events" not in subscribe.plain + unsubscribe.plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["none", "minimal", "calm", "detail"])
+async def test_mcp_event_disclosure_in_scrollback_and_fullscreen(mode: LiveDetailLevel) -> None:
     from fast_agent.mcp.events_extension import EventOccurrence
     from fast_agent.mcp.events_subscriptions import EventInboxItem, build_event_prompt_message
     from fast_agent.ui.live.model import LifecycleNoticeItem
-    from fast_agent.ui.live.widgets import LifecycleWhisperWidget
+    from fast_agent.ui.live.widgets import ChromeStatic, LifecycleWhisperWidget, PayloadStatic
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
 
     event = EventInboxItem(
         "event",
@@ -1062,26 +1091,46 @@ def test_mcp_event_disclosure_in_scrollback_and_fullscreen() -> None:
             data={"result": "finished"},
         ),
     )
-    reducer = ActivityReducer(SessionActivityStore())
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
     turn = reducer.begin_wake_turn(build_event_prompt_message([event]), agent_name="dev")
     [notice] = turn.items
+    reducer.end_turn()
     assert isinstance(notice, LifecycleNoticeItem)
-    widget = LifecycleWhisperWidget(notice)
-    for mode in ("minimal", "detail", "calm"):
-        widget.disclosure = mode
-        [part] = render_item_parts(notice, cols=80, detail=mode)
-        for text in (part.text.plain, widget._render_header().plain):
-            assert "events · jobs/job.done" in text
-            if mode == "detail":
-                assert '"result": "finished"' in text
-                assert "subscription sub-123" in text
-            else:
-                assert "\n" not in text
-                assert text.endswith("events · jobs/job.done")
+    [part] = render_item_parts(notice, cols=80, detail=mode)
+    assert "events · jobs/job.done" in part.text.plain
+    if mode == "detail":
+        assert '"result": "finished"' in part.text.plain
+        assert "subscription sub-123" in part.text.plain
+    else:
+        assert "\n" not in part.text.plain
 
     [narrow] = render_item_parts(notice, cols=18, detail="minimal")
     assert "\n" not in narrow.text.plain
     assert cell_len(narrow.text.plain) <= 18
+
+    app = WorkbenchApp(store=store, default_agent="dev", available_agents=["dev"])
+    app.disclosure = mode
+    async with app.run_test(size=(90, 28)) as pilot:
+        await pilot.pause()
+        card = app.query_one(LifecycleWhisperWidget)
+        header = card.query_one("#whisper-header", ChromeStatic)
+        body = card.query_one("#whisper-body", PayloadStatic)
+        assert card in app._list_expandable_widgets()
+        assert body.display == (mode == "detail")
+        if body.display:
+            await pilot.click("#whisper-header")
+        assert not body.display
+        assert str(header.render()).rstrip() == "▸● events · jobs/job.done"
+        await pilot.click("#whisper-header")
+        assert str(header.render()).startswith("▾● events · jobs/job.done")
+        assert "finished" not in str(header.render())
+        assert body.display
+        assert '"result": "finished"' in str(body.render())
+        assert "subscription sub-123" in str(body.render())
+        card.focus()
+        await pilot.press("enter")
+        assert not body.display
 
 
 def test_auto_compact_notice_is_yellow_tidy_and_replaces_in_progress_line() -> None:

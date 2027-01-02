@@ -10,11 +10,11 @@ import asyncio
 import inspect
 import re
 import time
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 from fast_agent.integrations.hc_children import is_hc_message
-from fast_agent.ui.live.command_io import resolve_missing_draft_file_refs
+from fast_agent.ui.live.draft_tokens import resolve_missing_draft_file_refs
 from fast_agent.ui.live.model import BoundWakePayload, QueuedInputMessage
 from fast_agent.ui.live.queue_preview import wake_display
 from fast_agent.ui.live.sheet_host import notify_questionable_attachment
@@ -22,6 +22,7 @@ from fast_agent.ui.prompt.completion_adapter import CompletionCandidate, Complet
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from contextlib import AbstractContextManager
     from pathlib import Path
 
     from rich.text import Text
@@ -97,34 +98,53 @@ def copy_text_value(
     return bool(copy_text_pure(text))
 
 
-def normalize_editor_outcome(outcome: Any) -> tuple[str, int] | None:
-    """Normalise an external-editor result (``EditorOutcome`` or ``str``) into ``(text, cursor)``."""
-    from fast_agent.ui.prompt.editor import EditorOutcome
-
-    if isinstance(outcome, EditorOutcome):
-        return (outcome.text, outcome.cursor) if outcome.changed else None
-    if isinstance(outcome, str):
-        return (outcome, len(outcome))
-    return None
-
-
-async def invoke_editor_callable(
-    editor_fn: Callable[..., Any],
+async def run_host_editor(
     text: str,
+    cursor: int | None,
     *,
-    cursor: int | None = None,
+    suspend: AbstractContextManager[None] | None,
+    notify: Callable[[str], Any],
+    editor_fn: Callable[..., Any] | None,
     pass_cursor: bool = False,
-) -> Any:
-    """Invoke a sync or async editor callable without blocking the event loop."""
-    if pass_cursor:
-        if inspect.iscoroutinefunction(editor_fn):
-            return await editor_fn(text, cursor=cursor)
-        res = await asyncio.to_thread(editor_fn, text, cursor=cursor)
-        return await res if inspect.isawaitable(res) else res
-    if inspect.iscoroutinefunction(editor_fn):
-        return await editor_fn(text)
-    res = await asyncio.to_thread(editor_fn, text)
-    return await res if inspect.isawaitable(res) else res
+    draft: bool = False,
+) -> tuple[str, int] | None:
+    """Run one editor at a time with the terminal released, then report its result."""
+    from fast_agent.ui.prompt.editor import EditorOutcome, edit_in_external_editor_async
+
+    position = len(text) if cursor is None else max(0, min(cursor, len(text)))
+    if suspend is None and editor_fn is None:
+        return None
+    try:
+        with suspend if suspend is not None else nullcontext():
+            if editor_fn is None:
+                outcome = await edit_in_external_editor_async(text, cursor=position)
+            else:
+                kwargs = {"cursor": position} if pass_cursor else {}
+                if inspect.iscoroutinefunction(editor_fn):
+                    outcome = await editor_fn(text, **kwargs)
+                else:
+                    outcome = await asyncio.to_thread(editor_fn, text, **kwargs)
+                    if inspect.isawaitable(outcome):
+                        outcome = await outcome
+    except Exception as exc:
+        notify(f"editor error: {exc}")
+        return None
+
+    if isinstance(outcome, str):
+        return outcome, len(outcome)
+    if not isinstance(outcome, EditorOutcome):
+        return None
+    if outcome.error:
+        notify(outcome.error)
+    elif outcome.aborted:
+        notify("edit cancelled · draft unchanged")
+    elif outcome.changed:
+        if draft and outcome.cleared:
+            notify("draft cleared in editor · Ctrl+Z undo")
+        elif draft and outcome.editor_label:
+            notify(f"edited in {outcome.editor_label} · Ctrl+Z undo")
+        return outcome.text, outcome.cursor
+    return None
 
 
 class MissingFileRefTracker:
@@ -527,6 +547,7 @@ class LiveHostServices:
         world = self.store.world
         spec = await run_live_model_selection(
             run_sheet,
+            settings=settings,
             insert=True,
             initial_query=ref.query,
             config_path=settings._config_file,
@@ -564,7 +585,6 @@ __all__ = [
     "copy_text_value",
     "dispatch_plugin_shortcut",
     "flush_expired_chord",
-    "invoke_editor_callable",
-    "normalize_editor_outcome",
+    "run_host_editor",
     "text_cache_key",
 ]

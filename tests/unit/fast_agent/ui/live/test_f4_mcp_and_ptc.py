@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -14,6 +15,9 @@ from fast_agent.ui.live.background_monitor import idle_cache_and_wake_status_pum
 from fast_agent.ui.live.model import SessionActivityStore
 from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.renderers import render_inspector_lines
+
+if TYPE_CHECKING:
+    from mcp_types import CallToolResult
 
 
 class _LocalStatuses:
@@ -135,3 +139,52 @@ async def test_f4_refreshes_without_waiting_for_turn_completion(
         pump.cancel()
         with suppress(asyncio.CancelledError):
             await pump
+
+
+@pytest.mark.asyncio
+async def test_f4_shows_redacted_helper_activity_even_when_keys_do_not_change() -> None:
+
+    from fast_agent.config import ProgrammaticToolCallingSettings
+    from fast_agent.ptc import ProgrammaticToolRuntime
+
+    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    runtime.model_tools([])
+    agent = SimpleNamespace(ptc_enabled=True, ptc_store=runtime.store)
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    reducer.set_active_agent("first")
+
+    async def no_tools(*_args: object) -> CallToolResult:
+        pytest.fail("inspecting a helper must not call tools")
+
+    def view(width: int) -> str:
+        lines = render_inspector_lines(store, cols=width, tab="mcp", no_color=True)
+        assert all(line.cell_len <= width for line in lines)
+        return "\n".join(line.plain for line in lines)
+
+    source = 'def label(n: int, prefix="not for display"):\n    return prefix + str(n)'
+    save = f'await store("helper", {source!r})'
+    load = 'exec(await load("helper"))\nlabel(7)'
+    try:
+        result = await runtime.execute({"code": save}, no_tools, model_name="first-model")
+        assert not result.is_error and reducer.sync_mcp_and_ptc(agent)
+        text = view(96)
+        assert "stored(): helper" in text and "Helpers · 1" in text
+        assert "label(n: int, prefix=…)" in text and "not checked" in text
+        assert "first-model" in text and "/helpers" in text
+        assert "not for display" not in repr(store.world.sandbox_helpers) + text
+        assert "return prefix" not in repr(store.world.sandbox_helpers) + text
+        assert not reducer.sync_mcp_and_ptc(agent)
+        result = await runtime.execute({"input": load}, no_tools, model_name="second-model")
+        assert not result.is_error and reducer.sync_mcp_and_ptc(agent)
+        assert "1 reload" in view(96)
+        assert "/helpers" in view(32)
+        assert not reducer.sync_mcp_and_ptc(agent)
+        runtime.store.restore(runtime.store.to_state())
+        assert reducer.sync_mcp_and_ptc(agent)
+        assert "restored · source only" in view(96)
+        reducer.set_active_agent("second")
+        assert "Helpers" not in view(96)
+        assert not store.world.sandbox_helpers
+    finally:
+        await runtime.close()

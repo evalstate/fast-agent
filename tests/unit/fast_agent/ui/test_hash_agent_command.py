@@ -1,10 +1,10 @@
 """Tests for HashAgentCommand (# command) functionality."""
 
 import pytest
-from prompt_toolkit.document import Document
 
 from fast_agent.ui.command_payloads import HashAgentCommand
-from fast_agent.ui.enhanced_prompt import AgentCompleter, parse_special_input
+from fast_agent.ui.prompt.completer import CompletionEngine
+from fast_agent.ui.prompt.parser import parse_special_input
 
 
 class TestParseHashAgentCommand:
@@ -66,15 +66,15 @@ class TestParseHashAgentCommand:
         assert result.quiet is False
 
 
-class TestHashAgentCompleter:
+class TestHashCompletionEngine:
     """Tests for # command completion."""
 
     def test_hash_completer_shows_agents(self):
         """Test that # prefix shows agent completions."""
-        completer = AgentCompleter(agents=["test_agent", "other_agent"])
+        completer = CompletionEngine(agents=["test_agent", "other_agent"])
 
-        doc = Document("#te", cursor_position=3)
-        completions = list(completer.get_completions(doc, None))
+        doc = "#te"
+        completions = list(completer.complete(doc))
         texts = [c.text for c in completions]
 
         assert len(completions) == 1
@@ -83,10 +83,10 @@ class TestHashAgentCompleter:
 
     def test_hash_completer_shows_all_matching_agents(self):
         """Test that all matching agents are shown."""
-        completer = AgentCompleter(agents=["agent_one", "agent_two", "other"])
+        completer = CompletionEngine(agents=["agent_one", "agent_two", "other"])
 
-        doc = Document("#agent", cursor_position=6)
-        completions = list(completer.get_completions(doc, None))
+        doc = "#agent"
+        completions = list(completer.complete(doc))
         texts = [c.text for c in completions]
 
         assert len(completions) == 2
@@ -95,30 +95,30 @@ class TestHashAgentCompleter:
 
     def test_hash_completer_case_insensitive(self):
         """Test that completion is case insensitive."""
-        completer = AgentCompleter(agents=["TestAgent"])
+        completer = CompletionEngine(agents=["TestAgent"])
 
-        doc = Document("#test", cursor_position=5)
-        completions = list(completer.get_completions(doc, None))
+        doc = "#test"
+        completions = list(completer.complete(doc))
         texts = [c.text for c in completions]
 
         assert "TestAgent " in texts
 
     def test_hash_completer_stops_after_space(self):
         """Test that completion stops after agent name and space."""
-        completer = AgentCompleter(agents=["test_agent"])
+        completer = CompletionEngine(agents=["test_agent"])
 
-        doc = Document("#test_agent ", cursor_position=12)
-        completions = list(completer.get_completions(doc, None))
+        doc = "#test_agent "
+        completions = list(completer.complete(doc))
 
         # Should return nothing - user is now typing the message
         assert len(completions) == 0
 
     def test_quiet_hash_completer_shows_agents(self):
         """Test that ## prefix shows agent completions."""
-        completer = AgentCompleter(agents=["test_agent", "other_agent"])
+        completer = CompletionEngine(agents=["test_agent", "other_agent"])
 
-        doc = Document("##te", cursor_position=4)
-        completions = list(completer.get_completions(doc, None))
+        doc = "##te"
+        completions = list(completer.complete(doc))
         texts = [c.text for c in completions]
 
         assert len(completions) == 1
@@ -126,10 +126,10 @@ class TestHashAgentCompleter:
 
     def test_quiet_hash_completer_stops_after_space(self):
         """Test that ## completion stops after the agent name and a space."""
-        completer = AgentCompleter(agents=["test_agent"])
+        completer = CompletionEngine(agents=["test_agent"])
 
-        doc = Document("##test_agent ", cursor_position=13)
-        completions = list(completer.get_completions(doc, None))
+        doc = "##test_agent "
+        completions = list(completer.complete(doc))
 
         assert len(completions) == 0
 
@@ -137,7 +137,7 @@ class TestHashAgentCompleter:
         """Test that completion metadata shows agent type."""
         from fast_agent.agents.agent_types import AgentType
 
-        completer = AgentCompleter(
+        completer = CompletionEngine(
             agents=["basic_agent", "orchestrator"],
             agent_types={
                 "basic_agent": AgentType.BASIC,
@@ -145,8 +145,8 @@ class TestHashAgentCompleter:
             },
         )
 
-        doc = Document("#basic", cursor_position=6)
-        completions = list(completer.get_completions(doc, None))
+        doc = "#basic"
+        completions = list(completer.complete(doc))
 
         assert len(completions) == 1
         # Metadata should include "# " prefix to distinguish from @ completions
@@ -155,19 +155,19 @@ class TestHashAgentCompleter:
 
     def test_hash_completer_no_agents(self):
         """Test completion with no agents."""
-        completer = AgentCompleter(agents=[])
+        completer = CompletionEngine(agents=[])
 
-        doc = Document("#te", cursor_position=3)
-        completions = list(completer.get_completions(doc, None))
+        doc = "#te"
+        completions = list(completer.complete(doc))
 
         assert len(completions) == 0
 
     def test_hash_completer_empty_prefix(self):
         """Test completion with just # shows all agents."""
-        completer = AgentCompleter(agents=["agent1", "agent2"])
+        completer = CompletionEngine(agents=["agent1", "agent2"])
 
-        doc = Document("#", cursor_position=1)
-        completions = list(completer.get_completions(doc, None))
+        doc = "#"
+        completions = list(completer.complete(doc))
         texts = [c.text for c in completions]
 
         assert len(completions) == 2

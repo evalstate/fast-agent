@@ -18,8 +18,9 @@ from fast_agent.llm.provider.openai.xai_oauth import XAI_OAUTH_ONLY_MODELS
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import format_reasoning_setting
 from fast_agent.ui.model_picker_common import (
-    REFER_TO_DOCS_PROVIDERS,
+    MANUAL_MODEL_PROVIDERS,
     build_snapshot,
+    builtin_preset_default_query_pairs,
     has_explicit_provider_prefix,
     oauth_credential_summary,
 )
@@ -46,7 +47,7 @@ class ModelMention:
 
 _EXCLUDED_PROVIDERS = frozenset(
     {
-        *REFER_TO_DOCS_PROVIDERS,
+        *MANUAL_MODEL_PROVIDERS,
         Provider.FAST_AGENT,
         Provider.GENERIC,
         Provider.OPENRESPONSES,
@@ -139,15 +140,8 @@ def _parse_route(raw: str) -> ParsedModelSpec | None:
 def _qualified_spec(parsed: ParsedModelSpec) -> str | None:
     """Keep model query overrides, including defaults provided by a built-in alias."""
     source, _, explicit = parsed.raw_input.partition("?")
-    preset_base = source.rsplit(":", 1)[0]
-    _, _, defaults = ModelFactory.MODEL_PRESETS.get(preset_base, "").partition("?")
     explicit_pairs = parse_qsl(explicit, keep_blank_values=True)
-    explicit_keys = {key for key, _ in explicit_pairs}
-    pairs = [
-        (key, value)
-        for key, value in parse_qsl(defaults, keep_blank_values=True)
-        if key not in explicit_keys
-    ] + explicit_pairs
+    pairs = builtin_preset_default_query_pairs(source, explicit_pairs) + explicit_pairs
     base = f"{parsed.provider.config_name}.{parsed.model_name}"
     if not pairs:
         return base

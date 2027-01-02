@@ -153,6 +153,8 @@ def test_system_bundle_keeps_only_system_roots(stores: Stores, location: str) ->
     bundle.write_bytes(stores.private.bundle.read_bytes())
     trust = resolve_provider_tls("auto")
     assert trust.source == "system" and not trust.fallback
+    assert trust.context.verify_flags & ssl.VERIFY_X509_STRICT
+    assert trust.context.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN
     assert trust.context.get_ca_certs(binary_form=True) == [stores.private.der]
     _handshake(trust.context, stores.private.server)
     with pytest.raises(ssl.SSLCertVerificationError):

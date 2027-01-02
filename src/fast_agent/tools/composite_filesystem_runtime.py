@@ -43,10 +43,12 @@ def unsupported_filesystem_tool_result(name: str) -> CallToolResult:
     )
 
 
-def _primary_owns_tool_name(primary: FilesystemRuntime, tool_name: str) -> bool:
+def _delegation_reserves_tool_name(runtime: FilesystemRuntime, tool_name: str) -> bool:
     if tool_name not in {READ_TEXT_FILE_TOOL_NAME, WRITE_TEXT_FILE_TOOL_NAME}:
         return False
-    return primary.metadata().get("type") == ACP_FILESYSTEM_TOOL_SOURCE
+    if isinstance(runtime, CompositeFilesystemRuntime):
+        return runtime.reserves_tool_name(tool_name)
+    return runtime.metadata().get("type") == ACP_FILESYSTEM_TOOL_SOURCE
 
 
 class CompositeFilesystemRuntime:
@@ -62,9 +64,19 @@ class CompositeFilesystemRuntime:
 
     @property
     def tools(self) -> list[Tool]:
+        fallback_tools = [
+            tool
+            for tool in self.fallback.tools
+            if not _delegation_reserves_tool_name(self.primary, tool.name)
+        ]
         return unique_preserve_order(
-            [*self.primary.tools, *self.fallback.tools],
-            key=lambda tool: tool.name,
+            [*self.primary.tools, *fallback_tools], key=lambda tool: tool.name
+        )
+
+    def reserves_tool_name(self, name: str) -> bool:
+        """Keep delegated read/write names reserved even when the client cannot serve them."""
+        return _delegation_reserves_tool_name(self.primary, name) or _delegation_reserves_tool_name(
+            self.fallback, name
         )
 
     def runtime_for_tool(self, name: str) -> FilesystemRuntime | None:
@@ -112,7 +124,7 @@ def _runtime_for_tool(
 ) -> FilesystemRuntime | None:
     if _runtime_supports_tool(primary, tool_name):
         return primary
-    if _primary_owns_tool_name(primary, tool_name):
+    if _delegation_reserves_tool_name(primary, tool_name):
         return None
     if _runtime_supports_tool(fallback, tool_name):
         return fallback

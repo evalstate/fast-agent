@@ -36,7 +36,7 @@ async def test_local_workers_inherit_only_live_capture(
 import json, sys
 if sys.argv[1] == "get":
     address = sys.argv[2]
-    parents = {{"t2": "t1", "t3": "t2", "t4": "t1"}}
+    parents = {{"t2": "t1", "t3": "t2", "t4": "t1", "t5": "t2"}}
     print(json.dumps({{"address": address, "parent": parents.get(address)}}))
 elif sys.argv[1] == "server":
     print('{{"core": {{"id": "offline"}}}}')
@@ -104,12 +104,20 @@ else:
                 await anext(changes)
 
     explicit = tmp_path / "override.atif.jsonl"
-    async with cli("t1", "--atif2", str(output), "--atif2-exclude-tool-errors"):
+    standalone = tmp_path / "standalone.atif.jsonl"
+    async with cli(
+        "t1", "--atif2", str(output), "--atif2-with-session", "--atif2-exclude-tool-errors"
+    ):
         await ready("t1")
         async with cli("t2"):
             await ready("t2")
-            async with cli("t3", "--atif2", str(explicit)):
+            async with cli("t3", "--atif2", str(explicit), "--atif2-with-session"):
                 pass
+            sessions = set(home.rglob("session.json"))
+            assert sessions
+            async with cli("t5", "--atif2", str(standalone)):
+                pass
+            assert set(home.rglob("session.json")) == sessions
         (worker,) = (tmp_path / "coordinator.children").glob("*.atif.jsonl")
         assert not output.exists()
         assert "worker-turn" in worker.read_text()
@@ -125,6 +133,7 @@ else:
     root, child = lineage(output), lineage(worker)
     assert child["parent_run_id"] == child["root_run_id"] == root["run_id"]
     assert child["run_id"] != root["run_id"]
+    assert "parent_run_id" not in lineage(standalone)
     grandchild = lineage(explicit)
     assert grandchild["parent_run_id"] == child["run_id"]
     assert grandchild["root_run_id"] == root["run_id"]

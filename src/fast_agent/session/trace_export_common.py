@@ -47,14 +47,6 @@ def parse_timestamp(value: object) -> datetime | None:
     return None
 
 
-def message_timestamp(message: Mapping[object, object]) -> datetime | None:
-    for key in ("timestamp", "created_at", "started_at", "completed_at"):
-        timestamp = parse_timestamp(message.get(key))
-        if timestamp is not None:
-            return timestamp
-    return None
-
-
 def utc_timestamp_millis(value: datetime) -> str:
     return normalize_utc(value).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 

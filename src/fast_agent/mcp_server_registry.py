@@ -6,11 +6,14 @@ Client construction and lifecycle ownership live in the MCP client gateway.
 
 from __future__ import annotations
 
+from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Literal
 
 from fast_agent.core.logging.logger import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from mcp_types import ServerCapabilities
 
     from fast_agent.config import MCPServerSettings, Settings
@@ -20,35 +23,76 @@ logger = get_logger(__name__)
 type ServerOrigin = Literal["central", "card", "runtime"]
 
 
+class _SessionDefinitions(MutableMapping[str, "MCPServerSettings"]):
+    """Store session definitions locally and resolve shared names against the live root."""
+
+    def __init__(self, root: ServerRegistry) -> None:
+        self._root = root
+        self._local: dict[str, MCPServerSettings] = {}
+
+    def __getitem__(self, name: str) -> MCPServerSettings:
+        if name in self._local:
+            return self._local[name]
+        if self._root._shared_origin(name) is not None:
+            return self._root.registry[name]
+        raise KeyError(name)
+
+    def __setitem__(self, name: str, config: MCPServerSettings) -> None:
+        self._local[name] = config
+
+    def __delitem__(self, name: str) -> None:
+        del self._local[name]
+
+    def __iter__(self) -> Iterator[str]:
+        yield from (
+            name
+            for name in self._root.registry
+            if name not in self._local and self._root._shared_origin(name) is not None
+        )
+        yield from self._local
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
 class ServerRegistry:
-    """
-    Maps MCP Server configurations to names; can be populated from a YAML file (other formats soon)
+    """Map MCP server names to definitions and track ownership and capability state."""
 
-    Attributes:
-        config_path (str): Path to the YAML configuration file.
-        registry (dict[str, MCPServerSettings]): Loaded server configurations.
-    """
-
-    registry: dict[str, MCPServerSettings]
+    registry: MutableMapping[str, MCPServerSettings]
 
     def __init__(
         self,
         config: Settings | None = None,
+        *,
+        _shared_root: ServerRegistry | None = None,
     ) -> None:
-        """
-        Initialize the ServerRegistry with a configuration file.
-
-        Args:
-            config (Settings): The Settings object containing the server configurations.
-            config_path (str): Path to the YAML configuration file.
-        """
+        """Initialize from configured definitions, or read through to a shared root."""
         self._capabilities: dict[str, ServerCapabilities] = {}
         self._config = config
-        loaded = config.mcp.servers if config is not None and config.mcp is not None else {}
-        self.registry = {name: settings.model_copy(deep=True) for name, settings in loaded.items()}
-        self._origins: dict[str, ServerOrigin] = dict.fromkeys(self.registry, "central")
+        self._shared_root = _shared_root
+        if _shared_root is None:
+            loaded = config.mcp.servers if config is not None and config.mcp is not None else {}
+            self.registry = {
+                name: settings.model_copy(deep=True) for name, settings in loaded.items()
+            }
+            self._origins: dict[str, ServerOrigin] = dict.fromkeys(self.registry, "central")
+        else:
+            self.registry = _SessionDefinitions(_shared_root)
+            self._origins = {}
+        self._shared_runtime_owners: dict[str, set[str]] = {}
         self._runtime_owners: dict[str, set[str]] = {}
         self._attachment_owners: dict[str, set[str]] = {}
+
+    def for_acp_session(self) -> ServerRegistry:
+        """Give a new agent graph private runtime and attachment state."""
+        root = self._shared_root or self
+        return ServerRegistry(config=root._config, _shared_root=root)
+
+    def _shared_origin(self, name: str) -> ServerOrigin | None:
+        origin = self._origins.get(name)
+        if origin in {"central", "card"} or name in self._shared_runtime_owners:
+            return origin
+        return None
 
     def register_central(self, server_name: str, config: MCPServerSettings) -> None:
         self._register(server_name, config, "central")
@@ -62,42 +106,45 @@ class ServerRegistry:
         config: MCPServerSettings,
         *,
         owner: str = "process",
+        shared_with_acp_sessions: bool = False,
     ) -> None:
-        origin = self._origins.get(server_name)
+        origin = self._validate_runtime_registration(server_name, config)
+        if origin is None:
+            self._register(server_name, config, "runtime")
+        elif server_name not in self._origins:
+            # A global declaration can be used, not claimed or replaced by a session.
+            return
+        self._runtime_owners.setdefault(server_name, set()).add(owner)
+        if shared_with_acp_sessions:
+            self._shared_runtime_owners.setdefault(server_name, set()).add(owner)
+
+    def _validate_runtime_registration(
+        self, server_name: str, config: MCPServerSettings
+    ) -> ServerOrigin | None:
+        origin = self.get_server_origin(server_name)
         if origin in {"central", "card"}:
             raise ValueError(
                 f"Runtime MCP server '{server_name}' collides with {origin} configuration"
             )
-        if origin == "runtime":
-            existing = self.registry[server_name]
-            if existing != config:
-                raise ValueError(
-                    f"Runtime MCP server '{server_name}' is already registered with different settings"
-                )
-            self._runtime_owners.setdefault(server_name, set()).add(owner)
-            return
-        self._register(server_name, config, "runtime")
-        self._runtime_owners[server_name] = {owner}
+        if origin == "runtime" and self.registry[server_name] != config:
+            raise ValueError(
+                f"Runtime MCP server '{server_name}' is already registered with different settings"
+            )
+        return origin
 
     def register_runtime_batch(
         self,
         servers: dict[str, MCPServerSettings],
         *,
         owner: str = "process",
+        shared_with_acp_sessions: bool = False,
     ) -> None:
         for server_name, config in servers.items():
-            origin = self._origins.get(server_name)
-            if origin in {"central", "card"}:
-                raise ValueError(
-                    f"Runtime MCP server '{server_name}' collides with {origin} configuration"
-                )
-            if origin == "runtime" and self.registry[server_name] != config:
-                raise ValueError(
-                    f"Runtime MCP server '{server_name}' is already registered "
-                    "with different settings"
-                )
+            self._validate_runtime_registration(server_name, config)
         for server_name, config in servers.items():
-            self.register_runtime(server_name, config, owner=owner)
+            self.register_runtime(
+                server_name, config, owner=owner, shared_with_acp_sessions=shared_with_acp_sessions
+            )
 
     def replace_card_servers(self, servers: dict[str, MCPServerSettings]) -> None:
         conflicts = [
@@ -120,6 +167,11 @@ class ServerRegistry:
             return False
         owners = self._runtime_owners.get(server_name, set())
         owners.discard(owner)
+        shared = self._shared_runtime_owners.get(server_name)
+        if shared is not None:
+            shared.discard(owner)
+            if not shared:
+                self._shared_runtime_owners.pop(server_name)
         if owners:
             return False
         self.registry.pop(server_name, None)
@@ -148,7 +200,10 @@ class ServerRegistry:
         return frozenset(self._attachment_owners.get(server_name, set()))
 
     def get_server_origin(self, server_name: str) -> ServerOrigin | None:
-        return self._origins.get(server_name)
+        origin = self._origins.get(server_name)
+        if origin is None and self._shared_root is not None:
+            return self._shared_root._shared_origin(server_name)
+        return origin
 
     def _register(
         self,
@@ -160,6 +215,7 @@ class ServerRegistry:
         self._origins[server_name] = origin
         if origin != "runtime":
             self._runtime_owners.pop(server_name, None)
+            self._shared_runtime_owners.pop(server_name, None)
         self.clear_server_capabilities(server_name)
 
     def get_server_config(self, server_name: str) -> MCPServerSettings | None:

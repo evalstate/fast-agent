@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import parse_qsl
 
 from fast_agent.config import get_settings
 from fast_agent.constants import DEFAULT_HOME_DIR, FAST_AGENT_RUNTIME_HOME
 from fast_agent.core.exceptions import ModelConfigError
-from fast_agent.llm.model_overlays import load_model_overlay_registry
+from fast_agent.llm.model_overlays import load_model_overlay_registry, resolve_model_overlay_paths
 from fast_agent.llm.model_selection import CatalogModelEntry, ModelSelectionCatalog
 from fast_agent.llm.provider.anthropic.vertex_config import anthropic_vertex_ready
 from fast_agent.llm.provider.google.vertex_config import (
@@ -18,9 +18,8 @@ from fast_agent.llm.provider.google.vertex_config import (
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import available_reasoning_values, format_reasoning_setting
-from fast_agent.utils.collections import unique_preserve_order
-from fast_agent.utils.count_display import format_count
-from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
+from fast_agent.paths import resolve_config_base
+from fast_agent.utils.huggingface_hub import get_huggingface_hub_token, get_huggingface_profile
 from fast_agent.utils.text import strip_str_to_none
 
 if TYPE_CHECKING:
@@ -33,6 +32,8 @@ if TYPE_CHECKING:
 ModelSource = Literal["curated", "all"]
 ModelAvailability = Literal["active", "attention", "inactive"]
 
+
+NO_HOME_SAVE_MESSAGE = "Saving models is disabled with --no-home."
 
 PICKER_PROVIDER_ORDER: tuple[Provider, ...] = (
     Provider.RESPONSES,
@@ -59,21 +60,17 @@ PICKER_PROVIDER_ORDER: tuple[Provider, ...] = (
     Provider.FAST_AGENT,
 )
 
-REFER_TO_DOCS_PROVIDERS: tuple[Provider, ...] = (
+MANUAL_MODEL_PROVIDERS: tuple[Provider, ...] = (
     Provider.OPENROUTER,
     Provider.AZURE,
     Provider.BEDROCK,
 )
 
-GENERIC_CUSTOM_MODEL_SENTINEL = "generic.__custom__"
 VERTEX_DOCTOR_COMMANDS = {
     provider.config_name: f"fast-agent model doctor --provider {provider.config_name}"
     for provider in (Provider.GOOGLE_VERTEX, Provider.ANTHROPIC_VERTEX)
 }
-LLAMACPP_PROVIDER_KEY = "llamacpp"
-LLAMACPP_IMPORT_SENTINEL = "llamacpp.__import__"
 PROVIDER_PREFIX_DELIMITERS = ("/", ".")
-ModelSpecTransform = Callable[[str], str]
 
 
 @dataclass(frozen=True)
@@ -92,7 +89,7 @@ class ProviderOption:
     disabled_reason: str | None = None
     credential_label: str | None = None
     oauth_pending: bool = False
-    oauth_ready: bool | None = None
+    oauth_ready: bool = False
 
     @property
     def option_key(self) -> str:
@@ -110,9 +107,6 @@ class ModelOption:
     preset_token: str | None = None
     fast: bool = False
     activation_action: ProviderActivation | None = None
-
-
-SyntheticProviderOptionFactory = Callable[[Provider], list[ModelOption] | None]
 
 
 @dataclass(frozen=True)
@@ -143,6 +137,7 @@ class ModelPickerSnapshot:
     providers: tuple[ProviderOption, ...]
     config_payload: dict[str, Any]
     overlay_access: dict[str, OverlayPickerAccess] = field(default_factory=dict)
+    overlay_home: Path | None = None
 
 
 def _azure_default_credential_is_active(config_payload: dict[str, Any]) -> bool:
@@ -166,6 +161,19 @@ class ProviderCredentialSummary:
     active: bool
     label: str | None = None
     disabled_reason: str | None = None
+
+
+async def preflight_copilot_auth(config_payload: dict[str, object]) -> bool:
+    """Check Copilot credentials without starting login or inference."""
+    from fast_agent.config import CopilotSettings
+    from fast_agent.llm.provider.copilot.broker import CopilotBroker
+
+    try:
+        settings = CopilotSettings.model_validate(config_payload.get("copilot") or {})
+        return await CopilotBroker(settings).has_credentials(timeout=2.0)
+    except Exception:
+        # Selection retains the activation flow and its actionable setup/auth errors.
+        return False
 
 
 def provider_credential_summary(
@@ -209,7 +217,9 @@ def provider_credential_summary(
         )
 
     if provider == Provider.HUGGINGFACE and _huggingface_hub_is_active(config_payload):
-        return ProviderCredentialSummary(active=True, label="hf login")
+        return ProviderCredentialSummary(
+            active=True, label="hf profile" if get_huggingface_profile() else "hf login"
+        )
 
     if provider == Provider.AZURE and _azure_default_credential_is_active(config_payload):
         return ProviderCredentialSummary(active=True, label="Azure default")
@@ -257,14 +267,11 @@ def _catalog_options_from_entries(
     *,
     provider: Provider,
     source: ModelSource,
-    spec_transform: ModelSpecTransform | None = None,
     filter_current: bool = True,
 ) -> list[ModelOption]:
-    transform = spec_transform or _identity_model_spec
-
     entry_options: list[ModelOption] = []
     for entry in entries:
-        spec = transform(entry.model)
+        spec = entry.model
         entry_options.append(
             ModelOption(
                 spec=spec,
@@ -289,19 +296,14 @@ def _catalog_options_from_entries(
             seen_identities.add(identity)
 
     for spec in _static_provider_models(provider):
-        transformed_spec = transform(spec)
-        identity = model_identity(transformed_spec)
+        identity = model_identity(spec)
         if identity is not None and identity in seen_identities:
             continue
         if identity is not None:
             seen_identities.add(identity)
-        options.append(ModelOption(spec=transformed_spec, label=f"{transformed_spec} (catalog)"))
+        options.append(ModelOption(spec=spec, label=f"{spec} (catalog)"))
 
     return options
-
-
-def _identity_model_spec(model_spec: str) -> str:
-    return model_spec
 
 
 def catalog_model_entry_tags(entry: CatalogModelEntry) -> tuple[str, ...]:
@@ -325,56 +327,14 @@ def format_catalog_model_entry_label(entry: CatalogModelEntry, *, spec: str | No
     return label
 
 
-def _generic_provider_model_options(_provider: Provider) -> list[ModelOption]:
-    return [
-        ModelOption(
-            spec=GENERIC_CUSTOM_MODEL_SENTINEL,
-            label="Enter local model string (e.g. llama3.2)",
-        )
-    ]
-
-
-def _refer_to_docs_provider_model_options(provider: Provider) -> list[ModelOption]:
-    return [
-        ModelOption(
-            spec=f"{provider.config_name}.refer-to-docs",
-            label="Refer to docs (provider-specific setup)",
-        )
-    ]
-
-
-_SYNTHETIC_PROVIDER_OPTION_FACTORIES: dict[Provider, SyntheticProviderOptionFactory] = {
-    Provider.GENERIC: _generic_provider_model_options,
-    **{provider: _refer_to_docs_provider_model_options for provider in REFER_TO_DOCS_PROVIDERS},
-}
-
-
-def _synthetic_provider_model_options(provider: Provider) -> list[ModelOption] | None:
-    factory = _SYNTHETIC_PROVIDER_OPTION_FACTORIES.get(provider)
-    if factory is None:
-        return None
-    return factory(provider)
-
-
 def model_options_for_option(
     option: ProviderOption,
     *,
     source: ModelSource,
 ) -> list[ModelOption]:
     provider = option.provider
-    if provider is not None:
-        synthetic_options = _synthetic_provider_model_options(provider)
-        if synthetic_options is not None:
-            return synthetic_options
-
-    if option.option_key == LLAMACPP_PROVIDER_KEY:
-        return [
-            ModelOption(
-                spec=LLAMACPP_IMPORT_SENTINEL,
-                label="Discover local llama.cpp models and write overlay",
-            )
-        ]
-
+    if provider in MANUAL_MODEL_PROVIDERS:
+        return [ModelOption(spec=f"{provider.config_name}.", label="Enter model ID…")]
     if option.overlay_group:
         return _catalog_options_from_entries(
             option.curated_entries,
@@ -413,28 +373,23 @@ def build_snapshot(
                 provider,
                 config_payload,
                 copilot_authenticated=copilot_authenticated,
-                defer_oauth=defer_oauth,
+                defer_oauth=defer_oauth or provider == Provider.XAI,
             )
         )
         for provider in PICKER_PROVIDER_ORDER
     }
-    active_providers = {
-        provider for provider, summary in credential_by_provider.items() if summary.active
-    }
-    # Keep catalog-configured providers (env/config) even if they are not in the
-    # picker order helper path above.
-    # The catalog fallback can refresh OAuth credentials. ADC is handled above.
-    if not defer_oauth and not defer_adc:
-        active_providers.update(
-            ModelSelectionCatalog.configured_providers(config_payload, defer_adc=True)
-        )
-
-    providers: list[ProviderOption] = []
-    overlay_registry = _load_overlay_registry_for_snapshot(
-        config_path=config_path,
-        config_payload=config_payload,
-        start_path=start_path,
+    # Fast requires OAuth even when ordinary Grok models have an API key.
+    # Check once per snapshot so exact entries and catalog rows agree.
+    xai_oauth = (
+        ProviderCredentialSummary(False) if defer_oauth else oauth_credential_summary(Provider.XAI)
     )
+    if not credential_by_provider[Provider.XAI].active:
+        credential_by_provider[Provider.XAI] = xai_oauth
+    providers: list[ProviderOption] = []
+    overlay_home = resolve_picker_home(
+        config_path=config_path, start_path=start_path, home=config_payload.get("home")
+    )
+    overlay_registry = load_model_overlay_registry(home=overlay_home)
     providers.append(_overlay_group(overlay_registry.overlays))
     for provider in PICKER_PROVIDER_ORDER:
         entries = tuple(
@@ -445,30 +400,18 @@ def build_snapshot(
             )
             if not entry.local
         )
-        has_special_picker_flow = (
-            provider in REFER_TO_DOCS_PROVIDERS or provider == Provider.GENERIC
-        )
+        has_special_picker_flow = provider in MANUAL_MODEL_PROVIDERS or provider == Provider.GENERIC
         if not entries and not has_special_picker_flow:
             continue
-        if provider == Provider.DEEPSEEK:
-            providers.append(
-                ProviderOption(
-                    provider=None,
-                    active=False,
-                    curated_entries=(),
-                    key=LLAMACPP_PROVIDER_KEY,
-                    display_name="llama.cpp",
-                )
-            )
         summary = credential_by_provider[provider]
         providers.append(
             ProviderOption(
                 provider=provider,
-                active=provider in active_providers,
+                active=summary.active,
                 curated_entries=entries,
-                display_name=("Generic (ollama)" if provider == Provider.GENERIC else None),
                 disabled_reason=summary.disabled_reason,
-                credential_label=summary.label if provider in active_providers else None,
+                credential_label=summary.label,
+                oauth_ready=provider == Provider.XAI and xai_oauth.active,
                 oauth_pending=defer_oauth
                 and (
                     provider == Provider.XAI
@@ -477,16 +420,10 @@ def build_snapshot(
             )
         )
 
-    # Active providers first (stable within PICKER_PROVIDER_ORDER); fast-agent
-    # is always pinned to the bottom. Overlay groups stay at the top.
-    overlay_groups = [option for option in providers if option.overlay_group]
-    provider_rows = [option for option in providers if not option.overlay_group]
-    provider_rows.sort(key=_provider_picker_sort_key)
-    providers = [*overlay_groups, *provider_rows]
-
     return ModelPickerSnapshot(
-        providers=tuple(providers),
+        providers=sorted_provider_options(providers),
         config_payload=config_payload,
+        overlay_home=overlay_home,
         overlay_access={
             overlay.name: _overlay_picker_access(overlay) for overlay in overlay_registry.overlays
         },
@@ -555,143 +492,32 @@ def _overlay_picker_access(overlay: LoadedModelOverlay) -> OverlayPickerAccess:
     )
 
 
-def _provider_picker_sort_key(option: ProviderOption) -> tuple[bool, bool]:
-    return (option.provider == Provider.FAST_AGENT, not option.active)
-
-
-def _load_overlay_registry_for_snapshot(
-    *,
-    config_path: str | Path | None,
-    config_payload: dict[str, Any],
-    start_path: Path | None,
-):
-    home = config_payload.get("home")
-    normalized_home = _normalized_overlay_home(home)
-    candidate_starts = _overlay_candidate_starts(
-        config_path=config_path,
-        home=home,
-        normalized_home=normalized_home,
-        start_path=start_path,
-    )
-
-    if normalized_home is None and (config_path is not None or start_path is not None):
-        normalized_home = DEFAULT_HOME_DIR
-
-    return _first_overlay_registry_with_entries(
-        _dedupe_paths(candidate_starts),
-        home=normalized_home,
+def sorted_provider_options(options: Sequence[ProviderOption]) -> tuple[ProviderOption, ...]:
+    """Keep saved models first and fast-agent last, preserving order within each group."""
+    return tuple(
+        sorted(
+            options,
+            key=lambda o: (not o.overlay_group, o.provider == Provider.FAST_AGENT, not o.active),
+        )
     )
 
 
-def _normalized_overlay_home(home: object) -> str | Path | None:
-    from pathlib import Path as _Path
+def resolve_picker_home(
+    *, config_path: str | Path | None, start_path: Path | None, home: str | Path | None
+) -> Path:
+    """Use the same directory for browsing models and saving the first one."""
+    from pathlib import Path
 
-    if isinstance(home, (str, _Path)):
-        return home
-    return os.getenv(FAST_AGENT_RUNTIME_HOME) or os.getenv("FAST_AGENT_HOME")
-
-
-def _overlay_candidate_starts(
-    *,
-    config_path: str | Path | None,
-    home: object,
-    normalized_home: str | Path | None,
-    start_path: Path | None,
-) -> list[Path]:
-    from pathlib import Path as _Path
-
+    home = home or os.getenv(FAST_AGENT_RUNTIME_HOME) or os.getenv("FAST_AGENT_HOME")
     if config_path is not None:
-        return _config_overlay_candidate_starts(
-            config_path=config_path,
-            home=home,
-            normalized_home=normalized_home,
+        start_path = resolve_config_base(
+            Path(config_path).expanduser().resolve().parent,
+            relative_home=home,
+            workspace=start_path,
         )
-
-    if start_path is not None:
-        return [_Path(start_path).expanduser().resolve()]
-    return [_Path.cwd().resolve()]
-
-
-def _config_overlay_candidate_starts(
-    *,
-    config_path: str | Path,
-    home: object,
-    normalized_home: str | Path | None,
-) -> list[Path]:
-    from pathlib import Path as _Path
-
-    config_file = _Path(config_path).expanduser().resolve()
-    candidate_starts: list[Path] = [config_file.parent]
-    relative_home = _relative_overlay_home(
-        home=home,
-        normalized_home=normalized_home,
-    )
-    project_root = _project_root_for_env_config(config_file.parent, relative_home)
-    if project_root is not None:
-        candidate_starts.append(project_root)
-    return candidate_starts
-
-
-def _relative_overlay_home(
-    *,
-    home: object,
-    normalized_home: str | Path | None,
-) -> Path | None:
-    from pathlib import Path as _Path
-
-    if home is None:
-        return _Path(DEFAULT_HOME_DIR)
-    if normalized_home is None:
-        raise ValueError("home must be a string or path")
-
-    home_path = _Path(normalized_home).expanduser()
-    if home_path.is_absolute():
-        return None
-    return home_path
-
-
-def _project_root_for_env_config(config_dir: Path, relative_home: Path | None) -> Path | None:
-    if relative_home is None or not relative_home.parts:
-        return None
-
-    env_parts = relative_home.parts
-    parent_parts = config_dir.parts
-    if len(env_parts) > len(parent_parts) or parent_parts[-len(env_parts) :] != env_parts:
-        return None
-
-    project_root = config_dir
-    for _ in env_parts:
-        project_root = project_root.parent
-    if project_root == config_dir:
-        return None
-    return project_root
-
-
-def _dedupe_paths(candidate_starts: list[Path]) -> list[Path]:
-    return unique_preserve_order(candidate_starts)
-
-
-def _first_overlay_registry_with_entries(
-    ordered_starts: list[Path],
-    *,
-    home: str | Path | None,
-):
-    from pathlib import Path as _Path
-
-    fallback_registry = None
-    for overlay_start_path in ordered_starts:
-        registry = load_model_overlay_registry(
-            start_path=overlay_start_path,
-            home=home,
-        )
-        if fallback_registry is None:
-            fallback_registry = registry
-        if registry.overlays:
-            return registry
-
-    if fallback_registry is not None:
-        return fallback_registry
-    return load_model_overlay_registry(start_path=_Path.cwd().resolve(), home=home)
+    if home is None and start_path is not None:
+        home = DEFAULT_HOME_DIR
+    return resolve_model_overlay_paths(start_path=start_path, home=home).home_root
 
 
 def find_provider(snapshot: ModelPickerSnapshot, provider_name: str) -> ProviderOption:
@@ -699,16 +525,6 @@ def find_provider(snapshot: ModelPickerSnapshot, provider_name: str) -> Provider
         if option.option_key == provider_name:
             return option
     raise ValueError(f"Unknown provider: {provider_name}")
-
-
-def provider_option_count_label(option: ProviderOption) -> str:
-    if option.option_key == LLAMACPP_PROVIDER_KEY:
-        return "import flow"
-
-    curated_count = len(option.curated_entries)
-    if option.overlay_group:
-        return format_count(curated_count, "overlay")
-    return format_count(curated_count, "curated model")
 
 
 def has_explicit_provider_prefix(model_spec: str) -> bool:
@@ -720,15 +536,19 @@ def has_explicit_provider_prefix(model_spec: str) -> bool:
     return False
 
 
-def normalize_generic_model_spec(raw_model: str) -> str | None:
-    candidate = raw_model.strip()
-    if not candidate:
-        return None
+def builtin_preset_default_query_pairs(
+    model_spec: str,
+    explicit_pairs: Sequence[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Return built-in alias defaults not already present in the explicit query."""
+    from fast_agent.llm.model_factory import ModelFactory
 
-    if has_explicit_provider_prefix(candidate):
-        return candidate
-
-    return f"generic.{candidate}"
+    preset_base = model_spec.rsplit(":", 1)[0]
+    defaults = ModelFactory.MODEL_PRESETS.get(preset_base, "").partition("?")[2]
+    explicit_keys = {key for key, _ in explicit_pairs}
+    return [
+        pair for pair in parse_qsl(defaults, keep_blank_values=True) if pair[0] not in explicit_keys
+    ]
 
 
 def infer_initial_picker_provider(model_spec: str | None) -> str | None:
@@ -756,8 +576,14 @@ def infer_initial_picker_provider(model_spec: str | None) -> str | None:
 def provider_activation_action(
     snapshot: ModelPickerSnapshot,
     provider: Provider,
+    model_name: str | None = None,
 ) -> ProviderActivation | None:
     option = find_provider(snapshot, provider.config_name)
+    if provider == Provider.XAI and model_name is not None:
+        from fast_agent.llm.provider.openai.xai_oauth import XAI_OAUTH_ONLY_MODELS
+
+        if model_name in XAI_OAUTH_ONLY_MODELS and not option.oauth_ready:
+            return ProviderActivation(provider)
     if provider in {Provider.CODEX_RESPONSES, Provider.XAI, Provider.COPILOT} and not option.active:
         return ProviderActivation(provider)
     return None
@@ -792,34 +618,15 @@ def model_options_for_provider(
     *,
     source: ModelSource,
 ) -> list[ModelOption]:
-    synthetic_options = _synthetic_provider_model_options(provider)
-    if synthetic_options is not None:
-        return synthetic_options
-
     provider_option = find_provider(snapshot, provider.config_name)
     activation_action = provider_activation_action(snapshot, provider)
-    options = _catalog_options_from_entries(
-        provider_option.curated_entries,
-        provider=provider,
-        source=source,
-    )
+    options = model_options_for_option(provider_option, source=source)
     if provider == Provider.XAI:
-        from fast_agent.llm.provider.openai.xai_oauth import (
-            XAI_OAUTH_ONLY_MODELS,
-            get_xai_token_status,
-        )
-
-        oauth_only = {(Provider.XAI, model) for model in XAI_OAUTH_ONLY_MODELS}
-        # Fast uses OAuth even when ordinary Grok requests use an API key.
-        oauth_ready = provider_option.oauth_ready
-        if oauth_ready is None and not provider_option.oauth_pending:
-            status = get_xai_token_status()
-            oauth_ready = bool(status.get("present")) and not bool(status.get("expired"))
         return [
             replace(
                 option,
-                activation_action=(None if oauth_ready else ProviderActivation(provider))
-                if model_identity(option.spec) in oauth_only
+                activation_action=provider_activation_action(snapshot, *identity)
+                if (identity := model_identity(option.spec)) is not None
                 else activation_action,
             )
             for option in options

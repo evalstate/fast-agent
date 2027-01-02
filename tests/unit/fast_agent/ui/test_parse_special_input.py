@@ -36,7 +36,7 @@ from fast_agent.ui.command_payloads import (
     UnknownCommand,
     WarmCommand,
 )
-from fast_agent.ui.enhanced_prompt import parse_special_input
+from fast_agent.ui.prompt.parser import parse_special_input
 
 
 @pytest.mark.parametrize(

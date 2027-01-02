@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from fast_agent.privacy.dependencies import (
     PRIVACY_EXTRA_INSTALL_MESSAGE,
-    PRIVACY_EXTRA_REQUIREMENTS,
     format_missing_privacy_dependencies,
     missing_privacy_dependencies,
 )
@@ -26,6 +25,7 @@ from fast_agent.privacy.sanitizer import (
     SanitizedText,
     TraceSanitizer,
 )
+from fast_agent.privacy.tokenizer import PrivacyFilterTokenizer
 from fast_agent.privacy.viterbi import (
     VITERBI_TRANSITION_BIAS_KEYS,
     ZERO_TRANSITION_BIASES,
@@ -149,84 +149,45 @@ class OpenAIPrivacyFilterOnnxSanitizer(TraceSanitizer):
     def detect_spans(self, text: str) -> list[RedactionSpan]:
         if not text:
             return []
-        encoding = self._tokenizer.encode(text)
-        ids = list(encoding.ids)
-        attention = list(encoding.attention_mask)
-        offsets = list(encoding.offsets)
-        if not ids:
-            return []
-        real_token_indices = _real_token_indices(offsets)
-        if not real_token_indices:
-            return []
+        ids, offsets = self._tokenizer.encode(text)
+        if len(ids) <= self._max_window_tokens:
+            return self._run_window(ids=ids, offsets=offsets, text=text)
 
-        # Single-window fast path.
-        if len(real_token_indices) <= self._max_window_tokens:
-            return self._run_window(
-                ids=ids,
-                attention=attention,
-                offsets=offsets,
-                text=text,
-            )
-
-        # Slide over real-token positions; slice the *already tokenized* sequence
-        # rather than re-encoding substrings (which doubles tokenizer cost and
-        # changes BPE boundaries at window seams).
-        spans: list[RedactionSpan] = []
+        # Slice the full encoding, not substrings: re-encoding changes BPE boundaries.
+        # No padding or synthetic tokens are added, so every ID covers source text.
         step = self._max_window_tokens - self._window_overlap_tokens
-        window_starts = list(range(0, len(real_token_indices), step))
+        window_starts = range(0, len(ids) - self._window_overlap_tokens, step)
         total_windows = len(window_starts)
+        spans: list[RedactionSpan] = []
         self._emit_progress(
             f"Privacy filter: scanning large text ({len(text):,} chars, "
             f"{total_windows:,} windows)..."
         )
-        for window_number, start_real in enumerate(window_starts, start=1):
-            end_real = min(start_real + self._max_window_tokens, len(real_token_indices))
-            if start_real >= end_real:
-                continue
+        for window_number, start in enumerate(window_starts, start=1):
             if _should_emit_window_progress(window_number, total_windows):
                 self._emit_progress(
                     f"Privacy filter: large text window {window_number:,}/{total_windows:,} "
                     f"({_percent(window_number, total_windows)}%)..."
                 )
-            # Map real-token indices to absolute positions in the tokenized
-            # sequence. Include any leading/trailing special tokens at the
-            # boundaries of the full encoding so the model still sees them.
-            token_start = real_token_indices[start_real] if start_real > 0 else 0
-            token_end = (
-                real_token_indices[end_real - 1] + 1
-                if end_real < len(real_token_indices)
-                else len(ids)
-            )
+            end = start + self._max_window_tokens
             spans.extend(
-                self._run_window(
-                    ids=ids[token_start:token_end],
-                    attention=attention[token_start:token_end],
-                    offsets=offsets[token_start:token_end],
-                    text=text,
-                )
+                self._run_window(ids=ids[start:end], offsets=offsets[start:end], text=text)
             )
-            if end_real == len(real_token_indices):
-                break
         return _merge_spans(spans)
 
     def _run_window(
         self,
         *,
         ids: list[int],
-        attention: list[int],
         offsets: list[tuple[int, int]],
         text: str,
     ) -> list[RedactionSpan]:
-        if not ids:
-            return []
-
         input_ids = self._np.asarray([ids], dtype=self._np.int64)
-        attention_mask = self._np.asarray([attention], dtype=self._np.int64)
         outputs = self._session.run(
             None,
             {
                 "input_ids": input_ids,
-                "attention_mask": attention_mask,
+                "attention_mask": self._np.ones_like(input_ids),
             },
         )
         logits = outputs[0]
@@ -251,9 +212,6 @@ class OpenAIPrivacyFilterOnnxSanitizer(TraceSanitizer):
         for token_span in token_spans_from_path(path, self._labels):
             start_char, _ = offsets[token_span.start]
             _, end_char = offsets[token_span.end - 1]
-            if start_char >= end_char:
-                # Span landed on special / zero-offset tokens; skip.
-                continue
             trimmed = _trim_span(text, start_char, end_char)
             if trimmed is None:
                 continue
@@ -279,15 +237,10 @@ class OpenAIPrivacyFilterOnnxSanitizer(TraceSanitizer):
                 f"Privacy filter: redaction {span.label} {span.start}:{span.end} {snippet!r}"
             )
 
-    def _load_runtime(self) -> tuple[Any, Any, Any]:
+    def _load_runtime(self) -> tuple[PrivacyFilterTokenizer, Any, Any]:
         try:
-            modules = {
-                module_name: import_module(module_name)
-                for module_name in PRIVACY_EXTRA_REQUIREMENTS
-            }
-            np = modules["numpy"]
-            ort = modules["onnxruntime"]
-            tokenizers = modules["tokenizers"]
+            np = import_module("numpy")
+            ort = import_module("onnxruntime")
         except Exception as exc:
             missing = missing_privacy_dependencies()
             message = (
@@ -308,7 +261,7 @@ class OpenAIPrivacyFilterOnnxSanitizer(TraceSanitizer):
             ort.preload_dlls(cuda=True, cudnn=True, msvc=True)
             available_providers = list(ort.get_available_providers())
 
-        tokenizer = tokenizers.Tokenizer.from_file(str(self._files.tokenizer))
+        tokenizer = PrivacyFilterTokenizer(self._files.tokenizer)
         options = ort.SessionOptions()
         options.log_severity_level = _env_int(
             "FAST_AGENT_PRIVACY_FILTER_LOG_SEVERITY",
@@ -437,10 +390,6 @@ def _load_viterbi_transition_biases(path: Path) -> dict[str, float]:
             )
         biases[key] = float(raw_value)
     return biases
-
-
-def _real_token_indices(offsets: list[tuple[int, int]]) -> list[int]:
-    return [index for index, (start, end) in enumerate(offsets) if end > start]
 
 
 def _should_emit_window_progress(window_number: int, total_windows: int) -> bool:

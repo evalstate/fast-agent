@@ -120,6 +120,18 @@ async def test_registry_executes_and_normalizes_string_result(tmp_path: Path) ->
     assert result == PluginCommandActionResult(message="hello world")
 
 
+@pytest.mark.asyncio
+async def test_plugin_missing_dependency_names_command_and_module(tmp_path: Path) -> None:
+    (tmp_path / "commands.py").write_text(
+        "import missing_picker_backend\nasync def pick(ctx): pass\n", encoding="utf-8"
+    )
+    spec = PluginCommandActionSpec(name="pick", description="Pick", handler="commands.py:pick")
+    ctx = PluginCommandActionContext(command_name="pick", arguments="", agent=_CommandAgent())
+
+    with pytest.raises(AgentConfigError, match="/pick .*missing_picker_backend"):
+        await PluginCommandActionRegistry.execute_spec(spec, ctx, base_path=tmp_path)
+
+
 def test_normalize_plugin_command_action_result_handles_none_and_strings() -> None:
     assert normalize_plugin_command_action_result(None) == PluginCommandActionResult()
     assert normalize_plugin_command_action_result("ok") == PluginCommandActionResult(message="ok")

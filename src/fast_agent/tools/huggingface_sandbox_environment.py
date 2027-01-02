@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import posixpath
 import re
 import shlex
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import PurePosixPath
@@ -40,6 +43,8 @@ from fast_agent.utils.huggingface_hub import get_huggingface_hub_token
 if TYPE_CHECKING:
     from collections.abc import Callable
     from concurrent.futures import Future
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HF_SANDBOX_IDLE_TIMEOUT = 10 * 60
 FAST_AGENT_HF_SANDBOX_LABEL = "fast-agent"
@@ -198,6 +203,7 @@ class HuggingFaceSandboxEnvironment:
         namespace: str | None = None,
         forward_hf_token: bool = False,
         token: str | None = None,
+        scheduling_timeout: float = 120.0,
         start_timeout: float = 120.0,
         owns_sandbox: bool = False,
     ) -> None:
@@ -214,6 +220,7 @@ class HuggingFaceSandboxEnvironment:
         self._namespace = namespace
         self._forward_hf_token = forward_hf_token
         self._token = token
+        self._scheduling_timeout = scheduling_timeout
         self._start_timeout = start_timeout
         self._owns_sandbox = owns_sandbox
         self._execution_env = dict(env or {})
@@ -225,7 +232,7 @@ class HuggingFaceSandboxEnvironment:
     async def open(self) -> None:
         if self._sandbox is None:
             self._emit_startup_stage(f"creating sandbox image={self._image} flavor={self._flavor}")
-            self._sandbox = await asyncio.to_thread(self._create_sandbox)
+            self._sandbox = await self._create_owned_sandbox()
             self._owns_sandbox = True
         else:
             self._emit_startup_stage(f"using existing sandbox {self._sandbox.id}")
@@ -242,6 +249,20 @@ class HuggingFaceSandboxEnvironment:
     def _emit_startup_stage(self, stage: str) -> None:
         if self._startup_progress_callback is not None:
             self._startup_progress_callback(stage)
+
+    async def _create_owned_sandbox(self) -> _Sandbox:
+        # Queue cleanup behind creation on the same worker. It can outlive the
+        # caller's event loop without making cancellation wait for Sandbox.create.
+        worker = ThreadPoolExecutor(max_workers=1)
+        try:
+            creation = worker.submit(copy_context().run, self._create_sandbox)
+            try:
+                return await asyncio.wrap_future(creation)
+            except asyncio.CancelledError:
+                worker.submit(_cleanup_cancelled_creation, creation)
+                raise
+        finally:
+            worker.shutdown(wait=False)
 
     def _create_sandbox(self) -> _Sandbox:
         token = _resolve_huggingface_token(self._token)
@@ -280,6 +301,7 @@ class HuggingFaceSandboxEnvironment:
                 namespace=self._namespace,
                 forward_hf_token=self._forward_hf_token,
                 labels=_fast_agent_sandbox_labels(),
+                scheduling_timeout=self._scheduling_timeout,
                 start_timeout=self._start_timeout,
                 token=token,
             )
@@ -289,8 +311,8 @@ class HuggingFaceSandboxEnvironment:
                     "Could not start Hugging Face sandbox environment.",
                     (
                         "Hugging Face rejected the configured token. "
-                        "Check the environment token setting, set HF_TOKEN, "
-                        "or run `hf auth login` to use the local token cache."
+                        "Check the environment token setting or selected Hub profile. "
+                        "Without a profile, set HF_TOKEN or run `hf auth login`."
                     ),
                 ) from exc
             raise
@@ -771,6 +793,20 @@ class HuggingFaceSandboxEnvironment:
         if self._sandbox is None:
             raise RuntimeError("Hugging Face sandbox environment is not open.")
         return self._sandbox
+
+
+def _cleanup_cancelled_creation(creation: Future[_Sandbox]) -> None:
+    if creation.cancelled():
+        return
+    try:
+        sandbox = creation.result()
+    except Exception:
+        logger.exception("Hugging Face sandbox creation failed after cancellation")
+        return
+    try:
+        sandbox.kill()
+    except Exception:
+        logger.exception("Failed to kill Hugging Face sandbox %s after cancellation", sandbox.id)
 
 
 def _normalize_posix(path: str) -> str:

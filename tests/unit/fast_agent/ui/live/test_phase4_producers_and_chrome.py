@@ -380,6 +380,105 @@ async def test_hosted_web_search_is_a_live_step_between_preamble_and_answer() ->
         assert "news 0" in app.query_one("#tool-body").render_line(0).text
 
 
+def test_replayed_web_search_uses_its_result_without_adding_a_second_step() -> None:
+    store, reducer, _ = _make_store_reducer_display()
+    reducer.begin_turn("news")
+    blocks = [
+        {"type": "server_tool_use", "name": "web_search", "id": "a", "input": {"query": "news"}},
+        {
+            "type": "web_search_tool_result",
+            "tool_use_id": "a",
+            "content": {"type": "web_search_tool_result_error"},
+        },
+    ]
+    message = PromptMessageExtended(
+        role="assistant",
+        channels={
+            ANTHROPIC_SERVER_TOOLS_CHANNEL: [TextContent(type="text", text=json.dumps(blocks))]
+        },
+    )
+    reducer.record_provider_tools(message, agent_name="agent")
+    reducer.end_turn()
+    [row] = [item for item in store.all_items() if isinstance(item, ToolRowItem)]
+    assert row.state == "failed" and row.result_text == "news"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["stream", "partial", "static", "resume"])
+async def test_hosted_calls_keep_order_and_results_across_live_modes(mode: str) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.config import OpenAISettings, Settings
+    from fast_agent.context import Context
+    from fast_agent.llm.provider.openai.responses import ResponsesLLM
+
+    store, reducer, display = _make_store_reducer_display()
+    llm = ResponsesLLM(
+        context=Context(config=Settings(responses=OpenAISettings(api_key="test-key"))),
+        model="gpt-5",
+    )
+    response = SimpleNamespace(
+        output=[
+            SimpleNamespace(type="mcp_list_tools", id="list", server_label="docs", tools=[]),
+            SimpleNamespace(type="web_search_call", id="web", status="completed"),
+            SimpleNamespace(
+                type="mcp_call",
+                id="lookup",
+                name="search",
+                server_label="docs",
+                arguments='{"q":"one"}',
+                output="found",
+                status="completed",
+            ),
+            SimpleNamespace(
+                type="mcp_call",
+                id="again",
+                name="search",
+                server_label="docs",
+                arguments='{"q":"two"}',
+                output="missing",
+                status="failed",
+            ),
+        ]
+    )
+    message = PromptMessageExtended(
+        role="assistant", channels=llm._responses_server_tool_channels(response, None)
+    )
+    user = PromptMessageExtended(role="user", content=[TextContent(type="text", text="find")])
+    if mode == "resume":
+        reducer.hydrate_from_history([user, message] * 2)
+    else:
+        agent = LlmAgent(AgentConfig("agent"))
+        agent.display = display
+        for _ in range(2):
+            reducer.begin_turn("find")
+            if mode == "static":
+                await agent.show_assistant_message(message)
+            else:
+                with display.streaming_assistant_message() as handle:
+                    remove = llm.add_tool_stream_listener(handle.handle_tool_event)
+                    llm._emit_tool_notification_fallback(
+                        response.output, {0, 2} if mode == "partial" else set(), model="gpt-5"
+                    )
+                    remove()
+                    handle.finalize(message)
+            reducer.end_turn()
+
+    assert len(store.turns) == 2
+    for turn in store.turns:
+        rows = [item for item in turn.items if isinstance(item, ToolRowItem)]
+        assert [(row.tool_name, row.state) for row in rows] == [
+            ("docs/mcp_list_tools", "completed"),
+            ("web_search", "completed"),
+            ("docs/search", "completed"),
+            ("docs/search", "failed"),
+        ]
+        assert all(row.provider_hosted for row in rows)
+        assert rows[2].args == {"q": "one"} and rows[2].result_text == "found"
+        assert rows[3].args == {"q": "two"} and rows[3].error_text == "missing"
+        assert [row.verb for row in rows] == ["call", "search", "call", "call"]
+
+
 @pytest.mark.asyncio
 async def test_metadata_only_web_search_precedes_already_streamed_answer() -> None:
     from fast_agent.ui.live.widgets import AssistantProseWidget

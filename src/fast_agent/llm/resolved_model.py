@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
-from fast_agent.llm.model_database import ModelDatabase, ModelParameters
+from fast_agent.llm.model_database import DEFAULT_PTC_ENABLED, ModelDatabase, ModelParameters
 from fast_agent.llm.model_display_name import resolve_resolved_model_display_name
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.request_params import RequestParams
@@ -95,7 +95,9 @@ class ResolvedModelSpec:
             return self.model_config.ptc
         if configured is not None:
             return configured
-        return self.model_params.ptc_enabled if self.model_params is not None else False
+        if self.model_params is not None:
+            return self.model_params.ptc_enabled
+        return DEFAULT_PTC_ENABLED
 
     @property
     def reasoning_mode(self) -> str | None:

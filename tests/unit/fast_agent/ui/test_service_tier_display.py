@@ -2,57 +2,10 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from fast_agent.ui.prompt.status_bar.service_tier import (
-    SERVICE_TIER_DISABLED_COLOR,
-    SERVICE_TIER_FAST_COLOR,
-    SERVICE_TIER_FLEX_COLOR,
-    SERVICE_TIER_GLYPH,
-    SERVICE_TIER_ULTRAFAST_COLOR,
-    SERVICE_TIER_ULTRAFAST_FOREGROUND,
-    cycle_service_tier,
-    render_service_tier_indicator,
-)
+from fast_agent.ui.model_shortcuts import cycle_service_tier
 
 if TYPE_CHECKING:
     from fast_agent.commands.model_capabilities import ServiceTierValue
-
-
-@pytest.mark.parametrize(
-    ("supported", "service_tier", "expected"),
-    [
-        pytest.param(False, None, None, id="unsupported-hidden"),
-        pytest.param(
-            True,
-            None,
-            f"<style bg='{SERVICE_TIER_DISABLED_COLOR}'>{SERVICE_TIER_GLYPH}</style>",
-            id="disabled-dim",
-        ),
-        pytest.param(
-            True,
-            "fast",
-            f"<style bg='{SERVICE_TIER_FAST_COLOR}'>{SERVICE_TIER_GLYPH}</style>",
-            id="fast-red",
-        ),
-        pytest.param(
-            True,
-            "flex",
-            f"<style bg='{SERVICE_TIER_FLEX_COLOR}'>{SERVICE_TIER_GLYPH}</style>",
-            id="flex-blue",
-        ),
-        pytest.param(
-            True,
-            "ultrafast",
-            f"<style fg='{SERVICE_TIER_ULTRAFAST_FOREGROUND}' bg='{SERVICE_TIER_ULTRAFAST_COLOR}'>{SERVICE_TIER_GLYPH}</style>",
-            id="ultrafast-yellow-bg-red-fg",
-        ),
-    ],
-)
-def test_render_service_tier_indicator(
-    supported: bool,
-    service_tier: "ServiceTierValue | None",
-    expected: str | None,
-) -> None:
-    assert render_service_tier_indicator(supported=supported, service_tier=service_tier) == expected
 
 
 @pytest.mark.parametrize(

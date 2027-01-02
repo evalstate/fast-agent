@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from fast_agent import config
 from fast_agent.agents.subagent_directive import SUBAGENT_DIRECTIVE
@@ -14,11 +16,11 @@ from fast_agent.core.agent_app import AgentApp, AgentCardLoadResult, AgentRefres
 from fast_agent.core.card_tool_attachment import load_and_attach_card_tool_agents
 from fast_agent.core.default_agent import agent_is_default, resolve_default_agent_name
 from fast_agent.core.direct_factory import (
+    CoreContextProtocol,
     active_agents_in_dependency_group,
     create_agents_in_dependency_order,
 )
 from fast_agent.core.exceptions import AgentConfigError
-from fast_agent.core.instruction_refresh import rebuild_agent_instruction
 from fast_agent.core.instruction_utils import apply_instruction_context
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.runtime_finalization import (
@@ -32,6 +34,7 @@ from fast_agent.core.runtime_finalization import (
 from fast_agent.core.subagent_policy import apply_subagent_runtime_policy
 from fast_agent.core.validation import get_agent_dependencies, get_dependencies_groups
 from fast_agent.mcp.prompts.prompt_load import load_prompt
+from fast_agent.mcp.runtime import AgentMcpRuntime
 from fast_agent.tools.local_shell_executor import LocalEnvironment
 
 if TYPE_CHECKING:
@@ -39,7 +42,6 @@ if TYPE_CHECKING:
 
     from fastmcp.tools import FunctionTool
 
-    from fast_agent.config import MCPServerSettings
     from fast_agent.context import Context
     from fast_agent.core.agent_card_types import AgentCardData
     from fast_agent.core.fastagent import (
@@ -51,12 +53,16 @@ if TYPE_CHECKING:
         RuntimeCallbacks,
     )
     from fast_agent.interfaces import AgentProtocol, ModelFactoryFunctionProtocol
-    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
     from fast_agent.mcp.types import McpAgentProtocol
     from fast_agent.types import PromptMessageExtended
 
 logger = get_logger(__name__)
 _DEFAULT_CLI_AGENT_PLACEHOLDER = "agent"
+
+
+@dataclass(frozen=True)
+class _AgentBuildScope:
+    context: Context
 
 
 def _sync_subagent_tool(agent: "AgentProtocol") -> None:
@@ -162,6 +168,9 @@ class ManagedRuntimeMixin:
     async def reload_agents(self) -> bool:
         raise NotImplementedError
 
+    def _get_registry_version(self) -> int:
+        raise NotImplementedError
+
     def dump_agent_card_text(self, name: str, *, as_yaml: bool = False) -> str:
         raise NotImplementedError
 
@@ -196,21 +205,56 @@ class ManagedRuntimeMixin:
             ),
         )
 
+    @staticmethod
+    def _configure_mcp_runtime(app: AgentApp) -> None:
+        from fast_agent.mcp.types import McpAgentProtocol
+
+        def resolve_agent(agent_name: str) -> McpAgentProtocol:
+            target_agent = app.registered_agents().get(agent_name)
+            if target_agent is None:
+                raise RuntimeError(f"Agent '{agent_name}' was not found")
+            if not isinstance(target_agent, McpAgentProtocol):
+                raise RuntimeError(f"Agent '{agent_name}' does not support MCP server management")
+            return target_agent
+
+        app.mcp_runtime = AgentMcpRuntime(resolve_agent)
+
     async def _instantiate_agent_instance(
         self,
         runtime: "RunRuntime",
         app_override: AgentApp | None = None,
+        *,
+        for_acp_session: bool = False,
     ) -> "AgentInstance":
         from fast_agent.core.fastagent import AgentInstance
 
         async with runtime.instance_lock:
-            agents_map = await create_agents_in_dependency_order(
-                self.app,
-                self.agents,
-                runtime.model_factory_func,
-                global_function_tools=self._registered_tools,
-                shell_environment=runtime.shell_environment,
-            )
+            # An edit during construction must not mark this instance as up to date.
+            registry_version = self._get_registry_version()
+            build_scope: CoreContextProtocol = self.app
+            session_environment = None
+            if for_acp_session:
+                # Bind before construction: agents, LLMs and MCP clients all retain
+                # the context they receive, including in detached agent clones.
+                build_scope = _AgentBuildScope(self.context.for_acp_session())
+                # Custom/remote environments are explicitly selected, run-owned
+                # services. Only the stock local adapter has session-local cwd.
+                if type(runtime.shell_environment) is LocalEnvironment:
+                    session_environment = runtime.shell_environment.fork()
+
+            try:
+                agents_map = await create_agents_in_dependency_order(
+                    build_scope,
+                    self.agents,
+                    runtime.model_factory_func,
+                    global_function_tools=self._registered_tools,
+                    shell_environment=session_environment or runtime.shell_environment,
+                )
+            except BaseException:
+                if session_environment is not None:
+                    with suppress(Exception):
+                        await session_environment.close()
+                raise
 
             tool_only_agents = {
                 name for name, data in self.agents.items() if data.get("tool_only", False)
@@ -230,6 +274,7 @@ class ManagedRuntimeMixin:
                     plugin_post_user_turn=settings._plugin_post_user_turn,
                     plugin_config=settings.plugins.config,
                 )
+                self._configure_mcp_runtime(app)
             else:
                 app_override.set_agents(
                     agents_map,
@@ -250,7 +295,8 @@ class ManagedRuntimeMixin:
             instance = AgentInstance(
                 app,
                 agents_map,
-                registry_version=self._agent_registry_version,
+                registry_version=registry_version,
+                owned_shell_environment=session_environment,
             )
             runtime.managed_instances.append(instance)
             self._apply_agent_card_histories(instance.agents)
@@ -601,71 +647,8 @@ class ManagedRuntimeMixin:
             await self._refresh_shared_instance(state)
         return changed
 
-    @staticmethod
-    def _resolve_runtime_mcp_agent(
-        active_agents: dict[str, "AgentProtocol"],
-        agent_name: str,
-    ) -> "McpAgentProtocol":
-        from fast_agent.mcp.types import McpAgentProtocol
-
-        target_agent = active_agents.get(agent_name)
-        if target_agent is None:
-            raise RuntimeError(f"Agent '{agent_name}' was not found")
-        if not isinstance(target_agent, McpAgentProtocol):
-            raise RuntimeError(f"Agent '{agent_name}' does not support MCP server management")
-        return target_agent
-
-    async def _attach_mcp_server_and_refresh(
-        self,
-        active_agents: dict[str, "AgentProtocol"],
-        agent_name: str,
-        server_name: str,
-        server_config: "MCPServerSettings | None" = None,
-        options: "MCPAttachOptions | None" = None,
-    ) -> "MCPAttachResult":
-        target_agent = self._resolve_runtime_mcp_agent(active_agents, agent_name)
-        result = await target_agent.attach_mcp_server(
-            server_name=server_name,
-            server_config=server_config,
-            options=options,
-        )
-        await rebuild_agent_instruction(target_agent)
-        return result
-
-    async def _detach_mcp_server_and_refresh(
-        self,
-        active_agents: dict[str, "AgentProtocol"],
-        agent_name: str,
-        server_name: str,
-    ) -> "MCPDetachResult":
-        target_agent = self._resolve_runtime_mcp_agent(active_agents, agent_name)
-        result = await target_agent.detach_mcp_server(server_name)
-        await rebuild_agent_instruction(target_agent)
-        return result
-
-    async def _list_attached_mcp_servers(
-        self,
-        active_agents: dict[str, "AgentProtocol"],
-        agent_name: str,
-    ) -> list[str]:
-        target_agent = self._resolve_runtime_mcp_agent(active_agents, agent_name)
-        return target_agent.list_attached_mcp_servers()
-
-    async def _list_configured_detached_mcp_servers(
-        self,
-        active_agents: dict[str, "AgentProtocol"],
-        agent_name: str,
-    ) -> list[str]:
-        target_agent = self._resolve_runtime_mcp_agent(active_agents, agent_name)
-        return target_agent.aggregator.list_configured_detached_servers()
-
     async def _dump_agent_card_callback(self, name: str) -> str:
         return self.dump_agent_card_text(name)
-
-    async def _create_runtime_agent_instance(self, state: "ManagedRunState") -> "AgentInstance":
-        instance = await self._instantiate_agent_instance(state.runtime)
-        self._configure_runtime_mcp_callbacks(instance.app)
-        return instance
 
     def _build_runtime_callbacks(
         self,
@@ -675,7 +658,11 @@ class ManagedRuntimeMixin:
         from fast_agent.core.fastagent import RuntimeCallbacks
 
         return RuntimeCallbacks(
-            create_instance=partial(self._create_runtime_agent_instance, state),
+            create_instance=partial(
+                self._instantiate_agent_instance,
+                state.runtime,
+                for_acp_session=state.runtime.is_acp_server_mode,
+            ),
             dispose_instance=partial(self._dispose_agent_instance, state.runtime),
             refresh_shared_instance=partial(self._refresh_shared_instance, state),
             reload_and_refresh=partial(self._reload_and_refresh, state),
@@ -686,66 +673,9 @@ class ManagedRuntimeMixin:
             detach_agent_tools_and_refresh=partial(self._update_agent_tools, state, attach=False),
             attach_agent_tools_source=partial(self._update_agent_tools, None, attach=True),
             detach_agent_tools_source=partial(self._update_agent_tools, None, attach=False),
-            attach_mcp_server=partial(
-                self._attach_mcp_server_and_refresh,
-                state.active_agents,
-            ),
-            detach_mcp_server=partial(
-                self._detach_mcp_server_and_refresh,
-                state.active_agents,
-            ),
-            list_attached_mcp_servers=partial(
-                self._list_attached_mcp_servers,
-                state.active_agents,
-            ),
-            list_configured_detached_mcp_servers=partial(
-                self._list_configured_detached_mcp_servers,
-                state.active_agents,
-            ),
             dump_agent_card=self._dump_agent_card_callback,
+            get_registry_version=self._get_registry_version,
         )
-
-    def _configure_runtime_mcp_callbacks(self, app: AgentApp) -> None:
-        def active_agents() -> dict[str, AgentProtocol]:
-            return cast("dict[str, AgentProtocol]", app.registered_agents())
-
-        async def attach_mcp_server(
-            agent_name: str,
-            server_name: str,
-            server_config: "MCPServerSettings | None" = None,
-            options: "MCPAttachOptions | None" = None,
-        ) -> MCPAttachResult:
-            return await self._attach_mcp_server_and_refresh(
-                active_agents(),
-                agent_name,
-                server_name,
-                server_config,
-                options,
-            )
-
-        async def detach_mcp_server(
-            agent_name: str,
-            server_name: str,
-        ) -> MCPDetachResult:
-            return await self._detach_mcp_server_and_refresh(
-                active_agents(),
-                agent_name,
-                server_name,
-            )
-
-        async def list_attached_mcp_servers(agent_name: str) -> list[str]:
-            return await self._list_attached_mcp_servers(active_agents(), agent_name)
-
-        async def list_configured_detached_mcp_servers(agent_name: str) -> list[str]:
-            return await self._list_configured_detached_mcp_servers(
-                active_agents(),
-                agent_name,
-            )
-
-        app.set_attach_mcp_server_callback(attach_mcp_server)
-        app.set_detach_mcp_server_callback(detach_mcp_server)
-        app.set_list_attached_mcp_servers_callback(list_attached_mcp_servers)
-        app.set_list_configured_detached_mcp_servers_callback(list_configured_detached_mcp_servers)
 
     def _configure_wrapper_callbacks(
         self,
@@ -764,7 +694,6 @@ class ManagedRuntimeMixin:
         wrapper.set_attach_agent_tools_callback(callbacks.attach_agent_tools_and_refresh)
         wrapper.set_detach_agent_tools_callback(callbacks.detach_agent_tools_and_refresh)
         wrapper.set_dump_agent_callback(callbacks.dump_agent_card)
-        self._configure_runtime_mcp_callbacks(wrapper)
 
         self._agent_card_watch_reload = (
             callbacks.reload_and_refresh if settings.reload_enabled else None

@@ -778,27 +778,27 @@ def generate_ptc_model_defaults_snippet() -> str:
     """Generate the bundled catalog's PTC defaults, not runtime overlay models."""
     from fast_agent.llm.model_database import ModelDatabase
 
-    models = {name for name, params in ModelDatabase.MODELS.items() if params.ptc_enabled}
+    direct = {name for name, params in ModelDatabase.MODELS.items() if not params.ptc_enabled}
     exceptions = sorted(
         (f"{provider.value}.{name}", params.ptc_enabled)
         for (provider, name), params in ModelDatabase._PROVIDER_MODEL_OVERRIDES.items()
-        if params.ptc_enabled != (name in models)
+        if params.ptc_enabled != (name not in direct)
     )
     lines = [
         "<!-- GENERATED FILE — DO NOT EDIT. Source: ModelParameters.ptc_enabled -->\n\n",
         (
-            "PTC defaults to **on** for these catalog model IDs, including aliases that resolve "
-            "to them:\n\n"
+            "PTC is **on by default** on local POSIX and Windows, including for models "
+            "not in the catalog. These model IDs and their aliases default to **direct tools**:\n\n"
         ),
     ]
-    lines.extend(f"- `{name}`\n" for name in sorted(models))
+    lines.extend(f"- `{name}`\n" for name in sorted(direct))
     if exceptions:
         lines.append("\nProvider-specific defaults override the list above:\n\n")
         for route, enabled in exceptions:
             lines.append(f"- `{route}`: **{'on' if enabled else 'off'}**\n")
     lines.append(
-        "\nOther models default to **off**. Model defaults apply only in supported local POSIX "
-        "environments; unsupported environments fall back to direct tools.\n"
+        "\nUnsupported environments fall back to direct tools unless you explicitly enable "
+        "PTC, in which case fast-agent reports a configuration error.\n"
     )
     return "".join(lines)
 
@@ -1035,7 +1035,6 @@ def generate_tui_runtime_reference() -> str:
         "shell_execution.managed_process_poll_history_folding",
         "tui.live_mode",
         "tui.detail",
-        "tui.completion_menu_reserved_lines",
     ]
     descriptions = {
         "logger.streaming": "Streaming renderer for assistant responses.",
@@ -1085,7 +1084,6 @@ def generate_tui_runtime_reference() -> str:
         ),
         "shell_execution.managed_process_poll_history_folding": "Fold repetitive quiet managed-process polling.",
         "tui.live_mode": "Starting Live view for interactive sessions: alternate screen or native scrollback.",
-        "tui.completion_menu_reserved_lines": "Prompt-toolkit lines reserved below the input for completion menus.",
     }
 
     lines: list[str] = []
@@ -1110,7 +1108,7 @@ def generate_tui_runtime_reference() -> str:
         field = model.model_fields[field_name]
         default = field.default
         if default is PydanticUndefined:
-            default = field.default_factory() if field.default_factory is not None else ""
+            default = field.get_default(call_default_factory=True) if field.default_factory else ""
         if isinstance(field.json_schema_extra, dict):
             default = field.json_schema_extra.get("default", default)
         description = descriptions.get(setting_path) or field.description or ""
@@ -1151,7 +1149,7 @@ def _format_structured_output(provider: str, json_mode: str | None) -> str:
 
 def generate_models_reference() -> str:
     from fast_agent.core.exceptions import ModelConfigError
-    from fast_agent.llm.model_database import ModelDatabase
+    from fast_agent.llm.model_database import GPT_63_ASTRA_MODEL, ModelDatabase
     from fast_agent.llm.model_factory import ModelFactory
     from fast_agent.llm.provider_types import Provider
     from fast_agent.llm.reasoning_effort import (
@@ -1168,26 +1166,11 @@ def generate_models_reference() -> str:
         canonical = ModelDatabase.normalize_model_name(target)
         canonical_to_aliases.setdefault(canonical, []).append(alias)
 
-    provider_overrides: dict[str, Provider] = {
-        "moonshotai/kimi-k2": Provider.GROQ,
-        "moonshotai/kimi-k2-instruct-0905": Provider.GROQ,
-        "moonshotai/kimi-k2-thinking": Provider.GROQ,
-        "moonshotai/kimi-k2-thinking-0905": Provider.GROQ,
-        "qwen/qwen3-32b": Provider.GROQ,
-    }
-
     def infer_provider(model_name: str, alias: str | None) -> Provider:
-        overridden = provider_overrides.get(model_name)
-        if overridden is not None:
-            return overridden
-
         if alias:
-            target = ModelFactory.MODEL_PRESETS.get(alias)
-            if target:
-                try:
-                    return ModelFactory.parse_model_string(target).provider
-                except ModelConfigError:
-                    pass
+            return ModelFactory.parse_model_string(
+                alias, presets=ModelFactory.MODEL_PRESETS
+            ).provider
 
         provider = ModelDatabase.get_default_provider(model_name)
         if provider is not None:
@@ -1219,8 +1202,15 @@ def generate_models_reference() -> str:
     ) -> str:
         if alias:
             return alias
-        if ModelDatabase.get_default_provider(model_name) is not None:
-            return model_name
+        # A catalog namespace can also be a provider prefix (e.g. google/gemma).
+        # Only omit the prefix when the CLI actually selects this route.
+        try:
+            parsed = ModelFactory.parse_model_string(model_name, presets=ModelFactory.MODEL_PRESETS)
+        except ModelConfigError:
+            pass
+        else:
+            if parsed.provider == provider and parsed.model_name == model_name:
+                return model_name
         return f"{provider.config_name}.{model_name}"
 
     def format_reasoning(model_base: str, spec: ReasoningEffortSpec | None) -> str:
@@ -1287,12 +1277,17 @@ def generate_models_reference() -> str:
 
     rows: list[tuple[str, str, str, str, str, str, str]] = []
 
-    for model_name in ModelDatabase.list_models():
-        params = ModelDatabase.get_model_params(model_name)
+    models = [
+        (name, _choose_alias(name, canonical_to_aliases)) for name in ModelDatabase.list_models()
+    ]
+    # The shortest Astra alias uses Codex. Also show the public API route:
+    # its default effort, billing and Persistent protocol are different.
+    models.append((GPT_63_ASTRA_MODEL, "gpt63astra"))
+    for model_name, alias in models:
+        provider = infer_provider(model_name, alias)
+        params = ModelDatabase.get_model_params(model_name, provider=provider)
         if params is None:
             continue
-        alias = _choose_alias(model_name, canonical_to_aliases)
-        provider = infer_provider(model_name, alias)
         provider_label = _normalize_provider_label(provider.config_name)
         model_label = model_base_name(model_name, alias, provider)
 
@@ -1458,6 +1453,7 @@ def _load_model_factory_constants(
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
             and node.target.id == "BUILTIN_MODEL_ALIASES"
+            and node.value is not None
         ):
             model_aliases = ast.literal_eval(node.value)
 
@@ -1614,7 +1610,7 @@ def main() -> int:
         GENERATED_DIR / "model_aliases_hf.md",
         generate_model_alias_table(
             "hf",
-            include_default_models=True,
+            include_default_models=False,
             two_column=True,
             repo_root=repo_root,
         ),

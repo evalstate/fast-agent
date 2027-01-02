@@ -30,7 +30,7 @@ Encrypted reasoning blocks are used to maintain model intelligence between tool 
 | --- | --- | --- | --- |
 | Auth | `OPENAI_API_KEY` | `fast-agent auth provider login codex` or `CODEX_API_KEY` | `OPENAI_API_KEY` |
 | API surface | OpenAI Responses API | Codex Responses backend | Chat Completions API |
-| Curated aliases | `gpt55`, `gpt54`, `gpt52`, `codex`, `chatgpt` | `codexplan`, `codexplan54`, `codexspark` | `openai.gpt-4.1`, `openai.gpt-4o` |
+| Curated aliases | `gpt55`, `gpt54`, `gpt52`, `codex`, `chatgpt` | `astra`, `persistent`, `codexplan`, `codexplan54`, `codexspark` | `openai.gpt-4.1`, `openai.gpt-4o` |
 | Structured outputs | Yes, JSON schema where model supports it | Yes, JSON schema where model supports it | Yes, model-dependent Chat Completions structured outputs |
 | Reasoning controls | Yes, model-dependent `reasoning` effort | Yes for Codex planning models; Spark does not expose effort controls | Limited/model-dependent; prefer `responses` for GPT-5-class reasoning |
 | Text verbosity | Yes, where advertised | Yes, where advertised | No |
@@ -38,6 +38,8 @@ Encrypted reasoning blocks are used to maintain model intelligence between tool 
 | Provider-managed remote MCP | Yes | No | No |
 | OpenAI hosted connectors | Yes | No | No |
 | WebSocket transport | Yes, with SSE fallback | Yes, with SSE fallback where supported | No |
+| [Persistent](#persistent-reasoning) | GPT-6.3 Astra (API beta) | GPT-6.3 Astra (subscription) | No |
+| [Immediate WebSocket steering](#steering-in-live) | GPT-6 family | GPT-6.3 Astra and GPT-6.2 Sol | No |
 | `service_tier` | `fast` / `ultrafast` / `flex` where the model supports it | `fast` / `ultrafast` where advertised; no `flex` | No |
 | Configurable output limit | `max_tokens` | No | `max_tokens` |
 
@@ -51,7 +53,9 @@ For the complete generated capability reference, see [Models Reference](../model
 | Credentials | Model to use | fast-agent default reasoning |
 | --- | --- | --- |
 | Codex subscription (OAuth) | `astra` or `codexplan` → `codexresponses.gpt-6.3-astra` | `high` |
+| Codex subscription (OAuth) | `persistent` → `astra?reasoning=persistent` | [Persistent](#persistent-reasoning) |
 | OpenAI API key | `gpt63astra` or `gpt-6.3-astra` → `responses.gpt-6.3-astra` | `medium` |
+| OpenAI API key | `responses.gpt-6.3-astra?reasoning=persistent` | [Persistent beta](#persistent-reasoning) |
 | [GitHub Copilot](copilot.md#gpt-63-astra) | `copilot.astra` → `copilot.gpt-6.3-astra` | `medium` |
 
 Codex 6.3 needs a current client identity: `0.177.1` worked against the live
@@ -74,8 +78,25 @@ See [Responses prompt caching](../../guides/responses-caching.md) for how to
 change effort without rewriting earlier turns.
 
 On Responses, Codex and Copilot, attach audio as embedded WAV, MP3, M4A, WebM audio, or
-Ogg audio, not a remote URL. Astra's hosted video tool and Persistent reasoning
-beta are separate API features, not fast-agent attachment or effort settings.
+Ogg audio, not a remote URL. Astra's hosted video tool is a separate API feature.
+
+On **Responses, Codex OAuth and GitHub Copilot**, GPT-6.3 Astra can also listen to audio
+returned by a tool. A local MCP server can return `AudioContent` or an embedded
+audio resource directly. With [PTC](../../guides/ptc.md), include the media
+handle in the program's final expression. Printing it only sends text.
+
+Try the local MCP demo from the repository root (no microphone or audio files needed):
+
+```bash
+uv run fast-agent go --isolated --ptc \
+  --model 'codexresponses.gpt-6.3-astra?reasoning=low' \
+  --stdio "python examples/multimodal/audio_server.py" \
+  -m "Call get_clip once. Return its media handle as the final sandbox expression. Listen to the clip and count the distinct sounds."
+```
+
+The clip contains three beeps. For Copilot, use `copilot.astra?reasoning=low`;
+for an API key, use `responses.gpt-6.3-astra?reasoning=low`.
+To try direct tool calling, use `--no-ptc` and omit the sandbox instruction.
 
 Astra starts with a 272,000-token context budget on all three routes.
 With `?long_context=true`, the budget rises to 872,000 on Codex and
@@ -87,6 +108,74 @@ $40 output**. Above 272,000 input tokens, **$16 / $0.80 / $60** applies to the
 entire request. Cache writes are priced separately. These are API rates, not
 Codex subscription charges. [Audio understanding](https://developers.openai.com/api/docs/guides/audio-understanding)
 uses about 600 context tokens per minute but is billed at 1,200 input tokens per minute.
+
+#### Persistent reasoning
+
+For longer tasks such as a multi-step migration, select Persistent on GPT-6.3
+Astra. **Choose the billing route first.** Either route can use substantially
+more tokens than a fixed effort. Both work over WebSockets and SSE.
+
+**OpenAI API — metered usage.** With `OPENAI_API_KEY` or `responses.api_key` set:
+
+```bash
+fast-agent go --model 'responses.gpt-6.3-astra?reasoning=persistent'
+```
+
+OpenAI's [Persistent beta](https://developers.openai.com/api/docs/guides/persistent-reasoning)
+sets a **24-hour deadline per turn**. The service runs the clock. Waiting for
+tools counts; steering, tool results, reconnecting, resuming and compacting
+the same turn don't reset it. A step in progress can finish past the cutoff.
+If the deadline expires, fast-agent stops and reports it. Send a new prompt to
+continue with a fresh window. A new turn after a final answer renews automatically.
+
+**Codex OAuth — subscription quota.** The bare `persistent` shortcut always
+uses Codex, not your API key:
+
+```bash
+fast-agent auth provider login codex
+fast-agent go --model persistent
+# Equivalent explicit selection
+fast-agent go --model 'codexresponses.gpt-6.3-astra?reasoning=persistent'
+```
+
+On Codex, fast-agent supplies a **rolling 24-hour budget** and refreshes it
+on the next step after 12 hours. This is local guidance, not the API deadline.
+
+In Live, select the appropriate Astra and press **F11** (or **Ctrl+X** then **L**)
+to toggle persistent reasoning. Press it again to restore your previous effort.
+If you start in persistent mode, the toggle returns to the route's default.
+You can also cycle with **F6** or use `/model reasoning persistent`.
+The status bar shows `persistent` after the model name on both routes.
+Codex also has an `∞` prefix (`inf:` in ASCII). Use
+`/model reasoning` to inspect the choices, or `/model reasoning medium` (API
+default) or `/model reasoning high` (Codex default) to switch back. Changes
+apply to the next request and are saved with the session. For a configuration
+default use `responses.reasoning` or `codexresponses.reasoning` with the
+provider-qualified bare model. Aliases
+such as `gpt63astra` and `astra` set an explicit effort that wins over config.
+
+**Esc** or **`/stop`** stops the turn without changing the mode. Keep fast-agent
+running: this is foreground work, not a scheduled job. The agent can finish
+early. Tool approvals, iteration limits and timeouts still apply. Copilot and
+Chat Completions do not offer Persistent.
+
+#### Steering in Live
+
+In both Live layouts, **Alt+S** (or **Ctrl+X**, then **A**) switches between
+[steering this turn and queueing the next one](../../guides/tui.md#steer-this-turn-or-queue-the-next-one).
+The setting applies at any reasoning effort and stays the same during tool calls.
+
+- **`type to steer…`** (default) updates the current turn. With history and an
+  eligible WebSocket response, public `responses` GPT-6 models and Codex OAuth
+  GPT-6.3 Astra / GPT-6.2 Sol can [take the update immediately](https://developers.openai.com/api/docs/guides/steering).
+  It stays visible until the successor response starts. If a tool runs first,
+  or you're using SSE or another provider, the update follows the tool results.
+  If there's no continuation, it starts a new turn.
+- **`type to queue…`** starts a new turn after this one finishes. Neither a
+  WebSocket response nor a tool call can take that message early.
+
+Herdr reports and lifecycle notices, MCP events and task completions never
+steer. They retain their normal tool-boundary or idle delivery.
 
 ### GPT-6.2 Astra and Sol
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from fastmcp import FastMCP
 from fastmcp.server.auth import RemoteAuthProvider
@@ -36,7 +36,6 @@ from fast_agent.mcp.server.harness_adapter import (
 if TYPE_CHECKING:
     from fast_agent.config import Settings
     from fast_agent.core.agent_instance_factory import AgentInstanceFactory
-    from fast_agent.mcp.server.instance_lease_pool import InstanceScopeValue
     from fast_agent.tools.execution_environment import ShellEnvironment
 
 
@@ -75,7 +74,7 @@ class HarnessMCPAppRuntimeOptions:
     transport: TransportMode = "http"
     host: str = "127.0.0.1"
     port: int = 8000
-    instance_scope: InstanceScopeValue = "shared"
+    instance_scope: Literal["shared", "request", "connection"] = "shared"
 
 
 @dataclass(slots=True)
@@ -167,9 +166,12 @@ class HarnessMCPAppServer:
         host: str = "127.0.0.1",
         port: int = 8000,
     ) -> None:
+        # fast-agent owns startup output. FastMCP's banner also checks PyPI
+        # and writes a version cache, even when running with --no-home.
         if transport == "http":
             await self.mcp_server.run_http_async(
                 transport="http",
+                show_banner=False,
                 host=host,
                 port=port,
                 middleware=self._http_middleware(),
@@ -177,7 +179,7 @@ class HarnessMCPAppServer:
             )
             return
         if transport == "stdio":
-            await self.mcp_server.run_stdio_async()
+            await self.mcp_server.run_stdio_async(show_banner=False)
             return
         raise ValueError(f"Unsupported MCP server transport: {transport}")
 

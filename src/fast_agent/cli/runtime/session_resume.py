@@ -8,6 +8,7 @@ import typer
 from rich.markup import escape
 
 from fast_agent.cli.constants import RESUME_LATEST_SENTINEL
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.session.preview import find_last_assistant_preview_text
 
 if TYPE_CHECKING:
@@ -23,19 +24,7 @@ if TYPE_CHECKING:
 
 
 class StartupNotice(Protocol):
-    def __call__(self, notice: object) -> None: ...
-
-
-class StartupMarkdownNotice(Protocol):
-    def __call__(
-        self,
-        text: str,
-        *,
-        title: str | None = None,
-        style: str | None = None,
-        right_info: str | None = None,
-        agent_name: str | None = None,
-    ) -> None: ...
+    def __call__(self, notice: str) -> None: ...
 
 
 DEFERRED_RESUME_WARNING_CODES = frozenset({"git-state-changed"})
@@ -57,16 +46,22 @@ async def resume_session_if_requested(
     if request.resume is None or request.no_home:
         return
 
-    from fast_agent.ui.enhanced_prompt import queue_startup_markdown_notice, queue_startup_notice
+    from fast_agent.ui.startup_notices import queue_startup_notice
 
     session_id = resume_session_id(request)
-    default_agent = agent_app.resolve_agent()
     result = agent_app.latest_session_restore_result()
     interactive_notice = request.is_repl
-    if not result:
-        emit_resume_not_found_notice(session_id, interactive_notice, queue_startup_notice)
+    if result is None:
+        if session_id is not None:
+            raise AgentConfigError(resume_not_found_message(session_id))
+        emit_resume_notice(
+            "[yellow]No sessions found to resume.[/yellow]",
+            interactive_notice=interactive_notice,
+            queue_startup_notice=queue_startup_notice,
+        )
         return
 
+    default_agent = agent_app.resolve_agent()
     emit_resume_status_notices(result, interactive_notice, queue_startup_notice)
     emit_resume_history_summary(result, interactive_notice, queue_startup_notice)
 
@@ -114,13 +109,9 @@ async def resume_session_if_requested(
 
         if isinstance(result.session, Session):
             report_session(result.session, agent=preview_agent)
-    emit_resume_assistant_preview(
-        agent_app,
-        preview_agent,
-        result.loaded,
-        interactive_notice,
-        queue_startup_markdown_notice,
-    )
+    else:
+        # Live hydrates the entire transcript. Only one-shot runs need a separate preview.
+        emit_resume_assistant_preview(agent_app, preview_agent, result.loaded)
     emit_deferred_resume_warnings(result.warnings, interactive_notice, queue_startup_notice)
 
 
@@ -161,21 +152,18 @@ def emit_resume_notice(
         )
 
 
-def emit_resume_not_found_notice(
-    session_id: str | None,
-    interactive_notice: bool,
-    queue_startup_notice: StartupNotice,
-) -> None:
-    notice = (
-        f"[yellow]Session not found:[/yellow] {session_id}"
-        if session_id
-        else "[yellow]No sessions found to resume.[/yellow]"
-    )
-    emit_resume_notice(
-        notice,
-        interactive_notice=interactive_notice,
-        queue_startup_notice=queue_startup_notice,
-    )
+def resume_not_found_message(session_id: str) -> str:
+    from fast_agent.session.session_manager import journal_selector_prefix
+
+    message = f"Session not found: {session_id!r}"
+    if journal_selector_prefix(session_id):
+        message += "\nUse fast-agent session list to find the full ID if the label is ambiguous."
+    else:
+        message += (
+            "\nList sessions with fast-agent session list. "
+            "To preview migration of older sessions, run fast-agent session migrate."
+        )
+    return message
 
 
 def emit_resume_status_notices(
@@ -384,25 +372,10 @@ def emit_resume_assistant_preview(
     agent_app: AgentApp,
     preview_agent: AgentProtocol,
     loaded: Mapping[str, Path],
-    interactive_notice: bool,
-    queue_startup_markdown_notice: StartupMarkdownNotice,
 ) -> None:
-    assistant_text = None
-    assistant_agent = preview_agent
     for candidate in resume_preview_candidates(agent_app, preview_agent, loaded):
-        assistant_text = find_last_assistant_text(list(candidate.message_history))
+        assistant_text = find_last_assistant_text(candidate.message_history)
         if assistant_text:
-            assistant_agent = candidate
-            break
-
-    if assistant_text:
-        if interactive_notice:
-            queue_startup_markdown_notice(
-                assistant_text,
-                title="Last assistant message",
-                right_info="session",
-                agent_name=assistant_agent.name,
-            )
-        else:
             typer.echo("Last assistant message:", err=True)
             typer.echo(assistant_text, err=True)
+            break

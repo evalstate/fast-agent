@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -576,7 +577,9 @@ def test_write_terminal_pointer_atomic_0600_and_oserror_handling(
         terminal_id="term-1",
         home_dir=tmp_path / ".fast-agent",
         session_id="sess-1",
-        session_dir=tmp_path / ".fast-agent" / "sessions" / "sess-1",
+        session_dir=tmp_path / ".fast-agent" / "sessions-v9" / "sess-1",
+        instance="1" * 32,
+        owner_digest="2" * 64,
         agent_name="main",
     )
 
@@ -596,7 +599,12 @@ def test_write_terminal_pointer_atomic_0600_and_oserror_handling(
     def fail_write(*args: Any, **kwargs: Any) -> None:
         raise OSError("permission denied")
 
-    monkeypatch.setattr("fast_agent.session.terminal_pointers.atomic_write_json", fail_write)
+    writer = (
+        "fast_agent.session.journal._windows_terminal.publish"
+        if sys.platform == "win32"
+        else "fast_agent.session.terminal_pointers.atomic_write_json"
+    )
+    monkeypatch.setattr(writer, fail_write)
     assert write_terminal_pointer(pointer) is None
 
 

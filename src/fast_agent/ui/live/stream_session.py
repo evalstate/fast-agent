@@ -9,20 +9,16 @@ elicitation, OSC 133 prompt marks, and ``Ctrl+O`` Workbench handoff.
 from __future__ import annotations
 
 import asyncio
-import codecs
-import errno
 import glob
 import io
 import os
-import shutil
-import signal
 import sys
 import time
 import uuid
 from collections import deque
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TextIO, cast
+from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 from rich.cells import chop_cells
 from rich.text import Text
@@ -35,12 +31,7 @@ from fast_agent.ui.live.command_io import (
     LIVE_EXTRA_COMMANDS,
     collect_prompt_history,
     create_queue_sheet,
-    draft_token_style_slot,
-    extract_mentioned_paths,
-    format_draft_pill,
     history_initial_query_for_draft,
-    is_leading_file_mention,
-    scan_draft_tokens,
 )
 from fast_agent.ui.live.composer_sheets import (
     HistorySearchSheet,
@@ -48,7 +39,14 @@ from fast_agent.ui.live.composer_sheets import (
     QueueActionResult,
     pop_last_user_queued_input,
 )
-from fast_agent.ui.live.draft_tokens import DraftFileAliases
+from fast_agent.ui.live.draft_tokens import (
+    DraftFileAliases,
+    draft_token_style_slot,
+    extract_mentioned_paths,
+    format_draft_pill,
+    is_leading_file_mention,
+    scan_draft_tokens,
+)
 from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
 from fast_agent.ui.live.host_services import (
@@ -56,9 +54,8 @@ from fast_agent.ui.live.host_services import (
     classify_queued_input,
     dispatch_plugin_shortcut,
     flush_expired_chord,
-    invoke_editor_callable,
     make_wake_queued_input,
-    normalize_editor_outcome,
+    run_host_editor,
 )
 from fast_agent.ui.live.host_services import (
     classify_hc_paste as _classify_hc_paste,
@@ -77,6 +74,7 @@ from fast_agent.ui.live.model import (
     LivePhase,
     QueuedInputMessage,
     SessionActivityStore,
+    SheetKind,
 )
 from fast_agent.ui.live.plugin_keymap import (
     DEFAULT_CHORD_TIMEOUT_S,
@@ -90,16 +88,14 @@ from fast_agent.ui.live.plugin_keymap import (
     format_chord_pending,
     lookup_ctrl_x_plugin_binding,
 )
-from fast_agent.ui.live.queue_state import pop_queued_delivery
+from fast_agent.ui.live.queue_state import busy_input_hint, pop_queued_delivery
 from fast_agent.ui.live.renderers import render_shortcuts_card, render_status_bar
 from fast_agent.ui.live.sheet_host import (
-    CARET_SENTINEL,
     ElicitationInteractiveSheet,
     InputEvent,
     InteractiveSheet,
     KeyEvent,
     PasteEvent,
-    SheetFrame,
     SheetHost,
     TextEvent,
     layout_frame,
@@ -111,13 +107,22 @@ from fast_agent.ui.live.stream_renderer import (
     PrimaryStreamRenderer,
     TailLine,
     render_text_ansi16,
+    sheet_cursor_hidden,
+)
+from fast_agent.ui.live.stream_terminal import (
+    BRACKETED_PASTE_OFF,
+    BRACKETED_PASTE_ON,
+    CURSOR_SHOW,
+    FOCUS_EVENTS_ON,
+    IN_BAND_RESIZE_ON,
+    TERMINAL_CLEANUP_SEQ,
+    ScrollbackTerminal,
+    TerminalInputParser,
 )
 from fast_agent.ui.live.styles import (
     ASCII_GLYPHS,
     DisclosureLevel,
     GlyphMode,
-    no_color_enabled,
-    resolve_glyph_set,
     resolve_style,
     truncate_text_cells,
     view_mode_toast,
@@ -133,321 +138,33 @@ from fast_agent.ui.prompt.completion_adapter import (
     completion_frame,
 )
 from fast_agent.ui.prompt.herdr_completion import herdr_reference
-from fast_agent.ui.prompt.newline_keys import MODIFIED_NEWLINE_KEYS
 from fast_agent.ui.prompt_marks import emit_prompt_mark
-from fast_agent.ui.terminal_streams import ensure_blocking_tty_outputs, unwrap_tty_stream
-
-try:
-    import termios
-    import tty
-except ImportError:  # pragma: no cover - non-POSIX
-    termios = None  # type: ignore[assignment]
-    tty = None  # type: ignore[assignment]
+from fast_agent.ui.terminal_streams import TerminalOutputProxy
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Sequence
 
     from fast_agent.config import Settings
     from fast_agent.ui.live.draft_tokens import DraftAliasSnapshot
+    from fast_agent.ui.live.harness_sheet import HarnessSheet
     from fast_agent.ui.model_picker_common import ProviderActivation
 
     type _CycleCallback = Callable[[], str | None]
     type _DraftSnapshot = tuple[str, int, DraftAliasSnapshot]
 
-# Terminal mode sequences (NEVER alt-screen, NEVER mouse tracking, NEVER CSI 2J).
-BRACKETED_PASTE_ON = "\x1b[?2004h"
-BRACKETED_PASTE_OFF = "\x1b[?2004l"
-FOCUS_EVENTS_ON = "\x1b[?1004h"
-FOCUS_EVENTS_OFF = "\x1b[?1004l"
-IN_BAND_RESIZE_ON = "\x1b[?2048h"
-IN_BAND_RESIZE_OFF = "\x1b[?2048l"
-MOUSE_TRACKING_OFF = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1016l\x1b[?1006l\x1b[?1007l"
-CURSOR_SHOW = "\x1b[?25h"
-AUTOWRAP_ON = "\x1b[?7h"
-ESU = "\x1b[?2026l"
-TERMINAL_CLEANUP_SEQ = (
-    MOUSE_TRACKING_OFF
-    + BRACKETED_PASTE_OFF
-    + FOCUS_EVENTS_OFF
-    + IN_BAND_RESIZE_OFF
-    + CURSOR_SHOW
-    + AUTOWRAP_ON
-    + ESU
-)
+__all__ = [
+    "BRACKETED_PASTE_OFF",
+    "BRACKETED_PASTE_ON",
+    "CURSOR_SHOW",
+    "FOCUS_EVENTS_ON",
+    "IN_BAND_RESIZE_ON",
+    "TERMINAL_CLEANUP_SEQ",
+    "StreamSession",
+    "TerminalInputParser",
+]
 
-_PASTE_START = "\x1b[200~"
-_PASTE_END = "\x1b[201~"
 
 logger = get_logger(__name__)
-
-_TTY_HANGUP_ERRNOS = frozenset({errno.EPIPE, errno.EIO, errno.ENXIO, errno.EBADF, errno.ECONNRESET})
-
-# Slash command completions & descriptions come from AgentCompleter + LIVE_EXTRA_COMMANDS
-
-
-# InputEvent, KeyEvent, TextEvent, PasteEvent imported from sheet_host
-
-
-class TerminalInputParser:
-    """Incremental UTF-8 + ANSI escape + bracketed paste state machine."""
-
-    def __init__(self) -> None:
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        self._buf: str = ""
-        self._in_paste: bool = False
-        self._paste_chunks: list[str] = []
-
-    def feed(self, data: bytes) -> list[InputEvent]:
-        """Decode ``data`` and return all complete input events parsed so far."""
-        if not data:
-            return []
-        self._buf += self._decoder.decode(data, final=False)
-        return self._drain(flush_escape=False)
-
-    def flush_pending_escape(self) -> list[InputEvent]:
-        """Flush a trailing bare ``ESC`` if no continuation bytes arrived."""
-        return self._drain(flush_escape=True)
-
-    def _drain(self, *, flush_escape: bool) -> list[InputEvent]:
-        events: list[InputEvent] = []
-        buf = self._buf
-        idx = 0
-        n = len(buf)
-
-        while idx < n:
-            if self._in_paste:
-                end_pos = buf.find(_PASTE_END, idx)
-                if end_pos != -1:
-                    self._paste_chunks.append(buf[idx:end_pos])
-                    events.append(PasteEvent(text="".join(self._paste_chunks)))
-                    self._paste_chunks.clear()
-                    self._in_paste = False
-                    idx = end_pos + len(_PASTE_END)
-                    continue
-                # Keep potential partial prefix of _PASTE_END in buffer.
-                keep = len(_PASTE_END) - 1
-                if n - idx > keep:
-                    self._paste_chunks.append(buf[idx : n - keep])
-                    idx = n - keep
-                break
-
-            ch = buf[idx]
-            if ch == "\x1b":
-                if idx + 1 >= n:
-                    if flush_escape:
-                        events.append(KeyEvent("escape"))
-                        idx += 1
-                    break
-
-                nxt = buf[idx + 1]
-                if nxt in ("\x7f", "\x08"):
-                    events.append(KeyEvent("alt_backspace"))
-                    idx += 2
-                    continue
-                if nxt in ("\r", "\n"):
-                    events.append(KeyEvent("alt_enter"))
-                    idx += 2
-                    continue
-                if nxt == "\x16":
-                    events.append(KeyEvent("ctrl_alt_v"))
-                    idx += 2
-                    continue
-                if nxt in ("r", "R"):
-                    events.append(KeyEvent("alt_r"))
-                    idx += 2
-                    continue
-                if nxt in ("y", "Y"):
-                    events.append(KeyEvent("alt_y"))
-                    idx += 2
-                    continue
-                if nxt in ("t", "T"):
-                    events.append(KeyEvent("alt_t"))
-                    idx += 2
-                    continue
-
-                if nxt == "_":
-                    # APC sequence (e.g. Kitty graphics ack \x1b_Gi=...;OK\x1b\\): swallow cleanly.
-                    end_apc = buf.find("\x1b\\", idx + 2)
-                    if end_apc == -1:
-                        if flush_escape:
-                            idx = n
-                        break
-                    idx = end_apc + 2
-                    continue
-
-                if nxt == "[":
-                    # Check bracketed paste start first.
-                    if buf.startswith(_PASTE_START, idx):
-                        self._in_paste = True
-                        self._paste_chunks.clear()
-                        idx += len(_PASTE_START)
-                        continue
-                    if _PASTE_START.startswith(buf[idx:]):
-                        # Incomplete prefix of [200~
-                        break
-
-                    # Parse CSI sequence: [ <params> <final byte 0x40..0x7E>
-                    j = idx + 2
-                    while j < n and not (0x40 <= ord(buf[j]) <= 0x7E):
-                        j += 1
-                    if j >= n:
-                        # Incomplete CSI sequence — wait for more bytes.
-                        break
-                    seq = buf[idx : j + 1]
-                    if seq == "\x1b[M":
-                        # Legacy X10 mouse packet (`CSI M Cb Cx Cy`): swallow 3 payload bytes cleanly.
-                        if j + 4 > n:
-                            break
-                        idx = j + 4
-                        continue
-                    idx = j + 1
-                    if seq.startswith("\x1b[48;") and seq.endswith("t"):
-                        parts = seq[5:-1].split(";")
-                        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                            rows_val = int(parts[0])
-                            cols_val = int(parts[1])
-                            if cols_val > 0 and rows_val > 0:
-                                events.append(KeyEvent(f"resize:{cols_val}x{rows_val}"))
-                        continue
-                    key = _CSI_MAP.get(seq)
-                    if key is not None:
-                        events.append(KeyEvent(key))
-                    continue
-
-                if nxt == "O":
-                    if idx + 2 >= n:
-                        break
-                    seq = buf[idx : idx + 3]
-                    idx += 3
-                    key = _SS3_MAP.get(seq)
-                    if key is not None:
-                        events.append(KeyEvent(key))
-                    continue
-
-                # Unrecognized ESC+printable -> alt_<char> (never synthesize bare escape on Alt+letter!)
-                if nxt.isprintable() and not nxt.isspace():
-                    events.append(KeyEvent(f"alt_{nxt.lower()}"))
-                    idx += 2
-                    continue
-                events.append(KeyEvent("escape"))
-                idx += 1
-                continue
-
-            ctrl_key = _CTRL_MAP.get(ch)
-            if ctrl_key is not None:
-                events.append(KeyEvent(ctrl_key))
-                idx += 1
-                continue
-
-            # Batch contiguous printable characters into one TextEvent.
-            start = idx
-            while idx < n and buf[idx] != "\x1b" and buf[idx] not in _CTRL_MAP:
-                idx += 1
-            text_chunk = buf[start:idx]
-            if text_chunk:
-                events.append(TextEvent(text=text_chunk))
-
-        self._buf = buf[idx:]
-        return events
-
-
-_CTRL_MAP: dict[str, str] = {
-    "\x00": "ctrl_space",
-    "\r": "enter",
-    "\n": "ctrl_j",
-    "\x7f": "backspace",
-    "\x08": "backspace",
-    "\x09": "tab",
-    "\x01": "ctrl_a",
-    "\x02": "ctrl_b",
-    "\x03": "ctrl_c",
-    "\x04": "ctrl_d",
-    "\x05": "ctrl_e",
-    "\x06": "ctrl_f",
-    "\x07": "ctrl_g",
-    "\x0b": "ctrl_k",
-    "\x0c": "ctrl_l",
-    "\x0e": "ctrl_n",
-    "\x0f": "ctrl_o",
-    "\x10": "ctrl_p",
-    "\x12": "ctrl_r",
-    "\x13": "ctrl_s",
-    "\x14": "ctrl_t",
-    "\x15": "ctrl_u",
-    "\x16": "ctrl_v",
-    "\x17": "ctrl_w",
-    "\x18": "ctrl_x",
-    "\x19": "ctrl_y",
-    "\x1a": "ctrl_z",
-}
-
-_CSI_MAP: dict[str, str] = {
-    "\x1b[A": "up",
-    "\x1b[B": "down",
-    "\x1b[C": "right",
-    "\x1b[D": "left",
-    "\x1b[1;2A": "shift_up",
-    "\x1b[1;2B": "shift_down",
-    "\x1b[1;3A": "alt_up",
-    "\x1b[1;3B": "alt_down",
-    "\x1b[1;3C": "alt_right",
-    "\x1b[1;3D": "alt_left",
-    "\x1b[1;5C": "ctrl_right",
-    "\x1b[1;5D": "ctrl_left",
-    "\x1b[127;3u": "alt_backspace",
-    **MODIFIED_NEWLINE_KEYS,
-    "\x1b[Z": "shift_tab",
-    "\x1b[1;2Z": "shift_tab",
-    "\x1b[H": "home",
-    "\x1b[F": "end",
-    "\x1b[1~": "home",
-    "\x1b[4~": "end",
-    "\x1b[3~": "delete",
-    "\x1b[5~": "pageup",
-    "\x1b[6~": "pagedown",
-    "\x1b[5;2~": "shift_pageup",
-    "\x1b[6;2~": "shift_pagedown",
-    "\x1b[5;3~": "alt_pageup",
-    "\x1b[6;3~": "alt_pagedown",
-    "\x1b[116;3u": "alt_t",
-    "\x1b[27;3;116~": "alt_t",
-    "\x1b[13~": "f3",
-    "\x1b[13;2~": "shift_f3",
-    "\x1b[1;2R": "shift_f3",
-    "\x1b[14~": "f4",
-    "\x1b[15~": "f5",
-    "\x1b[17~": "f6",
-    "\x1b[17;2~": "shift_f6",
-    "\x1b[18~": "f7",
-    "\x1b[19~": "f8",
-    "\x1b[20~": "f9",
-    "\x1b[21~": "f10",
-    "\x1b[118;3u": "alt_v",
-    "\x1b[27;3;118~": "alt_v",
-    "\x1b[103;5u": "ctrl_g",
-    "\x1b[27;5;103~": "ctrl_g",
-    "\x1b[110;5u": "ctrl_n",
-    "\x1b[27;5;110~": "ctrl_n",
-    "\x1b[118;5u": "ctrl_v",
-    "\x1b[27;5;118~": "ctrl_v",
-    "\x1b[118;7u": "ctrl_alt_v",
-    "\x1b[27;7;118~": "ctrl_alt_v",
-    "\x1b[I": "focus_in",
-    "\x1b[O": "focus_out",
-}
-
-_SS3_MAP: dict[str, str] = {
-    "\x1bOA": "up",
-    "\x1bOB": "down",
-    "\x1bOC": "right",
-    "\x1bOD": "left",
-    "\x1bOH": "home",
-    "\x1bOF": "end",
-    "\x1bOP": "f1",
-    "\x1bOQ": "f2",
-    "\x1bOR": "f3",
-    "\x1bOS": "f4",
-}
 
 
 def _default_copy_text(text: str, stream: TextIO, *, label: str = "snippet") -> tuple[bool, str]:
@@ -521,7 +238,7 @@ def _draft_rows(
     return rows[start : start + COMPLETION_DRAFT_ROWS], caret_row - start
 
 
-class StreamSession:
+class StreamSession(ScrollbackTerminal):
     """Async primary-screen interactive session for ``--live-mode stream``."""
 
     def __init__(
@@ -547,6 +264,7 @@ class StreamSession:
         on_cycle_service_tier: _CycleCallback | None = None,
         on_cycle_agent_mode: _CycleCallback | None = None,
         on_cycle_reasoning: _CycleCallback | None = None,
+        on_toggle_persistent: _CycleCallback | None = None,
         on_cycle_verbosity: _CycleCallback | None = None,
         on_cycle_web_search: _CycleCallback | None = None,
         on_cycle_web_fetch: _CycleCallback | None = None,
@@ -558,6 +276,7 @@ class StreamSession:
         prompt_mark_fn: Callable[[str], None] | None = None,
         prompt_provider: Any = None,
         tool_sheet_builder: Callable[[str, int], Awaitable[Any]] | None = None,
+        harness_sheet_builder: Callable[[Callable[[], bool]], HarnessSheet] | None = None,
         on_agent_changed: Callable[[str], None] | None = None,
         cols: int | None = None,
         rows: int | None = None,
@@ -568,29 +287,16 @@ class StreamSession:
         self.reducer = reducer
         self._submit_turn = submit_turn
         self._activate_model_provider = activate_model_provider
-        stream = sys.stdout if output_stream is None else output_stream
-        # Raw mode control sequences must bypass the same proxy as frame writes.
-        self._output_stream = cast("TextIO", unwrap_tty_stream(stream) or stream)
-        self._no_color = no_color_enabled() if no_color is None else no_color
-        self._glyphs = resolve_glyph_set(glyph_mode)
-        self.renderer = (
-            renderer
-            if renderer is not None
-            else PrimaryStreamRenderer(
-                self._output_stream,
-                cols=cols,
-                rows=rows,
-                glyph_mode=glyph_mode,
-                no_color=self._no_color,
-            )
+        super().__init__(
+            renderer=renderer,
+            output_stream=output_stream,
+            input_fd=input_fd,
+            input_queue=input_queue,
+            cols=cols,
+            rows=rows,
+            glyph_mode=glyph_mode,
+            no_color=no_color,
         )
-
-        self._input_fd = input_fd
-        self._external_input_queue = input_queue
-        self._input_queue: asyncio.Queue[bytes | None] = (
-            input_queue if input_queue is not None else asyncio.Queue()
-        )
-        self._parser = TerminalInputParser()
 
         self._agent_completions = list(agent_completions)
         self._file_completer = file_completer or _default_file_completer
@@ -618,6 +324,7 @@ class StreamSession:
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
+        self._on_toggle_persistent = on_toggle_persistent
         self._on_cycle_verbosity = on_cycle_verbosity
         self._on_cycle_web_search = on_cycle_web_search
         self._on_cycle_web_fetch = on_cycle_web_fetch
@@ -634,6 +341,7 @@ class StreamSession:
         self._prompt_mark_fn = prompt_mark_fn
         self._prompt_provider = prompt_provider
         self._tool_sheet_builder = tool_sheet_builder
+        self._harness_sheet_builder = harness_sheet_builder
         self._on_agent_changed = on_agent_changed
         self._tool_staging_in_flight: bool = False
 
@@ -693,7 +401,6 @@ class StreamSession:
         )
         self.handoff_turn_task: asyncio.Task[Any] | None = None
         self._handed_off_to_workbench: bool = False
-        self._suspended_for_overlay: bool = False
         self._turn_owner = TurnOwner(
             reducer=self.reducer,
             logger=logger,
@@ -709,18 +416,11 @@ class StreamSession:
         self._last_ctrl_c_at: float = 0.0
         self._last_composer_input_at: float = 0.0
         self._suppress_trailing_enter_until: float = 0.0
-        self._sheet_stack: list[tuple[SheetHost[Any], Literal["user", "blocking"]]] = []
+        self._sheet_stack: list[tuple[SheetHost[Any], SheetKind]] = []
 
-        # POSIX TTY state
-        self._active_tty_fd: int | None = None
-        self._saved_termios: list[Any] | None = None
-        self._reader_registered: bool = False
-        self._tty_hung_up: bool = False
         self._completion_menu_rows: int = 0
-        self._restore_sigwinch: Callable[[], None] | None = None
-        self._restore_sighup: Callable[[], None] | None = None
+        self._stdout_capture: TerminalOutputProxy | None = None
         self._saved_stderr: Any = None
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._unsubscribe_store: Callable[[], None] | None = None
 
     @property
@@ -805,40 +505,11 @@ class StreamSession:
         with suppress(OSError):
             emit_prompt_mark(code, stream=self._output_stream)
 
-    def _detach_tty_reader(self) -> None:
-        if self._reader_registered and self._active_tty_fd is not None and self._loop is not None:
-            with suppress(Exception):
-                self._loop.remove_reader(self._active_tty_fd)
-            self._reader_registered = False
-
     def _on_tty_hangup(self) -> None:
-        if self._tty_hung_up:
-            return
-        self._tty_hung_up = True
+        super()._on_tty_hangup()
         self._frame_scheduler.close()
-        self._detach_tty_reader()
-        # Drain/clear any buffered TextIOWrapper bytes now under suppress(OSError)
-        # so CPython's interpreter finalizer never fails flushing sys.stdout with exit 120!
-        with suppress(Exception):
-            self._output_stream.flush()
         self._exit_reason = "terminal_hangup"
         self._should_exit = True
-        with suppress(Exception):
-            self._input_queue.put_nowait(None)
-
-    def _write_raw(self, seq: str) -> None:
-        if self._tty_hung_up:
-            return
-        try:
-            self._output_stream.write(seq)
-            self._output_stream.flush()
-        except (BlockingIOError, InterruptedError):
-            return
-        except OSError as exc:
-            if exc.errno in _TTY_HANGUP_ERRNOS:
-                self._on_tty_hangup()
-                return
-            raise
 
     @property
     def is_turn_active(self) -> bool:
@@ -957,149 +628,52 @@ class StreamSession:
         else:
             self._start_turn(raw_text)
 
-    def _query_live_tty_size(self) -> os.terminal_size | None:
-        for candidate_fd in (self._active_tty_fd, self._resolve_tty_fd()):
-            if candidate_fd is not None:
-                with suppress(OSError, ValueError):
-                    size = os.get_terminal_size(candidate_fd)
-                    if size.columns > 0 and size.lines > 0:
-                        return size
-        out_fileno = getattr(self._output_stream, "fileno", None)
-        if callable(out_fileno):
-            with suppress(OSError, ValueError):
-                fd = out_fileno()
-                if os.isatty(fd):
-                    size = os.get_terminal_size(fd)
-                    if size.columns > 0 and size.lines > 0:
-                        return size
-        return None
-
-    def _query_terminal_size(self) -> os.terminal_size:
-        live = self._query_live_tty_size()
-        if live is not None:
-            return live
-        return shutil.get_terminal_size((self.renderer.cols, self.renderer.rows))
-
-    # ------------------------------------------------------------------
-    # POSIX terminal setup / suspend / guaranteed teardown
-    # ------------------------------------------------------------------
-
-    def _resolve_tty_fd(self) -> int | None:
-        if self._external_input_queue is not None:
-            return None
-        if self._input_fd is not None:
-            return self._input_fd
+    def _write_tool_output(self, data: str) -> int:
+        """Print Python tool output above the prompt, serializing writes on the host loop."""
+        if not data:
+            return 0
+        loop = self._loop
+        if self._stdout_capture is None or loop is None:
+            return self._output_stream.write(data)
         try:
-            if sys.stdin.isatty():
-                return sys.stdin.fileno()
-        except Exception:
-            return None
-        return None
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not loop:
+            loop.call_soon_threadsafe(self._write_tool_output, data)
+            return len(data)
+        self.renderer.clear_tail()
+        written = self._output_stream.write(data)
+        if data.endswith("\n"):
+            self._frame_scheduler.mark_dirty()
+        return written
 
     def _enter_raw_mode(self, loop: asyncio.AbstractEventLoop) -> None:
-        fd = self._resolve_tty_fd()
-        if self._external_input_queue is None:
-            if fd is None or termios is None or tty is None:
-                raise RuntimeError(
-                    "StreamSession requires an interactive POSIX TTY or an injected input_queue"
-                )
+        super()._enter_raw_mode(loop)
+        if not self._reader_registered:
+            return
+        if self._output_stream is sys.stdout and self._output_stream.isatty():
+            self._stdout_capture = TerminalOutputProxy(self._output_stream, self._write_tool_output)
+            sys.stdout = self._stdout_capture
 
-        try:
-            if fd is not None and termios is not None and tty is not None:
-                ensure_blocking_tty_outputs()
-                saved = termios.tcgetattr(fd)
-                self._saved_termios = saved
-                self._active_tty_fd = fd
-                mode = termios.tcgetattr(fd)
-                # Clear CR/LF translations (ICRNL so Return arrives as \r, not \n) and
-                # flow control (IXON/IXOFF), plus cbreak/no-echo/no-ISIG.
-                mode[0] &= ~(
-                    termios.ICRNL | termios.INLCR | termios.IGNCR | termios.IXON | termios.IXOFF
-                )
-                mode[3] &= ~(termios.ECHO | termios.ICANON | termios.ISIG)
-                mode[6][termios.VMIN] = 1
-                mode[6][termios.VTIME] = 0
-                termios.tcsetattr(fd, termios.TCSADRAIN, mode)
+        if self._saved_stderr is None and hasattr(sys.stderr, "isatty"):
+            with suppress(Exception):
+                if sys.stderr.isatty():
+                    self._saved_stderr = sys.stderr
 
-                loop.add_reader(fd, self._on_stdin_readable, fd)
-                self._reader_registered = True
-                with suppress(Exception):
-                    from fast_agent.ui.terminal_images.probe import mark_live_stdin_owner
+                    def _route_stderr_line(msg: str) -> None:
+                        if loop.is_running():
+                            loop.call_soon_threadsafe(self.reducer.add_notice, "info", msg)
 
-                    mark_live_stdin_owner(1)
-
-            def _install_loop_safe_signal(
-                sig: signal.Signals,
-                cb: Callable[[], None],
-            ) -> Callable[[], None] | None:
-                with suppress(NotImplementedError, RuntimeError, ValueError, OSError):
-                    prev_handler = signal.getsignal(sig)
-
-                    def _on_sig(_signum: int, _frame: object) -> None:
-                        with suppress(RuntimeError):
-                            loop.call_soon_threadsafe(cb)
-
-                    signal.signal(sig, _on_sig)
-                    signal.siginterrupt(sig, False)
-
-                    def _restore() -> None:
-                        with suppress(Exception):
-                            if prev_handler is not None and signal.getsignal(sig) is _on_sig:
-                                signal.signal(sig, prev_handler)
-                                if callable(prev_handler):
-                                    signal.siginterrupt(sig, False)
-
-                    return _restore
-                return None
-
-            if hasattr(signal, "SIGWINCH"):
-                self._restore_sigwinch = _install_loop_safe_signal(
-                    signal.SIGWINCH,
-                    self._on_sigwinch,
-                )
-
-            if hasattr(signal, "SIGHUP") and self._restore_sighup is None:
-                self._restore_sighup = _install_loop_safe_signal(
-                    signal.SIGHUP,
-                    self._on_tty_hangup,
-                )
-
-            if self._saved_stderr is None and hasattr(sys.stderr, "isatty"):
-                with suppress(Exception):
-                    if sys.stderr.isatty():
-                        self._saved_stderr = sys.stderr
-
-                        def _route_stderr_line(msg: str) -> None:
-                            if loop.is_running():
-                                loop.call_soon_threadsafe(self.reducer.add_notice, "info", msg)
-
-                        sys.stderr = _LiveStderrCapture(self._saved_stderr, _route_stderr_line)
-
-            self._write_raw(
-                MOUSE_TRACKING_OFF + BRACKETED_PASTE_ON + FOCUS_EVENTS_ON + IN_BAND_RESIZE_ON
-            )
-        except Exception:
-            self._leave_raw_mode(loop)
-            raise
+                    sys.stderr = _LiveStderrCapture(self._saved_stderr, _route_stderr_line)
 
     def _leave_raw_mode(
         self, loop: asyncio.AbstractEventLoop | None, *, keep_hangup_handler: bool = False
     ) -> None:
-        if loop is not None:
-            if self._reader_registered and self._active_tty_fd is not None:
-                with suppress(Exception):
-                    loop.remove_reader(self._active_tty_fd)
-                self._reader_registered = False
-                with suppress(Exception):
-                    from fast_agent.ui.terminal_images.probe import mark_live_stdin_owner
-
-                    mark_live_stdin_owner(-1)
-            if self._restore_sigwinch is not None:
-                self._restore_sigwinch()
-                self._restore_sigwinch = None
-            if self._restore_sighup is not None and not keep_hangup_handler:
-                self._restore_sighup()
-                self._restore_sighup = None
+        if self._stdout_capture is not None:
+            if sys.stdout is self._stdout_capture:
+                sys.stdout = io.StringIO() if self._tty_hung_up else self._output_stream
+            self._stdout_capture = None
 
         if self._saved_stderr is not None:
             with suppress(Exception):
@@ -1107,36 +681,11 @@ class StreamSession:
             sys.stderr = self._saved_stderr
             self._saved_stderr = None
 
-        if (
-            self._saved_termios is not None
-            and self._active_tty_fd is not None
-            and termios is not None
-        ):
-            with suppress(Exception):
-                termios.tcsetattr(self._active_tty_fd, termios.TCSADRAIN, self._saved_termios)
-            self._saved_termios = None
+        super()._leave_raw_mode(loop, keep_hangup_handler=keep_hangup_handler)
 
-        with suppress(OSError, ValueError):
-            self._write_raw(TERMINAL_CLEANUP_SEQ)
-
-    def _on_stdin_readable(self, fd: int) -> None:
-        try:
-            chunk = os.read(fd, 4096)
-        except (BlockingIOError, InterruptedError):
-            return
-        except OSError:
-            self._on_tty_hangup()
-            return
-        if not chunk:
-            self._on_tty_hangup()
-            return
-        self._input_queue.put_nowait(chunk)
-
-    def _should_hide_cursor(self, *, sheet_frame: SheetFrame | None = None) -> bool:
+    def _should_hide_cursor(self, overlay_lines: Sequence[TailLine] | None) -> bool:
         if self._active_sheet is not None:
-            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
-            fr = sheet_frame if sheet_frame is not None else self._active_sheet.frame()
-            return fr.query is None and fr.input_value is None
+            return sheet_cursor_hidden(overlay_lines)
         return bool(self._is_turn_running() and not self._buffer)
 
     def _flash_toast(self, message: str | None, *, duration: float = 2.5) -> None:
@@ -1176,47 +725,20 @@ class StreamSession:
             self._redraw(force=True)
             return
         started_at = time.monotonic()
-        if self._active_sheet is not None:
-            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
-            sheet_frame: SheetFrame | None = self._active_sheet.frame()
-        else:
-            sheet_frame = None
         inspector_lines = self._build_inspector_lines()
         completions = self._query_completions() if self._active_sheet is None else None
-        self.renderer._last_hide_cursor = self._should_hide_cursor(sheet_frame=sheet_frame)
+        overlay_lines = self._build_overlay_lines(completions=completions)
+        self.renderer._last_hide_cursor = self._should_hide_cursor(overlay_lines)
         self.renderer.on_resize(
             cols,
             rows,
             store=self.store,
             composer_lines=self._build_composer_lines(completions=completions),
-            elicitation_lines=self._build_overlay_lines(
-                sheet_frame=sheet_frame,
-                inspector_line_count=len(inspector_lines or ()),
-                completions=completions,
-            ),
+            elicitation_lines=overlay_lines,
             inspector_lines=inspector_lines or [],
             status_lines=self._build_status_and_menu_lines(),
         )
         self._frame_scheduler.note_rendered(time.monotonic() - started_at)
-
-    def _reconcile_terminal_size(self, *, force_redraw: bool = False) -> None:
-        if self._suspended_for_overlay or self._tty_hung_up:
-            return
-        live = self._query_live_tty_size()
-        if live is not None and (live.columns, live.lines) != (
-            self.renderer.cols,
-            self.renderer.rows,
-        ):
-            self._apply_terminal_size(live.columns, live.lines)
-            return
-        if force_redraw:
-            self._redraw(force=True)
-
-    def _on_sigwinch(self) -> None:
-        if self._suspended_for_overlay or self._tty_hung_up:
-            return
-        size = self._query_terminal_size()
-        self._apply_terminal_size(size.columns, size.lines)
 
     # ------------------------------------------------------------------
     # Rendering helpers (composer, inline menu, status bar & elicitation)
@@ -1330,6 +852,7 @@ class StreamSession:
             clamped_cursor,
             safe_cols,
             busy,
+            self.store.steering_choice,
             self._multiline_mode,
             external_wake_idle,
             self._missing_file_refs,
@@ -1358,7 +881,7 @@ class StreamSession:
             prefix_t = Text(f"{prompt_glyph} ", style=prompt_style)
             prefix_ansi = render_text_ansi16(prefix_t, no_color=self._no_color)
             if busy:
-                ph_txt = "type to queue..." if ascii_mode else "type to queue…"
+                ph_txt = busy_input_hint(choice=self.store.steering_choice, ascii_mode=ascii_mode)
                 ph = truncate_text_cells(Text(ph_txt, style=muted), max(1, safe_cols - 2))
                 ph_ansi = render_text_ansi16(ph, no_color=self._no_color)
                 out: list[TailLine] = [(f"{prefix_ansi}{CURSOR_MARKER}{ph_ansi}", True)]
@@ -1489,6 +1012,11 @@ class StreamSession:
             turn=self.store.active_turn,
             tick=self.renderer._spinner_tick,
             active_elicitation=self.store.active_elicitation,
+            can_interrupt_stdio=(
+                self._active_turn_task is not None
+                and not self._active_turn_task.done()
+                and not self._help_open
+            ),
             multiline=is_mlt,
             disclosure=self.renderer.disclosure,
             toast=self._active_toast(),
@@ -1508,15 +1036,10 @@ class StreamSession:
     def _build_overlay_lines(
         self,
         *,
-        sheet_frame: SheetFrame | None = None,
-        inspector_line_count: int | None = None,
         completions: tuple[list[CompletionCandidate], str | None] | None = None,
     ) -> list[TailLine] | None:
         if self._active_sheet is not None:
-            return self._build_active_sheet_lines(
-                frame=sheet_frame,
-                inspector_line_count=inspector_line_count,
-            )
+            return self._build_active_sheet_lines()
         cands, _ = completions if completions is not None else self._query_completions()
         if cands:
             max_rows = 5 if self.renderer.rows < 20 else 7
@@ -1540,45 +1063,13 @@ class StreamSession:
         self._completion_menu_rows = 0
         return None
 
-    def _build_active_sheet_lines(
-        self,
-        *,
-        frame: SheetFrame | None = None,
-        inspector_line_count: int | None = None,
-    ) -> list[TailLine] | None:
+    def _build_active_sheet_lines(self) -> list[TailLine] | None:
         host = self._active_sheet
         if host is None:
             return None
-        host.set_viewport(self.renderer.cols, self.renderer.rows)
-        resolved_frame = frame if frame is not None else host.frame()
-        insp_count = (
-            inspector_line_count
-            if inspector_line_count is not None
-            else len(self._build_inspector_lines() or ())
-        )
         ribbon_count = 1 if self.store.world.phase != "idle" else 0
         queued_count = min(3, len(self.store.queue_rail_items))
-        cap = 26 if resolved_frame.tall else 18
-        budget = max(5, min(cap, self.renderer.rows - 3 - insp_count - ribbon_count - queued_count))
-        rendered = layout_frame(
-            resolved_frame,
-            self.renderer.cols,
-            budget,
-            glyphs=self._glyphs,
-            no_color=self._no_color,
-        )
-        host.note_rendered_rows(len(rendered), cols=self.renderer.cols, max_rows=budget)
-        out: list[TailLine] = []
-        for line_t, has_caret in rendered:
-            if has_caret and CARET_SENTINEL in line_t.plain:
-                plain = line_t.plain
-                idx = plain.find(CARET_SENTINEL)
-                left_ansi = render_text_ansi16(line_t[:idx], no_color=self._no_color)
-                right_ansi = render_text_ansi16(line_t[idx + 1 :], no_color=self._no_color)
-                out.append((f"{left_ansi}{CURSOR_MARKER}{right_ansi}", True))
-            else:
-                out.append((render_text_ansi16(line_t, no_color=self._no_color), True))
-        return out
+        return self.renderer.sheet_lines(host, reserved_rows=3 + ribbon_count + queued_count)
 
     def _set_world_phase(self, phase: LivePhase, detail: str = "") -> None:
         if self.reducer is not None:
@@ -1616,19 +1107,10 @@ class StreamSession:
         if self._suspended_for_overlay or self._tty_hung_up:
             return
         started_at = time.monotonic()
-        if self._active_sheet is not None:
-            self._active_sheet.set_viewport(self.renderer.cols, self.renderer.rows)
-            sheet_frame: SheetFrame | None = self._active_sheet.frame()
-        else:
-            sheet_frame = None
         inspector_lines = self._build_inspector_lines()
         completions = self._query_completions() if self._active_sheet is None else None
         composer_lines = self._build_composer_lines(completions=completions)
-        elicitation_lines = self._build_overlay_lines(
-            sheet_frame=sheet_frame,
-            inspector_line_count=len(inspector_lines or ()),
-            completions=completions,
-        )
+        elicitation_lines = self._build_overlay_lines(completions=completions)
         status_lines = self._build_status_and_menu_lines()
         reserved_bottom = (
             len(inspector_lines or ())
@@ -1638,8 +1120,8 @@ class StreamSession:
             + (2 if composer_lines else 0)
         )
         startup_lines = self._build_startup_lines(reserved_bottom_rows=reserved_bottom)
-        hide_cursor = self._should_hide_cursor(sheet_frame=sheet_frame)
-        try:
+        hide_cursor = self._should_hide_cursor(elicitation_lines)
+        with self._terminal_writes():
             self.renderer.render(
                 self.store,
                 startup_lines=startup_lines,
@@ -1650,16 +1132,8 @@ class StreamSession:
                 hide_cursor=hide_cursor,
                 force=force,
             )
-        except (BlockingIOError, InterruptedError):
-            return
-        except OSError as exc:
-            if exc.errno in _TTY_HANGUP_ERRNOS:
-                self._on_tty_hangup()
-                return
-            raise
-        finally:
-            if not from_scheduler:
-                self._frame_scheduler.note_rendered(time.monotonic() - started_at)
+        if not from_scheduler:
+            self._frame_scheduler.note_rendered(time.monotonic() - started_at)
 
     def _build_startup_lines(self, *, reserved_bottom_rows: int) -> list[Text] | None:
         if not self.store.show_startup_screen or self._active_sheet is not None or self._help_open:
@@ -1678,6 +1152,7 @@ class StreamSession:
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            show_support_link=world.show_support_link,
             cwd=world.exec_cwd or world.cwd,
             herdr_terminal_id=world.herdr_terminal_id,
             no_color=self.renderer._no_color,
@@ -1716,51 +1191,20 @@ class StreamSession:
         self,
         text: str,
         cursor: int | None = None,
+        *,
+        draft: bool = False,
     ) -> tuple[str, int] | None:
-        """Temporarily leave raw mode and open ``$EDITOR`` on ``text``."""
-        from fast_agent.ui.prompt.editor import edit_in_external_editor_async
-
-        eff_cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
-        if self._editor_fn is not None:
-            try:
-                outcome = await invoke_editor_callable(self._editor_fn, text)
-            except Exception as exc:
-                self._flash_toast(f"editor error: {exc}")
-                return None
-            return normalize_editor_outcome(outcome)
-
-        if self._resolve_tty_fd() is None:
-            return None
-
-        loop = asyncio.get_running_loop()
-        self._suspended_for_overlay = True
-        self._frame_scheduler.close()
-        with suppress(Exception):
-            self.renderer.clear_tail()
-        self._leave_raw_mode(loop)
-        outcome: Any = None
-        err_msg: str | None = None
-        try:
-            outcome = await edit_in_external_editor_async(text, cursor=eff_cursor)
-        except Exception as exc:
-            err_msg = f"editor error: {exc}"
-        finally:
-            self._suspended_for_overlay = False
-            if not self._stopping and self._running:
-                size = self._query_terminal_size()
-                self._enter_raw_mode(loop)
-                with suppress(Exception):
-                    self._write_raw("\r\x1b[J")
-                with suppress(OSError):
-                    self.renderer.flush_sealed(self.store)
-                if err_msg is not None:
-                    self._flash_toast(err_msg)
-                self._apply_terminal_size(size.columns, size.lines)
-                self._redraw(force=True)
-
-        if err_msg is not None:
-            return None
-        return normalize_editor_outcome(outcome)
+        suspend = None
+        if self._editor_fn is None and self._resolve_tty_fd() is not None:
+            suspend = self._suspend_terminal(self._loop or asyncio.get_running_loop())
+        return await run_host_editor(
+            text,
+            cursor,
+            suspend=suspend,
+            notify=self._flash_toast,
+            editor_fn=self._editor_fn,
+            draft=draft,
+        )
 
     async def request_elicitation(
         self,
@@ -1798,12 +1242,12 @@ class StreamSession:
         sheet: InteractiveSheet[Any],
         *,
         on_receipt: Callable[[str], None] | None = None,
-        kind: Literal["user", "blocking"] = "user",
+        kind: SheetKind = "user",
     ) -> Any:
         """Display any ``InteractiveSheet`` in the mutable tail and await its result.
 
-        ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
-        of any open user picker so the picker resumes intact when the blocking sheet closes.
+        User pickers replace one another. Nested pickers preserve the parent until
+        they close. Blocking prompts always take priority over both.
         """
 
         def _default_receipt(msg: str) -> None:
@@ -1830,10 +1274,10 @@ class StreamSession:
             arm_delay_s=arm_delay_s,
         )
         try:
-            if kind == "user":
-                remaining: list[tuple[SheetHost[Any], Literal["user", "blocking"]]] = []
+            if kind != "blocking":
+                remaining: list[tuple[SheetHost[Any], SheetKind]] = []
                 for existing_host, existing_kind in self._sheet_stack:
-                    if existing_kind == "user":
+                    if kind == "user" and existing_kind != "blocking":
                         existing_host.finish(None)
                     else:
                         remaining.append((existing_host, existing_kind))
@@ -1996,75 +1440,19 @@ class StreamSession:
             clear_notify=False,
         )
 
-    def _apply_editor_outcome(self, outcome: Any) -> None:
-        from fast_agent.ui.prompt.editor import EditorOutcome
-
-        if isinstance(outcome, EditorOutcome):
-            if outcome.error:
-                self._flash_toast(outcome.error)
-                return
-            if outcome.aborted:
-                self._flash_toast("edit cancelled · draft unchanged")
-                return
-            if outcome.changed:
-                self._record_undo()
-                self._load_draft(outcome.text, outcome.cursor)
-                if outcome.cleared:
-                    self._flash_toast("draft cleared in editor · Ctrl+Z undo")
-                elif outcome.editor_label:
-                    self._flash_toast(f"edited in {outcome.editor_label} · Ctrl+Z undo")
-            return
-        if isinstance(outcome, str):
-            if outcome != self.expanded_buffer:
-                self._record_undo()
-            self._load_draft(outcome)
-
     async def _handle_external_editor(self) -> None:
         self._focus_composer()
-        loop = self._loop or asyncio.get_running_loop()
-        expanded_buf, eff_editor_cursor = self._canonical_draft()
-        if self._editor_fn is not None:
-            result = self._editor_fn(expanded_buf)
-            self._apply_editor_outcome(result)
-            self._redraw()
-            return
-
-        from fast_agent.ui.prompt.editor import edit_text_in_editor
-
-        if self._resolve_tty_fd() is None:
-            # Headless fallback: standard emacs end-of-line
+        if self._editor_fn is None and self._resolve_tty_fd() is None:
             line_end = self._buffer.find("\n", self._cursor)
             self._cursor = len(self._buffer) if line_end == -1 else line_end
-            self._redraw()
-            return
-
-        self._suspended_for_overlay = True
-        self._frame_scheduler.close()
-        with suppress(Exception):
-            self.renderer.clear_tail()
-        self._leave_raw_mode(loop)
-        outcome: Any = None
-        err_msg: str | None = None
-        try:
-            outcome = await asyncio.to_thread(
-                edit_text_in_editor, expanded_buf, cursor=eff_editor_cursor
-            )
-        except Exception as exc:
-            err_msg = f"editor error: {exc}"
-        finally:
-            size = self._query_terminal_size()
-            self._suspended_for_overlay = False
-            self._enter_raw_mode(loop)
-            with suppress(Exception):
-                self._write_raw("\r\x1b[J")
-            with suppress(OSError):
-                self.renderer.flush_sealed(self.store)
-            if err_msg is not None:
-                self._flash_toast(err_msg)
-            elif outcome is not None:
-                self._apply_editor_outcome(outcome)
-            self._apply_terminal_size(size.columns, size.lines)
-            self._redraw(force=True)
+        else:
+            draft, cursor = self._canonical_draft()
+            edited = await self.edit_text_externally(draft, cursor, draft=True)
+            if edited is not None:
+                if edited[0] != draft:
+                    self._record_undo()
+                self._load_draft(*edited)
+        self._redraw()
 
     @contextmanager
     def terminal_interaction(self) -> Generator[None]:
@@ -2097,7 +1485,7 @@ class StreamSession:
             self._frame_scheduler.close()
             with suppress(Exception):
                 self.renderer.clear_tail()
-            # Keep hangup handling while prompt_toolkit owns the input reader.
+            # Keep hangup handling while an editor or picker owns the terminal.
             self._leave_raw_mode(loop, keep_hangup_handler=True)
             if self._tty_hung_up:
                 raise TerminalInteractionUnavailable("TTY hung up before terminal interaction")
@@ -2208,6 +1596,10 @@ class StreamSession:
                 self._redraw()
 
         asyncio.create_task(_pick())
+
+    def _handle_toggle_steering(self) -> None:
+        if self.reducer is not None and (toast := self.reducer.toggle_steering()):
+            self.set_toast(toast)
 
     def _handle_toggle_inspector(self) -> None:
         if self.reducer is not None:
@@ -2423,6 +1815,16 @@ class StreamSession:
 
         asyncio.create_task(_pick())
 
+    def _handle_open_harness(self) -> None:
+        if self._active_sheet is not None:
+            return
+        if self._harness_sheet_builder is None:
+            self.set_toast("harness unavailable")
+            return
+        self._help_open = False
+        sheet = self._harness_sheet_builder(lambda: self.is_turn_active)
+        asyncio.create_task(self.run_sheet(sheet))
+
     def _handle_open_queue_sheet(self) -> None:
         if self._active_sheet is not None:
             return
@@ -2582,24 +1984,6 @@ class StreamSession:
                         self._redraw()
         else:
             self._start_turn(submitted)
-
-    def _handle_window_event(self, event: KeyEvent) -> bool:
-        if event.name == "focus_out":
-            return True
-        if event.name == "focus_in":
-            # Reconcile size only if PTY dimensions actually changed — never force redraw on hover focus!
-            self._reconcile_terminal_size(force_redraw=False)
-            return True
-        if event.name.startswith("resize:"):
-            live = self._query_live_tty_size()
-            if live is not None:
-                self._apply_terminal_size(live.columns, live.lines)
-            else:
-                cols_s, _, rows_s = event.name[7:].partition("x")
-                if cols_s.isdigit() and rows_s.isdigit():
-                    self._apply_terminal_size(int(cols_s), int(rows_s))
-            return True
-        return False
 
     def _handle_hc_paste_event(self, event: InputEvent) -> bool:
         # P0-6: Intercept <hc> bracketed pastes BEFORE elicitation forms and BEFORE draft buffer!
@@ -3024,6 +2408,10 @@ class StreamSession:
             self._handle_open_history_search()
             return True
 
+        if name == "alt_s":
+            self._handle_toggle_steering()
+            return True
+
         if name == "alt_q":
             self._handle_open_queue_sheet()
             return True
@@ -3052,12 +2440,17 @@ class StreamSession:
             await self._handle_clipboard_image_paste()
             return True
 
+        if name == "f5":
+            self._handle_open_harness()
+            return True
+
         cycle_map: dict[str, Callable[[], str | None] | None] = {
-            "f5": self._on_cycle_agent_mode,
+            "ctrl_g": self._on_cycle_agent_mode,
             "f6": self._on_cycle_reasoning,
             "f7": self._on_cycle_verbosity,
             "f8": self._on_cycle_web_search,
             "f9": self._on_cycle_web_fetch,
+            "f11": self._on_toggle_persistent,
         }
         if name in cycle_map:
             self._invoke_cycle_shortcut(cycle_map[name])
@@ -3171,17 +2564,7 @@ class StreamSession:
             self._ctrl_x_pending = False
             if self._chord_matcher is not None and self._chord_matcher.is_pending:
                 self._chord_matcher.cancel()
-            consumed = self._active_sheet.handle_event(event)
-            if (
-                not consumed
-                and self._active_sheet is not None
-                and isinstance(event, KeyEvent)
-                and event.name in ("ctrl_c", "escape")
-            ):
-                if event.name == "ctrl_c":
-                    self._active_sheet.handle_event(KeyEvent("escape"))
-                if self._active_sheet is not None:
-                    self._active_sheet.finish(None)
+            self._active_sheet.handle_event(event)
             self._flush_dirty_after_event()
             return
 
@@ -3293,6 +2676,8 @@ class StreamSession:
             self._handle_open_copy_picker()
         elif action_name == "stage_tools":
             self._handle_open_tool_staging()
+        elif action_name == "toggle_steering":
+            self._handle_toggle_steering()
         elif action_name == "open_queue_sheet":
             self._handle_open_queue_sheet()
         elif action_name == "paste_clipboard_image":
@@ -3317,10 +2702,12 @@ class StreamSession:
             self.set_toast(view_mode_toast(level))
         elif action_name == "toggle_inspector":
             self._handle_toggle_inspector()
-        elif action_name == "cycle_agent":
-            self._invoke_cycle_shortcut(self._on_cycle_agent_mode)
+        elif action_name == "open_harness":
+            self._handle_open_harness()
         elif action_name == "cycle_reasoning":
             self._invoke_cycle_shortcut(self._on_cycle_reasoning)
+        elif action_name == "toggle_persistent":
+            self._invoke_cycle_shortcut(self._on_toggle_persistent)
         elif action_name == "cycle_verbosity":
             self._invoke_cycle_shortcut(self._on_cycle_verbosity)
         elif action_name == "cycle_web_search":
@@ -3477,10 +2864,7 @@ class StreamSession:
             self._turn_owner.drain_if_idle()
             while not self._should_exit:
                 try:
-                    # 10 Hz tick cadence (0.10s), or 0.03s when flushing a pending bare ESC.
-                    has_pending_esc = bool(self._parser._buf and not self._parser._in_paste)
-                    wait_timeout = 0.03 if has_pending_esc else 0.10
-                    chunk = await asyncio.wait_for(self._input_queue.get(), timeout=wait_timeout)
+                    chunk = await self._read_chunk(tick=0.10)
                 except TimeoutError:
                     if self._suspended_for_overlay:
                         continue
@@ -3495,7 +2879,11 @@ class StreamSession:
                             self._redraw()
                         elif self._frame_scheduler.is_dirty:
                             self._frame_scheduler.flush_if_dirty()
-                        elif self._is_turn_running() or self.store.world.phase != "idle":
+                        elif (
+                            self._is_turn_running()
+                            or self.store.world.phase != "idle"
+                            or self.store.world.stdio_startups
+                        ):
                             self._redraw(force=False)
                     continue
 

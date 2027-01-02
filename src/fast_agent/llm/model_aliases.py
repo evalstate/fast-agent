@@ -50,6 +50,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "terra56": "codexresponses.gpt-5.6-terra?reasoning=high",
     "luna56": "codexresponses.gpt-5.6-luna?reasoning=medium",
     "astra": "codexresponses.gpt-6.3-astra?reasoning=high",
+    "persistent": "codexresponses.gpt-6.3-astra?reasoning=persistent",
     "astra62": "codexresponses.gpt-6.2-astra?reasoning=high",
     "astra6": "codexresponses.gpt-6-astra?reasoning=high",
     "codexplan": "codexresponses.gpt-6.3-astra?reasoning=high",
@@ -236,6 +237,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "Muse Spark 1.3": "metaai.muse-spark-1.3",
     "Muse Spark 1.3 (Contributor)": "metaai.muse-spark-1.3-contributor",
     "Muse Spark 1.1": "metaai.muse-spark-1.1",
+    "qwen3.8-flash": "aliyun.qwen3.8-flash",
     "qwen-turbo": "aliyun.qwen-turbo",
     "qwen3-max": "aliyun.qwen3-max",
     "Kimi K3 (fireworks-ai)": "hf.moonshotai/Kimi-K3:fireworks-ai",
@@ -245,6 +247,7 @@ BUILTIN_MODEL_ALIASES: Final[dict[str, str]] = {
     "GLM 5.3 (deepinfra)": "hf.zai-org/GLM-5.3:deepinfra",
     "GLM 5.3 Flash (deepinfra)": "hf.zai-org/GLM-5.3-Flash:deepinfra",
     "GLM 5.2 (deepinfra)": "hf.zai-org/GLM-5.2:deepinfra",
+    "groq-gpt-oss": "groq.openai/gpt-oss-120b",
     "qwen3.6-27b": "groq.qwen/qwen3.6-27b",
     "qwen3-32b": "groq.qwen/qwen3-32b",
     "passthrough": "passthrough",
@@ -291,3 +294,8 @@ BUILTIN_MODEL_ALIASES.update(
         if alias != "gemini" and target.startswith(("gemini-", "google.gemini-"))
     }
 )
+
+# Search and metadata lookups case-fold both the input and the display aliases.
+CASEFOLDED_MODEL_ALIASES: Final = {
+    alias.casefold(): spec for alias, spec in BUILTIN_MODEL_ALIASES.items()
+}

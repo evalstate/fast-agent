@@ -17,7 +17,7 @@ def prompt_argument_message(argument: str) -> str:
     preview = argument if len(argument) <= 60 else argument[:57] + "..."
     return (
         f"fast-agent does not take a prompt as an argument: {preview!r}.\n"
-        "Start fast-agent and send the message once it is ready (for example "
+        "Start `fast-agent go` and send the message once it is ready (for example "
         "`hc wait <t>` then `hc send <t> ...`, or an hc template), or run it once "
         "with --message:\n"
         f"  fast-agent go --message {argument!r}"

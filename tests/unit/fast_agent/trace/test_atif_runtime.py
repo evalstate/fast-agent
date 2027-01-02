@@ -12,7 +12,7 @@ from mcp_types import CallToolResult, TextContent
 
 from fast_agent import trace
 from fast_agent.config import CompactionSettings
-from fast_agent.history.compaction import CompactionError, compact_conversation
+from fast_agent.history.compaction import compact_conversation
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.trace.writer import Journal, journal_path
@@ -327,7 +327,6 @@ async def test_single_compaction_step_spans_the_inference_without_early_progress
 
     llm = Summarizer(name="summary", instruction="Keep it short")
     agent.llm = llm
-    monkeypatch.setattr("fast_agent.history.compaction._archive_history", lambda *_: None)
     monkeypatch.setattr(
         "fast_agent.history.compaction._session_persistence_enabled", lambda _: False
     )
@@ -357,11 +356,29 @@ async def test_single_compaction_step_spans_the_inference_without_early_progress
 
 
 @pytest.mark.parametrize("commit", [True, False])
-async def test_compaction_charges_child_even_if_archive_fails(
+async def test_compaction_charges_child_even_if_journal_replacement_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: bool
 ) -> None:
+    from fast_agent.context import Context
+    from fast_agent.session import SessionManager
+    from fast_agent.session.journal.conversation import read_spend
+    from fast_agent.session.journal.managed_compaction import Summary
+
     output = tmp_path / "summary.atif.jsonl"
-    agent = _FakeAgent(_turn("one", "1") + _turn("two", "2") + _turn("three", "3"))
+    original = _turn("one", "1") + _turn("two", "2") + _turn("three", "3")
+    agent = _FakeAgent(list(original))
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+    session = manager.create_session()
+    agent.context = Context(session_manager=manager)
+
+    publish = Summary.publish
+
+    async def publish_or_fail(self, events, objects, *, install=None):
+        if not commit and install is not None:
+            raise OSError("journal replacement failed")
+        await publish(self, events, objects, install=install)
+
+    monkeypatch.setattr(Summary, "publish", publish_or_fail)
 
     class Summarizer(PassthroughLLM):
         async def _apply_prompt_provider_specific(self, *args: Any, **kwargs: Any):
@@ -369,20 +386,23 @@ async def test_compaction_charges_child_even_if_archive_fails(
             return Prompt.assistant("checkpoint summary")
 
     agent.llm = Summarizer(name="summary")
-    monkeypatch.setattr("fast_agent.history.compaction._archive_history", lambda *_: None)
-    monkeypatch.setattr(
-        "fast_agent.history.compaction._session_persistence_enabled", lambda _: not commit
-    )
-    async with trace.capture_run(output):
-        with trace.invocation("one", [Prompt.user("current")]):
-            work = compact_conversation(agent, settings=CompactionSettings(keep_turns=1))
-            if commit:
-                await work
-            else:
-                with pytest.raises(CompactionError, match="archive"):
+    agent.usage_accumulator = agent.llm.usage_accumulator
+    try:
+        async with trace.capture_run(output):
+            with trace.invocation("one", [Prompt.user("current")]):
+                work = compact_conversation(agent, settings=CompactionSettings(keep_turns=1))
+                if commit:
                     await work
-    root, child = _rows(output, "trajectory")
-    assert child["parent_reason"] == "compaction"
+                else:
+                    with pytest.raises(OSError, match="journal replacement failed"):
+                        await work
+                    assert agent.message_history == original
+        assert len(read_spend(session.journal.snapshot).turns) == 1
+    finally:
+        manager.close()
+    trajectories = _rows(output, "trajectory")
+    [root] = [row for row in trajectories if row["agent"]["role"] == "one"]
+    [child] = [row for row in trajectories if row.get("parent_reason") == "compaction"]
     assert child["final_metrics"]["total_llm_calls"] == 1
     [session] = _rows(output, "session")
     assert session["final_metrics"]["total_llm_calls"] == 1

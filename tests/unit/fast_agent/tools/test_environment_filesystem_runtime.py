@@ -799,7 +799,9 @@ async def test_mcp_agent_uses_local_environment_filesystem_cwd(
         shell=True,
         model="gpt-5.4",
     )
-    context = Context(config=Settings(shell_execution=ShellSettings(enable_attach_media="on")))
+    context = Context(
+        config=Settings(shell_execution=ShellSettings(enable_attach_media="on")), ptc_enabled=False
+    )
     agent = McpAgent(config=config, context=context, shell_environment=env)
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}

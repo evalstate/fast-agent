@@ -10,10 +10,8 @@ from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.session import SessionManager, reset_session_manager, set_session_manager
 from tests.support.command_surface import (
     CommandSurfaceAgent,
-    CommandSurfaceOwner,
     CommandSurfaceProvider,
-    DispatchResult,
-    dispatch_tui_command,
+    dispatch_live_command,
 )
 
 if TYPE_CHECKING:
@@ -32,29 +30,25 @@ async def test_dispatch_session_flow_updates_session_state(tmp_path: Path) -> No
         manager = SessionManager(home_override=home)
         set_session_manager(manager)
         provider = CommandSurfaceProvider({"main": CommandSurfaceAgent(name="main")})
-        owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-        create_result = await dispatch_tui_command(
+        create_result = await dispatch_live_command(
             "/session new sprint",
-            owner=owner,
             prompt_provider=provider,
             session_manager=manager,
         )
-        pin_result = await dispatch_tui_command(
+        pin_result = await dispatch_live_command(
             "/session pin Sprint work",
-            owner=owner,
             prompt_provider=provider,
             session_manager=manager,
         )
-        await dispatch_tui_command(
+        await dispatch_live_command(
             "/session list",
-            owner=owner,
             prompt_provider=provider,
             session_manager=manager,
         )
 
-        assert create_result == DispatchResult(handled=True)
-        assert pin_result == DispatchResult(handled=True)
+        assert create_result.handled
+        assert pin_result.handled
 
         current_session = manager.current_session
         assert current_session is not None
@@ -97,11 +91,9 @@ async def test_dispatch_history_rewind_updates_history_and_prefills_buffer() -> 
         ],
     )
     provider = CommandSurfaceProvider({"main": agent})
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    result = await dispatch_tui_command(
+    result = await dispatch_live_command(
         "/history rewind 2",
-        owner=owner,
         prompt_provider=provider,
     )
 
@@ -130,11 +122,9 @@ async def test_dispatch_history_save_writes_file_in_no_home(tmp_path: Path) -> N
         ],
     )
     provider = CommandSurfaceProvider({"main": agent}, no_home_mode=True)
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    result = await dispatch_tui_command(
+    result = await dispatch_live_command(
         f"/history save {target}",
-        owner=owner,
         prompt_provider=provider,
     )
 
@@ -157,11 +147,10 @@ async def test_dispatch_history_load_restores_file_without_session(tmp_path: Pat
         ],
     )
     provider = CommandSurfaceProvider({"main": source}, no_home_mode=True)
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
-    await dispatch_tui_command(f"/history save {target}", owner=owner, prompt_provider=provider)
+    await dispatch_live_command(f"/history save {target}", prompt_provider=provider)
 
     source.clear()
-    await dispatch_tui_command(f"/history load {target}", owner=owner, prompt_provider=provider)
+    await dispatch_live_command(f"/history load {target}", prompt_provider=provider)
 
     assert [message.first_text() for message in source.message_history] == ["reload this"]
     assert any(f"Loaded 1 message from {target}" in message for message in source.display.messages)
@@ -176,18 +165,19 @@ async def test_dispatch_hash_agent_sets_message_handoff() -> None:
             "review": CommandSurfaceAgent(name="review"),
         }
     )
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    result = await dispatch_tui_command(
+    from unittest.mock import AsyncMock
+
+    send = AsyncMock(return_value="reply")
+    result = await dispatch_live_command(
         "##review please assess this change",
-        owner=owner,
         prompt_provider=provider,
+        quiet_send_func=send,
     )
 
     assert result.handled is True
-    assert result.hash_send_target == "review"
-    assert result.hash_send_message == "please assess this change"
-    assert result.hash_send_quiet is True
+    send.assert_awaited_once_with("please assess this change", "review")
+    assert result.buffer_prefill is None
 
 
 @pytest.mark.integration
@@ -197,17 +187,15 @@ async def test_dispatch_attach_command_prefills_buffer_with_file_tokens(tmp_path
     attachment.write_bytes(b"%PDF-1.4")
 
     provider = CommandSurfaceProvider({"main": CommandSurfaceAgent(name="main")})
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    result = await dispatch_tui_command(
+    result = await dispatch_live_command(
         f"/attach {attachment}",
-        owner=owner,
         prompt_provider=provider,
-        buffer_prefill="summarize this",
     )
 
     assert result.buffer_prefill is not None
-    assert result.buffer_prefill.startswith("summarize this ^file:")
+    assert result.append_prefill
+    assert result.buffer_prefill.startswith("^file:")
     assert str(attachment) in result.buffer_prefill
 
 
@@ -215,32 +203,38 @@ async def test_dispatch_attach_command_prefills_buffer_with_file_tokens(tmp_path
 @pytest.mark.asyncio
 async def test_dispatch_attach_clear_removes_only_local_tokens() -> None:
     provider = CommandSurfaceProvider({"main": CommandSurfaceAgent(name="main")})
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    result = await dispatch_tui_command(
+    result = await dispatch_live_command(
         "/attach clear",
-        owner=owner,
         prompt_provider=provider,
-        buffer_prefill="compare ^file:/tmp/a.png with ^demo:file:///tmp/ref keep this",
     )
 
-    assert result.buffer_prefill == "compare with ^demo:file:///tmp/ref keep this"
+    from unittest.mock import Mock
+
+    from fast_agent.ui.live.controller import LiveSessionController
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.reducer import ActivityReducer
+
+    store = SessionActivityStore()
+    controller = LiveSessionController(store=store, reducer=ActivityReducer(store))
+    view = Mock()
+    view.get_buffer.return_value = "compare ^file:/tmp/a.png with ^demo:file:///tmp/ref keep this"
+    controller.active_view = view
+    controller.apply_slash_outcome(result)
+    view.set_buffer.assert_called_once_with("compare with ^demo:file:///tmp/ref keep this")
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_dispatch_attach_command_rejects_directories(tmp_path: Path) -> None:
     provider = CommandSurfaceProvider({"main": CommandSurfaceAgent(name="main")})
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    result = await dispatch_tui_command(
+    result = await dispatch_live_command(
         f"/attach {tmp_path}",
-        owner=owner,
         prompt_provider=provider,
-        buffer_prefill="draft",
     )
 
-    assert result.buffer_prefill == "draft"
+    assert result.buffer_prefill is None
 
 
 @pytest.mark.integration
@@ -251,11 +245,9 @@ async def test_dispatch_mcp_list_reports_attached_and_detached_servers() -> None
         attached_mcp_servers=["local"],
         detached_mcp_servers=["docs"],
     )
-    owner = CommandSurfaceOwner(agent_types=provider.agent_types())
 
-    result = await dispatch_tui_command(
+    result = await dispatch_live_command(
         "/mcp list",
-        owner=owner,
         prompt_provider=provider,
     )
 

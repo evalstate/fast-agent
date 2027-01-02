@@ -9,11 +9,7 @@ import pytest_asyncio
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.core import Core
-from fast_agent.core.direct_factory import (
-    _ContextCoreShim,
-    create_agents_in_dependency_order,
-    create_basic_agents_in_dependency_order,
-)
+from fast_agent.core.direct_factory import create_agents_in_dependency_order
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.validation import normalize_agent_type_value, validate_workflow_references
 from fast_agent.llm.model_factory import ModelFactory
@@ -59,7 +55,7 @@ def test_normalize_agent_type_value_handles_padded_strings() -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_basic_agents_accepts_llm_enum_type(tmp_path) -> None:
+async def test_create_agents_in_dependency_order_accepts_llm_enum_type(tmp_path) -> None:
     config_path = tmp_path / "fastagent.config.yaml"
     config_path.write_text("", encoding="utf-8")
 
@@ -78,8 +74,8 @@ async def test_create_basic_agents_accepts_llm_enum_type(tmp_path) -> None:
     core = Core(settings=str(config_path))
     await core.initialize()
     try:
-        agents = await create_basic_agents_in_dependency_order(
-            core.context,
+        agents = await create_agents_in_dependency_order(
+            core,
             agents_dict,
             cast("ModelFactoryFunctionProtocol", _passthrough_model_factory),
         )
@@ -112,7 +108,7 @@ async def test_create_agents_in_dependency_order_respects_disabled_session_histo
     await core.initialize()
     try:
         agents = await create_agents_in_dependency_order(
-            _ContextCoreShim(core.context),
+            core,
             agents_dict,
             cast("ModelFactoryFunctionProtocol", _passthrough_model_factory),
         )
@@ -257,7 +253,7 @@ async def test_create_custom_agent_accepts_cls_alias(tmp_path) -> None:
     await core.initialize()
     try:
         agents = await create_agents_in_dependency_order(
-            _ContextCoreShim(core.context),
+            core,
             agents_dict,
             cast("ModelFactoryFunctionProtocol", _passthrough_model_factory),
         )
@@ -294,7 +290,7 @@ async def test_custom_agent_function_tools_error_uses_class_name(tmp_path) -> No
     try:
         with pytest.raises(AgentConfigError) as exc_info:
             await create_agents_in_dependency_order(
-                _ContextCoreShim(core.context),
+                core,
                 agents_dict,
                 cast("ModelFactoryFunctionProtocol", _passthrough_model_factory),
             )
@@ -332,7 +328,7 @@ async def test_custom_agent_rejects_child_agents_without_agent_tool_support(tmp_
     try:
         with pytest.raises(AgentConfigError, match="does not support agents-as-tools"):
             await create_agents_in_dependency_order(
-                _ContextCoreShim(core.context),
+                core,
                 agents_dict,
                 cast("ModelFactoryFunctionProtocol", _passthrough_model_factory),
             )
@@ -371,7 +367,7 @@ async def test_create_maker_agents_in_dependency_order_respects_worker_dependenc
     await core.initialize()
     try:
         agents = await create_agents_in_dependency_order(
-            _ContextCoreShim(core.context),
+            core,
             agents_dict,
             cast("ModelFactoryFunctionProtocol", _passthrough_model_factory),
         )
@@ -403,7 +399,7 @@ async def test_create_custom_agent_requires_class_reference(tmp_path) -> None:
     try:
         with pytest.raises(AgentConfigError, match="missing class reference"):
             await create_agents_in_dependency_order(
-                _ContextCoreShim(core.context),
+                core,
                 agents_dict,
                 cast("ModelFactoryFunctionProtocol", _passthrough_model_factory),
             )

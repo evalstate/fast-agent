@@ -8,6 +8,7 @@ from typer._click.utils import strip_ansi
 from fast_agent.mcp.app_integrations import AppServerConfig
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.mcp_aggregator import ServerStatus
+from fast_agent.mcp.server_lifecycle import StartupFailure
 from fast_agent.mcp.transport_tracking import (
     ChannelSnapshot,
     DiscoverySnapshot,
@@ -648,6 +649,27 @@ async def test_render_mcp_status_quotes_server_name_with_spaces_in_events_hint()
         _restore_console_size(original_console)
 
     assert "Events are available: use `/events list 'my jobs'` to inspect them" in output
+
+
+@pytest.mark.asyncio
+async def test_mcp_status_shows_failed_launch_and_retry_in_text_mode() -> None:
+    status = ServerStatus(
+        server_name="local docs",
+        transport="stdio",
+        is_connected=False,
+        startup_failure=StartupFailure.from_error(
+            ConnectionError("Recent stderr:\n  [error] import failed")
+        ),
+    )
+    output = io.StringIO()
+    await render_mcp_status(
+        _FakeAgent({"local docs": status}, ""), output_console=Console(file=output)
+    )
+    text = output.getvalue()
+    assert "Connection failed" in text
+    assert "[error] import failed" in text
+    assert "/mcp reconnect 'local docs'" in text
+    assert "/mcp disconnect 'local docs'" in text
 
 
 @pytest.mark.asyncio

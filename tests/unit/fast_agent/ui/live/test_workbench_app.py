@@ -14,12 +14,12 @@ from textual.containers import VerticalScroll
 from textual.widgets import TextArea
 
 from fast_agent.commands.results import CommandMessage
+from fast_agent.human_input.elicitation_handler import format_elicitation_result
+from fast_agent.human_input.elicitation_validation import parse_elicitation_field_specs
 from fast_agent.ui.live import sheets, widgets, workbench_app
 from fast_agent.ui.live.command_io import (
     LiveCommandIO,
     dispatch_live_slash_command,
-    format_elicitation_result,
-    parse_elicitation_schema,
 )
 from fast_agent.ui.live.model import (
     AssistantProseItem,
@@ -78,7 +78,7 @@ def test_zero_rgb_hex_colors_in_css_and_zero_chrome_selection_flags() -> None:
 
 def test_parse_elicitation_schema_and_format_result() -> None:
     """Verify MCP Elicitation JSON Schema normalization and sentinel formatting."""
-    default_fields = parse_elicitation_schema(None, default_prompt="Enter API key")
+    default_fields = parse_elicitation_field_specs(None, default_prompt="Enter API key")
     assert len(default_fields) == 1
     assert default_fields[0].name == "response"
     assert default_fields[0].required is True
@@ -102,7 +102,7 @@ def test_parse_elicitation_schema_and_format_result() -> None:
             },
         },
     }
-    fields = parse_elicitation_schema(schema)
+    fields = parse_elicitation_field_specs(schema)
     by_name = {f.name: f for f in fields}
     assert by_name["name"].kind == "string"
     assert by_name["name"].required is True
@@ -144,7 +144,7 @@ def test_parse_elicitation_schema_and_format_result() -> None:
 @pytest.mark.asyncio
 async def test_dispatch_live_slash_commands_builtins() -> None:
     store = SessionActivityStore()
-    io = LiveCommandIO(store=store)
+    io = LiveCommandIO(live_mode="scrollback", store=store)
 
     res_help = await dispatch_live_slash_command(
         "/help",
@@ -156,7 +156,14 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
     )
     assert res_help.handled is True
     assert res_help.should_exit is False
-    help_text = "\n".join(m.plain_text() for m in io.emitted_messages)
+    help_text = "\n".join(
+        item.markdown_text
+        for turn in store.turns
+        if turn.turn_id.startswith("cmdturn-")
+        for item in turn.items
+        if isinstance(item, AssistantProseItem)
+    )
+    assert "MCP:" in help_text
     assert "Live stream commands" in help_text
     assert "/view clean|compact|standard|detailed" in help_text
     assert "/minimal" not in help_text
@@ -193,13 +200,6 @@ async def test_dispatch_live_slash_commands_builtins() -> None:
     )
     assert res_exit.handled is True
     assert res_exit.should_exit is True
-
-    # Markdown /help before Turn 1 renders as full AssistantProseItem inside a cmdturn, not a 1-line whisper!
-    assert any(
-        t.turn_id.startswith("cmdturn-")
-        and any(isinstance(it, AssistantProseItem) and "MCP:" in it.markdown_text for it in t.items)
-        for t in store.turns
-    )
 
     fresh_store = SessionActivityStore()
     fresh_io = LiveCommandIO(store=fresh_store)
@@ -612,6 +612,33 @@ async def test_multiline_script_report_submits_separately_from_draft() -> None:
 
 
 @pytest.mark.asyncio
+async def test_hc_paste_and_enter_in_one_read_preserve_draft_and_next_submit() -> None:
+    store = SessionActivityStore()
+    received: list[str] = []
+
+    async def fake_send(text: str, _agent: str) -> None:
+        received.append(text)
+
+    app = WorkbenchApp(
+        send_func=fake_send, reducer=ActivityReducer(store), store=store, default_agent="dev"
+    )
+    async with app.run_test(size=(90, 30)) as pilot:
+        editor = app.query_one("#composer-input", TextArea)
+        editor.insert("probe")
+        report = '<hc from="worker">late report</hc>'
+        # A busy event loop may receive both before the composer can bubble a message.
+        editor.post_message(events.Paste(report))
+        editor.post_message(events.Key("enter", "\r"))
+        await pilot.pause()
+        assert received == [report]
+        assert editor.text == "probe"
+
+        await pilot.press("enter")
+        assert received == [report, "probe"]
+        assert editor.text == ""
+
+
+@pytest.mark.asyncio
 async def test_hc_paste_trailing_enter_preserves_draft_and_does_not_submit_elicitation() -> None:
     """P0-E: `<hc>` paste + trailing Enter preserves human draft and never submits open ElicitationSheet."""
     store = SessionActivityStore()
@@ -823,7 +850,8 @@ async def test_copy_honesty_fallback_and_command_io_fail_closed(
     monkeypatch.setattr(workbench_app, "copy_text_pure", lambda _text, **_kw: False)
 
     store = SessionActivityStore()
-    io = LiveCommandIO(store=store)
+    emitted = []
+    io = LiveCommandIO(live_mode="scrollback", emit_callback=emitted.append, store=store)
     assert await io.prompt_text("Name", default="fallback") is None
     assert await io.prompt_selection("Pick", options=["a", "b"], default="a") is None
 
@@ -834,10 +862,9 @@ async def test_copy_honesty_fallback_and_command_io_fail_closed(
         available_agents=["dev"],
         io=io,
         store=store,
-        mode="scrollback",
     )
     assert res_stream.handled is True
-    assert any("Ctrl+O" in m.plain_text() for m in io.emitted_messages)
+    assert any("Ctrl+O" in m.plain_text() for m in emitted)
 
     reducer = ActivityReducer(store)
     reducer.begin_turn("hi", agent_name="dev")
@@ -1168,9 +1195,9 @@ async def test_final_answer_divider_after_machinery_and_failed_sandbox_fold() ->
         assert sbx_w.query_one("#sbx-error", PayloadStatic).display is True
         sbx_w.toggle_expanded()
         await pilot.pause()
-        assert sbx_w.query_one("#sbx-code", PayloadStatic).display is False
-        assert sbx_w.query_one("#sbx-error", PayloadStatic).display is False
-        assert sbx_w.query_one("#sbx-seal", ChromeStatic).display is False
+        assert not sbx_w.query("#sbx-code")
+        assert not sbx_w.query("#sbx-error")
+        assert not sbx_w.query("#sbx-seal")
         assert "ZeroDivisionError" in sbx_w._render_header().plain
 
 
@@ -1181,9 +1208,11 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
 
     from fast_agent.commands.handlers import mcp_runtime as mcp_handlers
     from fast_agent.commands.results import CommandOutcome
+    from fast_agent.mcp.runtime import CallbackMcpRuntime
 
     store = SessionActivityStore()
-    io = LiveCommandIO(store=store)
+    emitted = []
+    io = LiveCommandIO(emit_callback=emitted.append, store=store)
 
     connected_calls: list[dict[str, Any]] = []
 
@@ -1198,6 +1227,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
         on_progress: Any = None,
         on_oauth_event: Any = None,
     ) -> CommandOutcome:
+        assert manager is fake_provider.mcp_runtime
         srv_name = request.target.server_name or "demo-srv"
         connected_calls.append(
             {
@@ -1225,6 +1255,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
     monkeypatch.setattr(mcp_handlers, "handle_mcp_connect", _fake_mcp_connect)
 
     fake_provider = SimpleNamespace(
+        mcp_runtime=CallbackMcpRuntime(),
         registered_agents=lambda: {"dev": SimpleNamespace(config=SimpleNamespace(model="gpt-5"))},
         _agent=lambda name: SimpleNamespace(config=SimpleNamespace(model="gpt-5")),
     )
@@ -1239,10 +1270,10 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
         store=store,
     )
     assert res_err.handled is True
-    assert any(m.channel == "error" for m in io.emitted_messages)
+    assert any(m.channel == "error" for m in emitted)
 
     # 2. /mcp connect with stdio command + --name
-    io.emitted_messages.clear()
+    emitted.clear()
     res_stdio = await dispatch_live_slash_command(
         "/mcp connect uvx mcp-server-fetch --name fetch-srv --timeout 15",
         prompt_provider=fake_provider,
@@ -1255,12 +1286,12 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
     assert len(connected_calls) == 1
     assert connected_calls[0]["server_name"] == "fetch-srv"
     assert connected_calls[0]["timeout_seconds"] == 15.0
-    assert any("Connected MCP server 'fetch-srv'" in m.plain_text() for m in io.emitted_messages)
+    assert any("Connected MCP server 'fetch-srv'" in m.plain_text() for m in emitted)
     # Progress detail is cleared on completion
     assert store.world.phase_detail == ""
 
     # 3. /connect alias with URL + OAuth link surfacing
-    io.emitted_messages.clear()
+    emitted.clear()
     res_url = await dispatch_live_slash_command(
         "/connect https://mcp.example.test/mcp --oauth",
         prompt_provider=fake_provider,
@@ -1272,9 +1303,7 @@ async def test_mcp_connect_and_connect_alias_dispatch(monkeypatch: pytest.Monkey
     assert res_url.handled is True
     assert len(connected_calls) == 2
     assert connected_calls[1]["trigger_oauth"] is True
-    assert any(
-        "https://example.test/oauth/authorize" in m.plain_text() for m in io.emitted_messages
-    )
+    assert any("https://example.test/oauth/authorize" in m.plain_text() for m in emitted)
 
 
 @pytest.mark.asyncio
@@ -1700,6 +1729,7 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
     across both StreamSession and WorkbenchApp (idle and mid-turn).
     """
     import io
+    import sys
     from contextlib import suppress
 
     from fast_agent.ui.live.model import MCPServerHealth
@@ -1815,7 +1845,10 @@ async def test_single_bar_startup_dim_shortcuts_mcp_alerts_and_live_keymap_card(
         assert len(app.query("#header-bar")) == 0
         bar_init = str(app.query_one("#keybar", ChromeStatic).render())
         assert "? shortcuts" in bar_init
-        assert "ctrl+o scrollback" in bar_init
+        if sys.platform == "win32":
+            assert "ctrl+o" not in bar_init
+        else:
+            assert "ctrl+o scrollback" in bar_init
 
         # Pressing `?` on empty composer opens #shortcuts-panel without typing `?` into input
         await pilot.press("question_mark")
@@ -2903,7 +2936,7 @@ async def test_mouse_wheel_scrolling_over_child_widgets_releases_sticky_bottom()
         after_up_1 = scroll.scroll_y
         assert after_up_1 < start_y
         assert app._sticky_bottom is False
-        assert scroll._anchored is False
+        assert scroll.is_anchored is False
 
         # Must NOT snap back on subsequent store syncs!
         app.sync_from_store()
@@ -3901,6 +3934,76 @@ async def test_rapid_disclosure_changes_keep_one_rollup() -> None:
         (rollup,) = app.query(widgets.MinimalRollupWidget)
         assert rollup.display
         assert not app.query_one(ToolRowWidget).display
+
+
+@pytest.mark.asyncio
+async def test_rapid_startup_and_same_turn_updates_keep_one_container_and_stable_focus() -> None:
+    """Rapid startup plus repeated updates for the same turn keep one container and stable focus."""
+    store = SessionActivityStore()
+    store.world.model = "example-model"
+    reducer = ActivityReducer(store)
+    turn = reducer.begin_turn("Inspect status", agent_name="assistant")
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 30)) as pilot:
+        focused_before = app.focused
+        assert focused_before is not None
+        assert focused_before.id == "composer-input"
+
+        # Two rapid same-turn updates before Textual finishes initial mount/layout.
+        reducer.append_prose("First chunk. ")
+        app.sync_from_store()
+        reducer.append_prose("Second chunk.")
+        app.sync_from_store()
+        await pilot.pause()
+
+        (container,) = app.query(widgets.TranscriptTurnContainer)
+        assert container.turn is turn
+        assert container.model_label == "example-model"
+        prose = container.query_one(widgets.AssistantProseWidget)
+        assert prose.item.markdown_text == "First chunk. Second chunk."
+        assert app.focused is focused_before
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_middle_turn_preserves_order_and_first_visible_model_label() -> None:
+    from dataclasses import replace
+
+    store = SessionActivityStore()
+    store.world.model = "example-model"
+    reducer = ActivityReducer(store)
+    for prompt in ("First", "Second", "Third"):
+        reducer.begin_turn(prompt, agent_name="assistant")
+        reducer.append_prose(f"Answer to {prompt}")
+        reducer.end_turn()
+
+    app = WorkbenchApp(store=store, reducer=reducer, default_agent="assistant")
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        first, second, third = app.query(widgets.TranscriptTurnContainer)
+        assert first.model_label == "example-model"
+        assert second.model_label is None
+
+        # Reusing the ID must not reuse a widget bound to the previous object.
+        replacement = replace(store.turns[1])
+        store.turns[1] = replacement
+        app.sync_from_store()
+        await pilot.pause()
+
+        before, middle, after = app.query(widgets.TranscriptTurnContainer)
+        assert before is first
+        assert middle is not second
+        assert middle.turn is replacement
+        assert after is third
+
+        store.turns.pop(0)
+        app.sync_from_store()
+        await pilot.pause()
+
+        promoted, last = app.query(widgets.TranscriptTurnContainer)
+        assert promoted is middle
+        assert promoted.model_label == "example-model"
+        assert last is third
 
 
 @pytest.mark.asyncio

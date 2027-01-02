@@ -68,7 +68,7 @@ fast-agent export latest --output trace.jsonl
 # Export a specific agent from a multi-agent session
 fast-agent export 2604201303-x5MNlH --agent dev --output dev-trace.jsonl
 
-# Export one Harbor-compatible ATIF document, including embedded subagents
+# Export one Harbor-compatible ATIF document
 fast-agent export latest --format atif --output trajectory.json
 
 # Upload the latest session trace to a Hugging Face URL
@@ -92,7 +92,13 @@ fast-agent export latest --privacy-filter --download-privacy-filter
 ## Behavior
 
 - The default export format is `codex` JSONL. `atif` writes a single ATIF-v1.8
-  JSON document and embeds recorded subagent trajectories with resolvable IDs.
+  JSON document. For older checkpoints, [migrate first](../guides/sessions.md#resume-or-import-an-older-session).
+- [v9 sessions](../guides/sessions.md) export the selected lineage of one
+  agent. Child files and sibling branches aren't merged by call ID.
+  [Compaction recovery](../guides/compaction.md#atif-export-after-compaction)
+  stops at edits and baseline boundaries. If a saved context contains folded
+  process polls, export fails rather than silently omitting hidden requests.
+  Use live ATIF v2 recording when you need evidence across branches.
 - `--format atif` is pinned to ATIF v1.8. Future schema versions require an
   explicit format implementation; existing ATIF output will not silently
   change versions.

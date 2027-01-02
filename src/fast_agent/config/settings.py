@@ -14,11 +14,12 @@ from fast_agent.plugins.models import (
     PluginToolSpec,
 )
 from fast_agent.tools.environment_config import EnvironmentSpec
+from fast_agent.utils.action_normalization import parse_boolean_alias
 
 from ._validation import _normalize_provider_section_aliases
 from .discovery import DiscoverySettings
 from .logging import LoggerSettings, OpenTelemetrySettings, TUISettings
-from .mcp import MCPSettings, _migrate_legacy_mcp_settings_values
+from .mcp import MCPServerSettings, MCPSettings, _migrate_legacy_mcp_settings_values
 from .providers import (
     AnthropicSettings,
     AzureSettings,
@@ -289,7 +290,7 @@ class Settings(BaseSettings):
     """Persist session history in the environment sessions folder (default: True)."""
 
     session_history_window: int = DEFAULT_SESSION_HISTORY_WINDOW
-    """Maximum number of sessions to keep in the rolling window (0 disables pruning)."""
+    """Resume window size (0 means unlimited). Does not delete older sessions."""
 
     git_aware: bool = False
     """Persist git repository provenance in session snapshots and trace exports."""
@@ -409,7 +410,8 @@ class Settings(BaseSettings):
     _fast_agent_global_plugin_home: str | None = PrivateAttr(default=None)
     _fast_agent_no_home: bool = PrivateAttr(default=False)
     _fast_agent_settings_source: Literal["manual", "discovered"] = PrivateAttr(default="manual")
-    _parallel_stdio_startup: bool = PrivateAttr(default=False)
+    _quiet: bool = PrivateAttr(default=False)
+    _mcp_startup_mode: Literal["strict", "one-shot", "interactive"] = PrivateAttr(default="strict")
     _herdr_interactive: bool = PrivateAttr(default=False)
     _herdr_override: bool | None = PrivateAttr(default=None)
     _herdr_worker_parent: str | None = PrivateAttr(default=None)
@@ -424,14 +426,30 @@ class Settings(BaseSettings):
         generic = values.get("generic")
         if isinstance(generic, GenericSettings) and generic.image_policy_only:
             values["generic"] = generic.model_dump(exclude_unset=True)
+        # A project opting out of checked, canonical PTC also opts out of
+        # PTC__FUNCTION_PERSISTENCE. An explicit conflicting opt-in still fails validation.
+        ptc = values.get("ptc")
+        if isinstance(ptc, dict) and (
+            ptc.get("function_names") == "profile"
+            or any(
+                parse_boolean_alias(str(ptc[key])) is False
+                for key in ("enabled", "type_check")
+                if key in ptc
+            )
+        ):
+            values["ptc"] = {"function_persistence": "off", **ptc}
         raw_mcp = values.get("mcp")
-        source_declarations = (
-            dict(raw_mcp.server_declarations) if isinstance(raw_mcp, MCPSettings) else None
-        )
         if isinstance(raw_mcp, MCPSettings):
-            migrated_values = _migrate_legacy_mcp_settings_values(values)
-            if isinstance(migrated_values, dict):
-                values = migrated_values
+            values = _migrate_legacy_mcp_settings_values(values)
+        elif isinstance(raw_mcp, dict) and isinstance(servers := raw_mcp.get("servers"), dict):
+            # Preserve omission of transport and inherited defaults on typed entries.
+            typed = {
+                key: server._settings_input(key)
+                for key, server in servers.items()
+                if isinstance(server, MCPServerSettings)
+            }
+            if typed:
+                values["mcp"] = {**raw_mcp, "servers": servers | typed}
         raw_logger = values.get("logger")
         nested_model_path_explicit = (
             "path" in raw_logger.model_fields_set
@@ -439,8 +457,8 @@ class Settings(BaseSettings):
             else None
         )
         super().__init__(**values)
-        if self.mcp is not None and source_declarations is not None:
-            self.mcp.server_declarations = source_declarations
+        if self.mcp is not None and isinstance(raw_mcp, MCPSettings):
+            self.mcp.server_declarations.update(raw_mcp.server_declarations)
         self._logger_path_explicit = (
             nested_model_path_explicit
             if nested_model_path_explicit is not None

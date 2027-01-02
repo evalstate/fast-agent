@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import math
-import random
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -17,10 +16,9 @@ from fast_agent.llm.reasoning_effort import EFFORT_LEVELS
 from fast_agent.types.view_mode import DEFAULT_VIEW_MODE, VIEW_MODE_NAMES
 from fast_agent.ui.context_usage_display import resolve_context_severity
 from fast_agent.ui.live.animation import (
-    TV_FRAME_SECONDS,
     current_spinner_tick,
     render_diffuse_cloud_frame,
-    render_tv_static,
+    render_startup_tv_static,
     render_tv_switch_off,
 )
 from fast_agent.ui.live.model import (
@@ -45,15 +43,18 @@ from fast_agent.ui.live.styles import (
     truncate_text_cells,
     width_tier,
 )
+from fast_agent.ui.terminal_streams import supports_interactive_scrollback
 
 if TYPE_CHECKING:
     from rich.style import Style
 
+    from fast_agent.mcp.stdio_startup import StdioStartupProgress
     from fast_agent.ui.live.model import (
         ElicitationSheetRequest,
         TurnRecord,
         WorldStateSnapshot,
     )
+    from fast_agent.ui.live_mode import LiveUIMode
 
 _MODEL_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
 
@@ -231,7 +232,7 @@ def _build_live_code_rule(
     glyphs: GlyphSet,
     no_color: bool,
 ) -> Text:
-    """Build a classic fast-agent ANSI-16 short code-rule line (inverse pill when expandable, muted label when static)."""
+    """Build an ANSI-16 short code-rule line (inverse pill when expandable, muted label when static)."""
     edge_ch = "-" if glyphs is ASCII_GLYPHS else "─"
     edge_s = resolve_style("code.edge", no_color=no_color)
     target = min(max(12, cols), 56)
@@ -305,19 +306,15 @@ def _build_bar_alert(
     warn_s = resolve_style("state.attention", no_color=no_color)
     arrow = "->" if ascii_mode else "→"
 
-    unhealthy_mcp = [
-        srv
-        for srv in world.mcp_servers.values()
-        if srv.state in ("auth_expired", "disconnected", "degraded", "reconnecting")
-    ]
+    rank = {"auth_expired": 0, "failed": 1, "disconnected": 1, "degraded": 2, "reconnecting": 3}
+    unhealthy_mcp = [srv for srv in world.mcp_servers.values() if srv.state in rank]
     if unhealthy_mcp:
-        rank = {"auth_expired": 0, "disconnected": 1, "degraded": 2, "reconnecting": 3}
-        unhealthy_mcp.sort(key=lambda s: (rank.get(s.state, 9), s.server_name))
+        unhealthy_mcp.sort(key=lambda s: (rank[s.state], s.server_name))
         primary = unhealthy_mcp[0]
         extra = f" +{len(unhealthy_mcp) - 1}" if len(unhealthy_mcp) > 1 else ""
         if primary.state == "auth_expired":
             return (f"{glyphs.fail} {primary.server_name} auth {arrow} /mcp{extra}", fail_s)
-        if primary.state == "disconnected":
+        if primary.unavailable:
             return (f"{glyphs.fail} {primary.server_name} {arrow} /mcp{extra}", fail_s)
         return (f"{glyphs.running} {primary.server_name}{extra}", warn_s)
 
@@ -513,9 +510,13 @@ class _StatusBarContext:
     tdv_alert_str: str
 
 
-def _reasoning_gauge(world: WorldStateSnapshot) -> str:
-    """Count only the effort levels the current model actually offers."""
+def _reasoning_gauge(world: WorldStateSnapshot, *, ascii_mode: bool = False) -> str:
+    """Show Persistent mode or count the effort levels the current model offers."""
     effort = (world.reasoning_effort or "").casefold()
+    if effort == "persistent":
+        return " persistent"
+    if ascii_mode:
+        return ""
     if effort in ("off", "none"):
         return _REASONING_GAUGE_MAP[0]
     if effort == "on":
@@ -689,7 +690,7 @@ def _build_status_bar_context(
         narrow=narrow,
         inner_w=inner_w,
         model_label=model_label,
-        reasoning_gauge="" if ascii_mode else _reasoning_gauge(world),
+        reasoning_gauge=_reasoning_gauge(world, ascii_mode=ascii_mode),
         ctx_alert=ctx_alert,
         warm_token=warm_token,
         gauge_tokens=gauge_tokens,
@@ -882,6 +883,7 @@ def _render_active_status_bar(
     turn: TurnRecord | None,
     *,
     tick: int | None,
+    esc_hint: str,
     scrolled_up: bool = False,
 ) -> Text:
     conduit = _build_state_conduit(ctx, world, turn, tick=tick)
@@ -929,8 +931,6 @@ def _render_active_status_bar(
             left.append(f" {step_str}", style=ctx.muted)
         left.append(f"{ctx.sep}{elapsed_str}", style=ctx.muted)
         return left
-
-    esc_hint = "esc to interrupt" if ctx.cols >= 84 else ("esc stop" if ctx.cols >= 64 else "")
 
     def _build_active_right(
         *, inc_alert: bool, inc_toast: bool, inc_esc: bool, inc_ctx: bool
@@ -1035,7 +1035,7 @@ def _render_idle_status_bar(
     *,
     show_startup_hints: bool,
     startup_exit_tick: int | None,
-    view_mode: Literal["scrollback", "fullscreen"],
+    view_mode: LiveUIMode,
 ) -> Text:
     if startup_exit_tick is None:
         idle_conduit = _build_state_conduit(ctx, world, None, tick=None)
@@ -1046,12 +1046,25 @@ def _render_idle_status_bar(
         )
     wake_token, wake_compact, bg_chip = _build_idle_wake_tokens(ctx, world)
 
-    ctrl_o_label = "ctrl+o scrollback" if view_mode == "fullscreen" else "ctrl+o fullscreen"
+    ctrl_o = (
+        f"{ctx.sep}ctrl+o" if view_mode == "scrollback" or supports_interactive_scrollback() else ""
+    )
+    layout = "scrollback" if view_mode == "fullscreen" else "fullscreen"
+    ctrl_o_label = f"{ctrl_o} {layout}" if ctrl_o else ""
+    persistent_hint = ""
+    if "persistent" in world.reasoning_levels:
+        action = "leave persistent" if world.reasoning_effort == "persistent" else "persistent"
+        persistent_hint = f"{ctx.sep}F11 {action}"
     startup_tiers = (
         [
-            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view mode{ctx.sep}F4 stats{ctx.sep}{ctrl_o_label}",
-            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{ctx.sep}ctrl+o",
-            f"? shortcuts{ctx.sep}/ cmds",
+            (
+                f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view mode{ctx.sep}F4 stats"
+                f"{persistent_hint}{ctrl_o_label}"
+            ),
+            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{persistent_hint}{ctrl_o_label}",
+            f"? shortcuts{ctx.sep}/ commands{ctx.sep}F3 view{persistent_hint}{ctrl_o}",
+            f"? shortcuts{ctx.sep}/ cmds{persistent_hint}",
+            f"? shortcuts{persistent_hint}",
         ]
         if show_startup_hints and not (ctx.toast_token or ctx.alert or wake_token or bg_chip)
         else []
@@ -1233,6 +1246,100 @@ def _render_idle_status_bar(
     return _fit_line(left_options[-1], ctx.cols)
 
 
+_STDIO_PHASES = {
+    "starting": ("starting process", "starting"),
+    "discovery": ("waiting for MCP discovery", "discovery"),
+    "initializing": ("waiting for MCP initialization", "init"),
+    "fallback": ("trying legacy initialization", "legacy init"),
+    "downloading": ("downloading dependencies", "downloading"),
+    "installing": ("installing dependencies", "installing"),
+    "building": ("building dependencies", "building"),
+}
+
+
+def _slow_stdio_waits(
+    pending: tuple[StdioStartupProgress, ...],
+) -> list[tuple[str, str, str, int]]:
+    """Expose only sanitized names, fixed labels and whole seconds after the quiet period."""
+    now = time.monotonic()
+    waits = []
+    for server in pending:
+        elapsed = int(now - server.started_at)
+        if elapsed >= 5:
+            name = sanitize_display_text(server.server_name, preserve_newlines=False)
+            label, short = _STDIO_PHASES[server.package_activity or server.handshake]
+            waits.append((name, label, short, elapsed))
+    return waits
+
+
+def format_stdio_retry_status(pending: tuple[StdioStartupProgress, ...], *, cols: int) -> str:
+    """The inspector replaces the keybar. Use its status row instead."""
+    waits = _slow_stdio_waits(pending)
+    if not waits:
+        return ""
+    budget = cols - 4  # sheet status glyph and padding
+    full = "   ".join(f"{name}: {label} ({elapsed}s)" for name, label, _, elapsed in waits)
+    if cell_len(full) <= budget:
+        return full
+    name, _, short, elapsed = waits[0]
+    more = f" +{len(waits) - 1}" if len(waits) > 1 else ""
+    suffix = f" {short} {elapsed}s{more}"
+    return truncate_text_cells(Text(name), max(1, budget - len(suffix))).plain + suffix
+
+
+def _stdio_progress_bar(
+    ctx: _StatusBarContext, world: WorldStateSnapshot, conduit: Text, hint: str
+) -> Text | None:
+    """Prefer all slow servers, then the oldest with an overflow count. Never show raw stderr."""
+    slow = _slow_stdio_waits(world.stdio_startups)
+    if not slow:
+        return None
+
+    right = Text(hint, style=ctx.muted)
+    left = conduit.copy()
+    left.append(" ")
+    budget = ctx.cols - left.cell_len - right.cell_len - 1
+    name_style = resolve_style("text", no_color=ctx.is_no_color) + ctx.strong
+    full = Text()
+    compact = Text()
+    for i, (server_name, label, short, seconds) in enumerate(slow):
+        name = Text(server_name, style=name_style)
+        suffix = f" {short} {seconds}s"
+        remaining = len(slow) - i - 1
+        more = f" +{remaining}" if remaining else ""
+        space = budget - compact.cell_len - len(more)
+        if i:
+            if cell_len(ctx.sep) + name.cell_len + len(suffix) > space:
+                compact.append(f" +{remaining + 1}", style=ctx.muted)
+                break
+            compact.append(ctx.sep, style=ctx.muted)
+            full.append("   ")
+        elif name.cell_len + len(suffix) > space:
+            # Very narrow terminal or long server name: keep the time and overflow count.
+            if space < len(suffix) + 4:
+                suffix = f" {seconds}s" if space >= 7 else ""
+            name.truncate(
+                max(0, space - len(suffix)), overflow="crop" if ctx.ascii_mode else "ellipsis"
+            )
+            compact.append_text(name)
+            compact.append(suffix + more)
+            break
+        full.append_text(name)
+        full.append(f"{ctx.sep}{label} ({seconds}s)")
+        compact.append_text(name)
+        compact.append(suffix)
+    else:
+        model = _build_steady_model(ctx, inc_cap=False, inc_agent=True, inc_gauges=False)
+        model.append(ctx.sep, style=ctx.muted)
+        if model.cell_len + compact.cell_len <= budget:
+            left.append_text(model)
+            budget -= model.cell_len
+        if full.cell_len <= budget:
+            compact = full
+    left.append_text(compact)
+    return _join_left_right(left, right, cols=ctx.cols)
+
+
 def render_startup_status_bar(
     world: WorldStateSnapshot,
     *,
@@ -1245,10 +1352,16 @@ def render_startup_status_bar(
 ) -> Text:
     """Keep the normal gauge and model slots in place while input is queued."""
     ctx = _build_status_bar_context(world, cols=cols, toast=toast, glyphs=glyphs, no_color=no_color)
-    # Repainting the same tick (e.g. while typing) must not change the snow.
-    rng = random.Random(int(elapsed / TV_FRAME_SECONDS))
-    pulse = render_tv_static(ctx.inner_w, rng, ascii_mode=ctx.ascii_mode)
+    pulse = render_startup_tv_static(ctx.inner_w, elapsed, ascii_mode=ctx.ascii_mode)
     left = _build_conduit(ctx, pulse, resolve_style("state.loading", no_color=ctx.is_no_color))
+    if world.stdio_startups and not toast:
+        progress = _stdio_progress_bar(ctx, world, left, "enter queue")
+        if progress is not None:
+            return progress
+        status = "Connecting " + ", ".join(
+            sanitize_display_text(s.server_name, preserve_newlines=False)
+            for s in world.stdio_startups
+        )
     left.append(" ")
     left.append_text(_build_steady_model(ctx, inc_cap=False, inc_agent=True, inc_gauges=False))
 
@@ -1283,7 +1396,8 @@ def render_status_bar(
     show_startup_hints: bool = False,
     startup_exit_tick: int | None = None,
     show_nav_hint: bool | None = None,
-    view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
+    can_interrupt_stdio: bool = False,
+    view_mode: LiveUIMode = "scrollback",
     scrolled_up: bool = False,
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
@@ -1299,8 +1413,19 @@ def render_status_bar(
     )
     if active_elicitation is not None:
         return _render_elicitation_status_bar(ctx, world, turn, active_elicitation, tick=tick)
+    esc_hint = ""
+    if not world.stdio_startups or can_interrupt_stdio:
+        esc_hint = "esc to interrupt" if cols >= 84 else "esc stop" if cols >= 64 else ""
+    # A disconnected-server alert must not hide that server's retry.
+    if world.stdio_startups and not ctx.toast_token:
+        conduit = _build_state_conduit(ctx, world, turn, tick=tick)
+        progress = _stdio_progress_bar(ctx, world, conduit, esc_hint)
+        if progress is not None:
+            return progress
     if world.phase != "idle":
-        return _render_active_status_bar(ctx, world, turn, tick=tick, scrolled_up=scrolled_up)
+        return _render_active_status_bar(
+            ctx, world, turn, tick=tick, esc_hint=esc_hint, scrolled_up=scrolled_up
+        )
     return _render_idle_status_bar(
         ctx,
         world,
@@ -1316,7 +1441,7 @@ def render_shortcuts_card(
     cols: int,
     disclosure: DisclosureLevel = DEFAULT_VIEW_MODE,
     multiline: bool = False,
-    view_mode: Literal["scrollback", "fullscreen"] = "scrollback",
+    view_mode: LiveUIMode = "scrollback",
     glyphs: GlyphSet | None = None,
     no_color: bool | None = None,
     max_rows: int | None = None,
@@ -1357,6 +1482,7 @@ def render_shortcuts_card(
         view_mode=view_mode,
         tier_val=tier_val,
         effort_val=effort_val,
+        persistent_supported="persistent" in world.reasoning_levels,
         verbosity_val=world.text_verbosity or None,
         ascii_mode=ascii_mode,
     )
@@ -1501,6 +1627,12 @@ def render_shortcuts_card(
 
     # Ambient environment footer wrapped cleanly.
     env_pieces: list[Text] = []
+    # Keep the terminal and session together whenever they fit on one line.
+    for label, value in (("herdr", world.herdr_terminal_id), ("session", world.session_label)):
+        identifier = sanitize_display_text(value or "", preserve_newlines=False).strip()
+        if identifier:
+            env_pieces.append(Text(f"{label}: {identifier}", style=muted))
+
     if world.mcp_servers:
         mcp_piece = Text()
         unhealthy = [
@@ -1516,11 +1648,7 @@ def render_shortcuts_card(
                 mcp_piece.append(f"{' · ' if connected else ''}{on_demand} on-demand", style=muted)
         else:
             names = ", ".join(f"{s.server_name} ({s.state})" for s in unhealthy[:2])
-            st = (
-                fail_s
-                if any(s.state in ("disconnected", "auth_expired") for s in unhealthy)
-                else warn_s
-            )
+            st = fail_s if any(s.unavailable for s in unhealthy) else warn_s
             mcp_piece.append(names, style=st)
             mcp_piece.append(" -> /mcp" if ascii_mode else " → /mcp", style=muted)
         env_pieces.append(mcp_piece)
@@ -1542,10 +1670,6 @@ def render_shortcuts_card(
     short_cwd = _shorten_home_path(world.cwd)
     if short_cwd:
         env_pieces.append(Text(f"cwd: {short_cwd}", style=muted))
-
-    terminal = sanitize_display_text(world.herdr_terminal_id or "", preserve_newlines=False).strip()
-    if terminal:
-        env_pieces.append(Text(f"herdr: {terminal}", style=muted))
 
     if world.version:
         env_pieces.append(Text(f"fast-agent {world.version}", style=muted))
@@ -1671,7 +1795,7 @@ def render_header_bar(
         for srv in world.mcp_servers.values():
             if srv.state in ("connected", "on-demand"):
                 left.append(g.done_dot, style=muted)
-            elif srv.state in ("disconnected", "auth_expired"):
+            elif srv.unavailable:
                 left.append(g.fail, style=fail)
             else:
                 left.append(g.running, style=warn)

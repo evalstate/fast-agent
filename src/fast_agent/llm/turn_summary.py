@@ -9,19 +9,76 @@ session total.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Literal
 
-from fast_agent.llm.pricing import PricedRollup, aggregate_priced_attempts
+from fast_agent.llm.pricing import PricedRollup, aggregate_priced, aggregate_priced_attempts
 from fast_agent.llm.turn_perf import DEFAULT_BURST_MS, TurnPerfSummary, compute_turn_perf
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from fast_agent.llm.usage_tracking import TurnUsage
     from fast_agent.session.subagent_runs import HcChildLedgerSnapshot
     from fast_agent.types import PromptMessageExtended
-    from fast_agent.ui.live.model import DelegatedReceiptEntry, TurnReceiptItem
+    from fast_agent.ui.live.model import TurnReceiptItem
+
+
+@dataclass(frozen=True, slots=True)
+class DelegatedReceiptEntry:
+    """Per-worker or subagent attribution row for the end-of-turn receipt."""
+
+    kind: Literal["subagent", "hc"]
+    name: str
+    cost_usd: float | None = None
+    cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
+    cost_is_approx: bool = False
+    input_tokens: int = 0
+    output_tokens: int = 0
+    running: bool = False
+    count: int = 1
+    calls: int = 0
+    cached_input_tokens: int = 0
+    harness: str | None = None
+    child_session_id: str | None = None
+    unpriced_calls: int = 0
+
+    @property
+    def price(self) -> PricedRollup:
+        return PricedRollup(
+            cost_usd=self.cost_usd,
+            status=self.cost_status,
+            is_approx=self.cost_is_approx,
+            priced_calls=self.calls - self.unpriced_calls,
+            unpriced_calls=self.unpriced_calls,
+            total_calls=self.calls,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TurnCosts:
+    """Display attribution at seal time. Never replay these prices as usage."""
+
+    main_cost: PricedRollup
+    turn_cost: PricedRollup
+    session_cost: PricedRollup
+    cost_accruing: bool
+    delegated: tuple[DelegatedReceiptEntry, ...]
+
+    def apply_to(self, receipt: TurnReceiptItem) -> None:
+        receipt.cost_usd = self.turn_cost.cost_usd
+        receipt.cost_status = self.turn_cost.status
+        receipt.cost_is_approx = self.turn_cost.is_approx
+        receipt.main_cost_usd = self.main_cost.cost_usd
+        receipt.main_cost_status = self.main_cost.status
+        receipt.main_cost_is_approx = self.main_cost.is_approx
+        receipt.session_cost_usd = self.session_cost.cost_usd
+        receipt.session_cost_status = self.session_cost.status
+        receipt.session_cost_is_approx = self.session_cost.is_approx
+        receipt.cost_accruing = self.cost_accruing
+        receipt.unpriced_calls = self.turn_cost.unpriced_calls
+        receipt.delegated = self.delegated
 
 
 @dataclass(slots=True)
@@ -141,12 +198,17 @@ class TurnSummary:
             return None
         return self.context_tokens / self.context_window * 100.0
 
+    def costs(self) -> TurnCosts:
+        return TurnCosts(
+            self.main_cost, self.turn_cost, self.session_cost, self.cost_accruing, self.delegated
+        )
+
     def to_turn_receipt_item(self, *, item_id: str, turn_id: str) -> TurnReceiptItem:
         from fast_agent.ui.live.model import TurnReceiptItem
 
         perf = self.perf
         timed = perf.call_count > 0
-        return TurnReceiptItem(
+        receipt = TurnReceiptItem(
             item_id=item_id,
             turn_id=turn_id,
             wall_time_s=perf.wall_s,
@@ -176,47 +238,114 @@ class TurnSummary:
             context_window_max=self.context_window,
             compaction_trigger_tokens=self.compaction_trigger_tokens,
             compaction_auto=self.compaction_auto,
-            cost_usd=self.turn_cost.cost_usd,
-            cost_status=self.turn_cost.status,
-            cost_is_approx=self.turn_cost.is_approx,
-            main_cost_usd=self.main_cost.cost_usd,
-            main_cost_status=self.main_cost.status,
-            main_cost_is_approx=self.main_cost.is_approx,
-            session_cost_usd=self.session_cost.cost_usd,
-            session_cost_status=self.session_cost.status,
-            session_cost_is_approx=self.session_cost.is_approx,
-            cost_accruing=self.cost_accruing,
-            unpriced_calls=self.turn_cost.unpriced_calls,
-            delegated=self.delegated,
             cancelled=self.cancelled,
             error_summary=self.error_summary,
         )
+        self.costs().apply_to(receipt)
+        return receipt
 
 
-def _delegated_entry(
-    kind: str,
+def delegated_entry(
+    kind: Literal["subagent", "hc"],
     name: str,
     attempts: Sequence[TurnUsage],
     *,
     running: bool = False,
     count: int = 1,
+    harness: str | None = None,
+    child_session_id: str | None = None,
 ) -> DelegatedReceiptEntry:
-    from fast_agent.ui.live.model import DelegatedReceiptEntry
-
+    """Describe a worker's observed usage without modifying any accounting state."""
     cost = aggregate_priced_attempts(attempts)
     totals = _token_totals(attempts)
     return DelegatedReceiptEntry(
-        kind="hc" if kind == "hc" else "subagent",
+        kind=kind,
         name=name,
         cost_usd=cost.cost_usd,
         cost_status=cost.status,
         cost_is_approx=cost.is_approx,
         calls=len(attempts),
+        unpriced_calls=cost.unpriced_calls,
         input_tokens=totals.input_tokens,
         cached_input_tokens=totals.cached_input_tokens,
         output_tokens=totals.output_tokens,
         running=running,
         count=count,
+        harness=harness,
+        child_session_id=child_session_id,
+    )
+
+
+def session_worker_totals(
+    children: Sequence[HcChildLedgerSnapshot],
+    subagents: Sequence[TurnUsage] = (),
+    receipts: Iterable[DelegatedReceiptEntry] = (),
+) -> tuple[DelegatedReceiptEntry, ...]:
+    """Use each ledger once, retaining sealed spend if its source disappeared or shrank."""
+    workers: dict[str | None, DelegatedReceiptEntry] = {
+        child.child_session_id: delegated_entry(
+            "hc",
+            child.display_name,
+            child.attempts,
+            running=child.running,
+            harness=child.harness,
+            child_session_id=child.child_session_id,
+        )
+        for child in children
+    }
+    # Built-in subagents share one ledger. Never pool different hc workers by name.
+    if subagents:
+        workers[None] = delegated_entry("subagent", "subagents", subagents)
+    saved: dict[str | None, list[DelegatedReceiptEntry]] = defaultdict(list)
+    for entry in receipts:
+        if entry.calls and (entry.kind == "subagent" or entry.child_session_id is not None):
+            saved[entry.child_session_id].append(entry)
+
+    for worker_id, rows in saved.items():
+        current = workers.get(worker_id)
+        paid = aggregate_priced(row.price for row in rows)
+        # A shorter ledger may still report more spend (e.g. after compaction).
+        if current and (current.cost_usd or 0, current.calls) >= (
+            paid.cost_usd or 0,
+            paid.total_calls,
+        ):
+            continue
+        workers[worker_id] = replace(
+            rows[-1],
+            running=bool(current and current.running),
+            calls=paid.total_calls,
+            unpriced_calls=paid.unpriced_calls,
+            cost_usd=paid.cost_usd,
+            cost_status=paid.status,
+            cost_is_approx=paid.is_approx,
+            input_tokens=sum(row.input_tokens for row in rows),
+            cached_input_tokens=sum(row.cached_input_tokens for row in rows),
+            output_tokens=sum(row.output_tokens for row in rows),
+        )
+    return tuple(workers.values())
+
+
+def session_totals(
+    main: Sequence[TurnUsage],
+    workers: Sequence[DelegatedReceiptEntry],
+    *,
+    missing_receipts: int = 0,
+) -> tuple[PricedRollup, _TokenTotals]:
+    """Roll up observed usage and count missing receipts without estimating tokens or cost."""
+    prices = [aggregate_priced_attempts(main), *(row.price for row in workers)]
+    if missing_receipts:
+        prices.append(
+            PricedRollup(
+                None, "unpriced", unpriced_calls=missing_receipts, total_calls=missing_receipts
+            )
+        )
+    price = aggregate_priced(prices)
+    tokens = _token_totals(main)
+    return price, _TokenTotals(
+        input_tokens=tokens.input_tokens + sum(row.input_tokens for row in workers),
+        cached_input_tokens=tokens.cached_input_tokens
+        + sum(row.cached_input_tokens for row in workers),
+        output_tokens=tokens.output_tokens + sum(row.output_tokens for row in workers),
     )
 
 
@@ -227,6 +356,7 @@ def build_turn_summary(
     all_main_attempts: Sequence[TurnUsage] = (),
     all_subagent_attempts: Sequence[TurnUsage] = (),
     hc_children: Sequence[HcChildLedgerSnapshot] = (),
+    session_workers: Sequence[DelegatedReceiptEntry] | None = None,
     watermark: ReceiptWatermark | None = None,
     advance_watermark: bool = True,
     subagent_ledgers_count: int | None = None,
@@ -252,15 +382,27 @@ def build_turn_summary(
         watermark = ReceiptWatermark()
 
     hc_delta: list[TurnUsage] = []
-    all_hc: list[TurnUsage] = []
     hc_entries: list[DelegatedReceiptEntry] = []
     for child in hc_children:
+        # An identified session with no readable usage gets one row, not a
+        # fictitious free call or a permanent entry on every subsequent turn.
+        unavailable = (
+            child.harness is not None
+            and not child.attempts
+            and child.child_session_id not in watermark.hc_attempt_counts
+        )
         delta = watermark.delta(child.child_session_id, child.attempts, advance=advance_watermark)
         hc_delta.extend(delta)
-        all_hc.extend(child.attempts)
-        if delta or child.running:
+        if delta or child.running or unavailable:
             hc_entries.append(
-                _delegated_entry("hc", child.display_name, delta, running=child.running)
+                delegated_entry(
+                    "hc",
+                    child.display_name,
+                    delta,
+                    running=child.running,
+                    harness=child.harness,
+                    child_session_id=child.child_session_id,
+                )
             )
     hc_entries.sort(key=lambda entry: (not entry.running, -(entry.cost_usd or 0.0), entry.name))
 
@@ -268,7 +410,7 @@ def build_turn_summary(
     if subagent_turn_attempts:
         subagent_count = subagent_ledgers_count or 1
         delegated.append(
-            _delegated_entry(
+            delegated_entry(
                 "subagent",
                 f"{subagent_count} subagent{'s' if subagent_count != 1 else ''}",
                 subagent_turn_attempts,
@@ -277,9 +419,10 @@ def build_turn_summary(
         )
 
     turn_attempts = [*main_turn_attempts, *subagent_turn_attempts, *hc_delta]
-    session_attempts = [*all_main_attempts, *all_subagent_attempts, *all_hc]
     main = _token_totals(main_turn_attempts)
-    session = _token_totals(session_attempts)
+    if session_workers is None:
+        session_workers = session_worker_totals(hc_children, all_subagent_attempts)
+    session_cost, session = session_totals(all_main_attempts, session_workers)
     if perf is None:
         perf = compute_turn_perf(turn_messages, main_turn_attempts, burst_ms=burst_ms)
 
@@ -302,7 +445,7 @@ def build_turn_summary(
         hop_count=len(main_turn_attempts),
         main_cost=aggregate_priced_attempts(main_turn_attempts),
         turn_cost=aggregate_priced_attempts(turn_attempts),
-        session_cost=aggregate_priced_attempts(session_attempts),
+        session_cost=session_cost,
         total_input_tokens=session.input_tokens,
         total_cached_tokens=session.cached_input_tokens,
         total_output_tokens=session.output_tokens,

@@ -7,15 +7,17 @@ import os
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from acp.schema import TextContentBlock
+from acp.stdio import spawn_agent_process
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from fast_agent.acp import ACPCommand
+from fast_agent.acp.session_address import wire_id
 from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.command_actions import PluginCommandActionSpec
@@ -34,13 +36,8 @@ from fast_agent.core.agent_app import AgentCardLoadResult
 from fast_agent.llm.compaction_support import CompactionSupport
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_serialization import save_json
 from fast_agent.session import (
-    SessionAgentSnapshot,
-    SessionContinuationSnapshot,
     SessionManager,
-    SessionRequestSettingsSnapshot,
-    SessionSnapshot,
     reset_session_manager,
     set_session_manager,
 )
@@ -65,6 +62,53 @@ if str(TEST_DIR) not in sys.path:
 
 CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
 END_TURN: StopReason = "end_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_slash_and_tool_arguments_never_reach_acp_file_log(tmp_path: Path) -> None:
+    from test_client import TestClient
+
+    log_path = tmp_path / "agent.jsonl"
+    config = tmp_path / "fast-agent.yaml"
+    config.write_text(
+        "default_model: passthrough\n"
+        "logger:\n  type: file\n  level: info\n  batch_size: 1\n  path: agent.jsonl\n"
+    )
+    marker = "ACP_DUMMY_SECRET"
+    client = TestClient()
+    client.queue_permission_selected("reject_once")
+    async with spawn_agent_process(
+        lambda _: client,
+        sys.executable,
+        "-m",
+        "fast_agent.cli",
+        "serve",
+        "--transport",
+        "acp",
+        "--config-path",
+        str(config),
+        "-x",
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "FAST_AGENT_HOME": str(tmp_path / ".fast-agent")},
+    ) as (connection, _):
+        await connection.initialize(protocol_version=1)
+        session = await connection.new_session(cwd=str(tmp_path))
+        # Missing target: this exercises command parsing but never starts a server.
+        for text in (
+            f"/mcp connect --auth {marker}",
+            f"/{marker}",
+            f'***CALL_TOOL write_text_file {{"path":"out.txt","content":"{marker}"}}',
+        ):
+            await connection.prompt(
+                session_id=session.session_id, prompt=[TextContentBlock(text=text)]
+            )
+
+    assert client.permission_options
+    assert not (tmp_path / "out.txt").exists()
+    log = log_path.read_text()
+    assert "acp_slash_command" in log
+    assert marker not in log
 
 
 @dataclass
@@ -514,6 +558,7 @@ async def test_slash_command_session_resume_switches_current_mode(tmp_path: Path
         handler = _handler(
             instance,
             agent_name="beta",
+            session_id=session.session_id,
             set_current_mode_callback=_set_current_mode,
         )
         response = await handler.execute_command(
@@ -1063,7 +1108,7 @@ async def test_slash_command_session_disabled_in_no_home(tmp_path: Path) -> None
         response = await handler.execute_command("session", "list")
 
         assert "disabled in --no-home mode" in response.lower()
-        assert not (home / "sessions").exists()
+        assert not (home / "sessions-v9").exists()
     finally:
         update_global_settings(old_settings)
         reset_session_manager()
@@ -1094,9 +1139,9 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
         assert "Pinned session" in response
         assert "Research notes" in response
 
-        metadata = json.loads((manager.base_dir / session.session_id / "session.json").read_text())
-        assert metadata["metadata"].get("pinned") is True
-        assert metadata["metadata"].get("title") == "Research notes"
+        stored = manager.read_session(session.session_id)
+        assert stored is not None and stored.snapshot.metadata.pinned
+        assert stored.snapshot.metadata.title == "Research notes"
 
         list_response = await handler.execute_command("session", "list")
         assert "pin" in list_response.lower()
@@ -1104,8 +1149,8 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
 
         response = await handler.execute_command("session", "unpin")
         assert "Unpinned session" in response
-        metadata = json.loads((manager.base_dir / session.session_id / "session.json").read_text())
-        assert metadata["metadata"].get("pinned") is not True
+        stored = manager.read_session(session.session_id)
+        assert stored is not None and not stored.snapshot.metadata.pinned
     finally:
         update_global_settings(old_settings)
         reset_session_manager()
@@ -1125,12 +1170,11 @@ async def test_slash_command_session_export_writes_trace_for_current_session(
     reset_session_manager()
 
     try:
-        session_id = "2604201303-x5MNlH"
-        session_dir = home / "sessions" / session_id
-        session_dir.mkdir(parents=True)
-
-        save_json(
-            [
+        manager = SessionManager(home_override=home)
+        set_session_manager(manager)
+        session = manager.create_session()
+        stub_agent = StubAgent(
+            message_history=[
                 PromptMessageExtended(
                     role="user",
                     content=[TextContent(type="text", text="hello")],
@@ -1139,42 +1183,17 @@ async def test_slash_command_session_export_writes_trace_for_current_session(
                     role="assistant",
                     content=[TextContent(type="text", text="done")],
                 ),
-            ],
-            str(session_dir / "history_test-agent.json"),
+            ]
         )
-        snapshot = SessionSnapshot(
-            session_id=session_id,
-            created_at=datetime(2026, 4, 20, 13, 3, 0),
-            last_activity=datetime(2026, 4, 20, 13, 8, 0),
-            continuation=SessionContinuationSnapshot(
-                active_agent="test-agent",
-                agents={
-                    "test-agent": SessionAgentSnapshot(
-                        history_file="history_test-agent.json",
-                        resolved_prompt="You are test-agent.",
-                        model="gpt-5.4",
-                        provider="codexresponses",
-                        request_settings=SessionRequestSettingsSnapshot(use_history=True),
-                    )
-                },
-            ),
-        )
-        (session_dir / "session.json").write_text(
-            json.dumps(snapshot.model_dump(mode="json"), indent=2),
-            encoding="utf-8",
-        )
-
-        output_path = tmp_path / "slash-trace.jsonl"
-        manager = SessionManager(home_override=home)
-        set_session_manager(manager)
-        stub_agent = StubAgent(message_history=[])
         stub_agent.context = SimpleNamespace(session_manager=manager)
+        await session.save_history(cast("AgentProtocol", stub_agent))
         instance = StubAgentInstance(agents={"test-agent": stub_agent})
         handler = SlashCommandHandler(
-            session_id,
+            wire_id(manager, session),
             cast("AgentInstance", instance),
             "test-agent",
         )
+        output_path = tmp_path / "slash-trace.jsonl"
 
         response = await handler.execute_command(
             "session",
@@ -1189,7 +1208,7 @@ async def test_slash_command_session_export_writes_trace_for_current_session(
             if line.strip()
         ]
         assert records[0]["type"] == "session_meta"
-        assert records[0]["payload"]["id"] == session_id
+        assert records[0]["payload"]["id"] == session.session_id
     finally:
         update_global_settings(old_settings)
         reset_session_manager()

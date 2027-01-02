@@ -13,7 +13,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from rich.text import Text
 from textual import events
@@ -37,9 +37,7 @@ from fast_agent.ui.live.command_io import (
     _resolve_no_home,
     collect_prompt_history,
     create_queue_sheet,
-    extract_mentioned_paths,
     history_initial_query_for_draft,
-    is_leading_file_mention,
 )
 from fast_agent.ui.live.composer_sheets import (
     HistorySearchSheet,
@@ -51,17 +49,17 @@ from fast_agent.ui.live.controller import (
     LiveSessionController,
     supports_live_image_paste,
 )
+from fast_agent.ui.live.draft_tokens import extract_mentioned_paths, is_leading_file_mention
 from fast_agent.ui.live.find_file_sheet import FindFileResult, FindFileSheet
 from fast_agent.ui.live.frame_scheduler import FrameScheduler
-from fast_agent.ui.live.fullscreen import FullscreenApp
+from fast_agent.ui.live.fullscreen import FullscreenApp, fullscreen_output_stream
 from fast_agent.ui.live.host_services import (
     CompletionWarmupTracker,
     LiveHostServices,
     dispatch_plugin_shortcut,
     flush_expired_chord,
-    invoke_editor_callable,
     make_wake_queued_input,
-    normalize_editor_outcome,
+    run_host_editor,
 )
 from fast_agent.ui.live.host_services import (
     classify_queued_input as _classify_queued_input,
@@ -81,6 +79,7 @@ from fast_agent.ui.live.model import (
     ElicitationSheetRequest,
     QueuedInputMessage,
     SessionActivityStore,
+    SheetKind,
     TurnRecord,
 )
 from fast_agent.ui.live.plugin_keymap import (
@@ -111,9 +110,10 @@ from fast_agent.ui.live.sheet_host import (
     make_selection_sheet,
 )
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
-from fast_agent.ui.live.status_bar import render_startup_status_bar
+from fast_agent.ui.live.status_bar import format_stdio_retry_status, render_startup_status_bar
 from fast_agent.ui.live.styles import cycle_disclosure_level, resolve_style, view_mode_toast
 from fast_agent.ui.live.terminal_interaction import terminal_app_session
+from fast_agent.ui.live.transcript_reconciler import TranscriptTurnReconciler
 from fast_agent.ui.live.turn_supervisor import TurnOwner
 from fast_agent.ui.live.widgets import (
     AssistantProseWidget,
@@ -134,16 +134,10 @@ from fast_agent.ui.live.widgets import (
     SubagentGroupWidget,
     ToolRowWidget,
     TranscriptTurnContainer,
+    UserPromptWidget,
     _ComposerTextArea,
-    turn_dom_node_budget,
 )
-from fast_agent.ui.prompt.editor import (
-    EditorOutcome,
-)
-from fast_agent.ui.prompt.editor import (
-    edit_text_in_editor as _REAL_EDIT_TEXT_IN_EDITOR,
-)
-from fast_agent.ui.terminal_streams import use_tty_control_writer
+from fast_agent.ui.terminal_streams import supports_interactive_scrollback, use_tty_control_writer
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
@@ -153,6 +147,7 @@ if TYPE_CHECKING:
 
     from fast_agent.config import Settings
     from fast_agent.ui.live.styles import DisclosureLevel
+    from fast_agent.ui.live.transcript_reconciler import TranscriptPage
     from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
 
@@ -330,7 +325,67 @@ def _nav_actions(focused: Widget) -> tuple[str, str, list[str]]:
 
 
 class _TranscriptScroll(VerticalScroll):
-    """Transcript scroll container that unsticks auto-scroll immediately on upward wheel scroll."""
+    """Follow the live edge, or anchor a reader to the text in the viewport."""
+
+    _reading_position: tuple[Widget, int, float] | None = None
+    _layout_scroll_y: float | None = None
+
+    def on_mount(self) -> None:
+        self.screen.screen_layout_refresh_signal.subscribe(
+            self, lambda _: self._restore_reading_position(), immediate=True
+        )
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        # Scrollbar drags, page keys and the wheel share the same live edge.
+        app = self.app
+        if not isinstance(app, WorkbenchApp) or self.max_scroll_y == 0:
+            return
+        if new_value < old_value and new_value < self.max_scroll_y and app._sticky_bottom:
+            app._release_sticky_bottom()
+        elif old_value < self.max_scroll_y <= new_value and not app._sticky_bottom:
+            # Let focus/scroll animations finish before checking the live edge.
+            app.call_after_refresh(app.sync_from_store)
+
+    def remember_reading_position(self) -> None:
+        """Bookmark a line of text, not the variable-height steps above it."""
+        # A wheel step or a prepend correction changes scroll_y immediately.
+        # Don't pair it with widget positions from the previous layout.
+        if self.scroll_y != self._layout_scroll_y:
+            return
+        anchor = min(
+            (
+                w
+                for w in self.nav_items_in_view()
+                if isinstance(w, (UserPromptWidget, AssistantProseWidget))
+                and self.can_view_partial(w)
+            ),
+            key=lambda w: w.region.y,
+            default=None,
+        )
+        # An expanded script can fill the viewport with no prose in sight.
+        if anchor is None:
+            focused = self.screen.focused
+            if isinstance(focused, _EXPANDABLE_WIDGET_TYPES) and self.can_view_partial(focused):
+                anchor = focused
+        self._reading_position = (anchor, anchor.region.y, self.scroll_y) if anchor else None
+
+    def _restore_reading_position(self) -> None:
+        self._layout_scroll_y = self.scroll_y
+        # Prepending turns can take several layouts as their children mount.
+        # Follow the text across those layouts, but never fight a user scroll.
+        if self._reading_position is None:
+            return
+        anchor, y, scroll_y = self._reading_position
+        if (
+            self.is_anchored
+            or not anchor.is_attached
+            or self.scroll_y != min(scroll_y, self.max_scroll_y)
+        ):
+            self._reading_position = None
+        elif delta := anchor.region.y - y:
+            self.scroll_to(y=scroll_y + delta, animate=False, immediate=True)
+            self._reading_position = anchor, y, self.scroll_y
 
     def nav_items_in_view(self) -> set[Widget]:
         """Use Textual's cached layout, including a wheel step of overscan on both edges."""
@@ -387,7 +442,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
     ENABLE_COMMAND_PALETTE = False
     AUTO_FOCUS = "#composer-input"
     DEFAULT_DOM_WINDOW_TURNS: ClassVar[int] = 40
-    DEFAULT_DOM_WINDOW_NODES: ClassVar[int] = 1200
+    DEFAULT_DOM_WINDOW_NODES: ClassVar[int] = 512
 
     DEFAULT_CSS = """
     *, Widget, ScrollView, VerticalScroll, TextArea {
@@ -439,6 +494,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
     #transcript-scroll ExpandableCard, #transcript-scroll EarlierTurnsBanner {
         padding-left: 1;
     }
+    /* Styled startup output has no focus rail and aligns with command output. */
+    #transcript-scroll > LifecycleWhisperWidget.-rich {
+        padding-left: 0;
+    }
     #transcript-scroll ExpandableCard:focus, #transcript-scroll EarlierTurnsBanner:focus {
         padding-left: 0;
         border-left: wide ansi_cyan;
@@ -459,6 +518,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         height: auto;
         padding: 1 0 0 0;
         background: ansi_default;
+    }
+    #startup-screen.-with-notices {
+        margin-bottom: 1;
     }
     #inspector-panel {
         display: none;
@@ -544,8 +606,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "toggle_disclosure",
             "cycle_disclosure",
             "toggle_inspector",
+            "open_harness",
             "cycle_agent",
             "cycle_reasoning",
+            "toggle_persistent",
             "cycle_verbosity",
             "cycle_web_search",
             "toggle_web_search",
@@ -563,6 +627,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "open_external_editor",
             "search_history",
             "open_queue_sheet",
+            "toggle_steering",
         }
     )
 
@@ -608,6 +673,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         on_cycle_service_tier: Callable[[], str | None] | None = None,
         on_cycle_agent_mode: Callable[[], str | None] | None = None,
         on_cycle_reasoning: Callable[[], str | None] | None = None,
+        on_toggle_persistent: Callable[[], str | None] | None = None,
         on_cycle_verbosity: Callable[[], str | None] | None = None,
         on_cycle_web_search: Callable[[], str | None] | None = None,
         on_cycle_web_fetch: Callable[[], str | None] | None = None,
@@ -631,6 +697,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._on_cycle_service_tier = on_cycle_service_tier
         self._on_cycle_agent_mode = on_cycle_agent_mode
         self._on_cycle_reasoning = on_cycle_reasoning
+        self._on_toggle_persistent = on_toggle_persistent
         self._on_cycle_verbosity = on_cycle_verbosity
         self._on_cycle_web_search = on_cycle_web_search
         self._on_cycle_web_fetch = on_cycle_web_fetch
@@ -712,16 +779,11 @@ class WorkbenchApp(FullscreenApp[str | None]):
         # Key replaceable rows here, not by DOM id: their predecessors can still
         # be awaiting Textual removal when a window change brings them back.
         self._notice_widgets: dict[str, LifecycleWhisperWidget] = {}
-        self._turn_containers: dict[str, TranscriptTurnContainer] = {}
-        self._sealed_synced_turn_ids: set[str] = set()
+        self._turn_reconciler = TranscriptTurnReconciler()
         self._cleared_notice_ids: set[str] = set()
         self._cleared_turn_ids: set[str] = set()
-        self._last_sync_turn_ids: tuple[str, ...] = ()
-        self._last_sync_first_visible_turn_id: str | None = None
         self._dom_window_turns: int = self.DEFAULT_DOM_WINDOW_TURNS
         self._dom_window_nodes: int = self.DEFAULT_DOM_WINDOW_NODES
-        self._expanded_during_turn: str | None = None
-        self._sealed_dom_budgets: dict[str, tuple[tuple[int, ...], int]] = {}
         self._earlier_banner: EarlierTurnsBanner | None = None
         self._startup_screen: ChromeStatic | None = None
         self._startup_screen_key: tuple[object, ...] | None = None
@@ -729,6 +791,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._pending_bottom_scroll: bool = True
         self._tick: int = 0
         self._last_wake_refresh_sec: int = -1
+        self._last_stdio_sheet_status = ""
         self._request_clock: tuple[int, float | None] | None = None
         # Unbind Textual's inherited App.BINDINGS ctrl+q -> quit so it never kills the app.
         self._bindings.key_to_bindings.pop("ctrl+q", None)
@@ -755,7 +818,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.shortcuts_open: bool = False
         self.last_copied_text: str | None = None
         self._active_sheets: list[WorkbenchSheetWidget] = []
-        self._sheet_kinds: dict[WorkbenchSheetWidget, Literal["user", "blocking"]] = {}
+        self._sheet_kinds: dict[WorkbenchSheetWidget, SheetKind] = {}
         self._last_composer_input_at: float = 0.0
         self._last_keybar_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
         self._editor_fn = editor_fn
@@ -802,10 +865,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if hasattr(self.reducer, "add_file_mutated_listener"):
             self.reducer.add_file_mutated_listener(self._on_file_mutated)
         self.command_io = LiveCommandIO(
+            live_mode="fullscreen",
+            settings=settings,
             store=self.store,
             prompt_text_callback=self._prompt_text_sheet,
             prompt_selection_callback=self._prompt_selection_sheet,
             run_sheet_callback=self.run_sheet,
+            open_mcp_config=self.controller.open_mcp_config,
             interactive_shell_callback=self._run_interactive_shell,
             terminal_interaction_callback=self.terminal_interaction,
             terminal_width_provider=lambda: max(40, self.size.width or 80),
@@ -948,18 +1014,24 @@ class WorkbenchApp(FullscreenApp[str | None]):
         return bool(self.store.queued_inputs or draft.strip())
 
     def show_startup_failure(self) -> None:
-        """Stop dispatch and allow the user to recover drafts before exiting."""
+        """Keep the failure visible without dispatching or discarding unsent input."""
         if not self._in_app_context() and self._app_context is not None:
             self._run_in_app_context(self.show_startup_failure)
             return
         self._connecting = False
         self._startup_failed = True
+        self._toast_text = ""
         self.store.startup_dismissed = True
-        self.reducer.add_notice(
-            "error",
-            "Startup failed. Nothing was sent. Copy your draft before exiting; "
-            "use ↑ in an empty composer to recover queued messages.",
-        )
+        if self.startup_has_input():
+            self.reducer.add_notice(
+                "error",
+                "Nothing was sent. Copy your draft before exiting; "
+                "use ↑ in an empty composer to recover queued messages.",
+            )
+        elif self._w_composer is not None:
+            # There is no session to send to. Give Enter to the diagnostic card.
+            self._w_composer.display = False
+            self.call_after_refresh(self.action_focus_or_toggle_latest)
         self.sync_from_store()
 
     def finish_startup(
@@ -993,11 +1065,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.current_agent = controller.current_agent
         self.available_agents = list(controller.available_agents)
         self.command_io.agent_name = self.current_agent
+        # The startup controller has just lost its view. /mcp must open F5 on the live one.
+        self.command_io.open_mcp_config = controller.open_mcp_config
         self.allow_mode_switch = True
         shortcuts = controller.build_shortcut_callbacks()
         self._on_cycle_service_tier = shortcuts["on_cycle_service_tier"]
         self._on_cycle_agent_mode = shortcuts["on_cycle_agent_mode"]
         self._on_cycle_reasoning = shortcuts["on_cycle_reasoning"]
+        self._on_toggle_persistent = shortcuts["on_toggle_persistent"]
         self._on_cycle_verbosity = shortcuts["on_cycle_verbosity"]
         self._on_cycle_web_search = shortcuts["on_cycle_web_search"]
         self._on_cycle_web_fetch = shortcuts["on_cycle_web_fetch"]
@@ -1274,12 +1349,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self.call_later(lambda: self.call_after_refresh(self._after_screen_resized))
 
     def _request_bottom_scroll(self) -> None:
+        returning = not self._sticky_bottom
         self._sticky_bottom = True
         self._pending_bottom_scroll = True
         if self._ui_mounted:
             scroll = self.query_one("#transcript-scroll", VerticalScroll)
             scroll.anchor()
-            self.call_after_refresh(self._scroll_to_bottom_if_sticky)
+            self.call_after_refresh(
+                self.sync_from_store if returning else self._scroll_to_bottom_if_sticky
+            )
 
     def _scroll_to_bottom_if_sticky(self) -> None:
         if not self._ui_mounted or not self._sticky_bottom:
@@ -1287,7 +1365,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             return
         scroll = self.query_one("#transcript-scroll", VerticalScroll)
         scroll.anchor()
-        scroll.scroll_end(animate=False, immediate=True)
         self._pending_bottom_scroll = False
 
     def _after_screen_resized(self) -> None:
@@ -1342,6 +1419,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             world.version,
             world.latest_version,
             world.update_command,
+            world.show_support_link,
             world.exec_cwd or world.cwd,
             world.herdr_terminal_id,
             self.multiline_mode,
@@ -1358,6 +1436,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             version=world.version,
             latest_version=world.latest_version,
             update_command=world.update_command,
+            show_support_link=world.show_support_link,
             cwd=world.exec_cwd or world.cwd,
             herdr_terminal_id=world.herdr_terminal_id,
             no_color=no_color,
@@ -1420,7 +1499,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             raise TerminalInteractionUnavailable(
                 "Workbench terminal interaction requires an active TTY"
             )
-        with terminal_app_session(sys.__stdin__, sys.__stderr__, self._suspend_terminal()):
+        with terminal_app_session(
+            sys.__stdin__, fullscreen_output_stream(), self._suspend_terminal()
+        ):
             yield
 
     @contextmanager
@@ -1543,9 +1624,11 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._refresh_header_and_phase()
             active = self.store.active_turn
             if active is not None:
-                container = self._turn_containers.get(active.turn_id)
-                if container is not None:
-                    container.tick_active(self._tick)
+                self._turn_reconciler.tick_turn(active.turn_id, self._tick)
+        elif self.store.world.stdio_startups and not self._connecting:
+            # Slash commands and sheet effects can leave the turn phase idle.
+            if self._w_keybar is not None:
+                self._refresh_keybar(self._w_keybar)
         elif self.store.world.external_wake_active:
             now_sec = int(time.monotonic())
             if now_sec != self._last_wake_refresh_sec:
@@ -1579,128 +1662,42 @@ class WorkbenchApp(FullscreenApp[str | None]):
     def _select_windowed_turns(
         self,
         visible_turns: list[TurnRecord],
-    ) -> tuple[list[TurnRecord], int]:
-        """Select newest-first turns within the DOM turn/node budgets."""
-        # Keep only this window and its first excluded turn. A large fenced
-        # reply just outside the window is considered on every streaming tick.
-        previous_budgets = self._sealed_dom_budgets
-        self._sealed_dom_budgets = {}
-        if not visible_turns or visible_turns[-1].turn_id != self._expanded_during_turn:
-            self._expanded_during_turn = None
-        if not visible_turns:
-            return [], 0
-        active_turn_id = (
-            self.store.active_turn.turn_id if self.store.active_turn is not None else None
+        *,
+        load_earlier: bool = False,
+    ) -> TranscriptPage:
+        return self._turn_reconciler.select_window(
+            visible_turns,
+            disclosure=self.disclosure,
+            following=self._sticky_bottom,
+            prepend=load_earlier,
+            max_turns=self.DEFAULT_DOM_WINDOW_TURNS if load_earlier else self._dom_window_turns,
+            max_nodes=self.DEFAULT_DOM_WINDOW_NODES if load_earlier else self._dom_window_nodes,
         )
-        max_turns = max(1, int(self._dom_window_turns))
-        max_nodes = max(1, int(self._dom_window_nodes))
-        selected_rev: list[TurnRecord] = []
-        node_budget_used = 0
-        for turn in reversed(visible_turns):
-            if turn.ended_at is None:
-                turn_nodes = turn_dom_node_budget(turn)
-            else:
-                # Sealed payloads are stable; late items or replacements
-                # invalidate the same identity check used by receipt sync.
-                identity = turn.sealed_item_identity()
-                cached = previous_budgets.get(turn.turn_id)
-                if cached is not None and cached[0] == identity:
-                    turn_nodes = cached[1]
-                else:
-                    turn_nodes = turn_dom_node_budget(turn)
-                    self._sealed_synced_turn_ids.discard(turn.turn_id)
-                self._sealed_dom_budgets[turn.turn_id] = (identity, turn_nodes)
-            is_active = active_turn_id is not None and turn.turn_id == active_turn_id
-            # Keep explicitly revealed history through growth and sealing of
-            # the current turn. Resume normal eviction on the next turn.
-            revealed = (
-                self._expanded_during_turn is not None and turn.turn_id in self._turn_containers
-            )
-            must_include = (not selected_rev) or is_active or revealed
-            if not must_include:
-                if len(selected_rev) >= max_turns:
-                    break
-                if node_budget_used + turn_nodes > max_nodes:
-                    # A tool-heavy turn can fill a page by itself. Don't tear
-                    # down its visible answer for a short follow-up: allow up
-                    # to a quarter page of newer turns beside one existing tree.
-                    # Never mount extra history or depend on the current F3 mode.
-                    grace_nodes = min(max_nodes, self.DEFAULT_DOM_WINDOW_NODES) // 4
-                    container = self._turn_containers.get(turn.turn_id)
-                    if (
-                        node_budget_used <= grace_nodes
-                        and container is not None
-                        and container.turn is turn
-                    ):
-                        selected_rev.append(turn)
-                    break
-            selected_rev.append(turn)
-            node_budget_used += turn_nodes
-        selected_rev.reverse()
-        if active_turn_id is not None and not any(
-            t.turn_id == active_turn_id for t in selected_rev
-        ):
-            for idx, turn in enumerate(visible_turns):
-                if turn.turn_id == active_turn_id:
-                    selected_rev = visible_turns[idx:]
-                    break
-        hidden_earlier = len(visible_turns) - len(selected_rev)
-        return selected_rev, hidden_earlier
 
     def action_load_earlier_turns(self) -> None:
-        """Grow the DOM window to reveal earlier turns while preserving scroll position."""
-        if not self._ui_mounted or self._stopping:
+        """Prepend one page without permanently increasing the live window."""
+        if not self._ui_mounted or self._stopping or self._earlier_banner is None:
             return
-        scroll = self.query_one("#transcript-scroll", VerticalScroll)
-        old_max_y = float(scroll.max_scroll_y)
-        old_scroll_y = float(scroll.scroll_y)
         self._release_sticky_bottom()
-        self._dom_window_turns += self.DEFAULT_DOM_WINDOW_TURNS
-        self._dom_window_nodes += self.DEFAULT_DOM_WINDOW_NODES
-        # A single large turn can exceed a whole page. One activation must
-        # still reveal at least the next older turn, without splitting it.
-        if self._earlier_banner is not None:
-            if active := self.store.active_turn:
-                self._expanded_during_turn = active.turn_id
-            required = 0
-            for turn in reversed(self.store.turns):
-                if turn.turn_id in self._cleared_turn_ids:
-                    continue
-                required += turn_dom_node_budget(turn)
-                if turn.turn_id not in self._turn_containers:
-                    break
-            self._dom_window_nodes = max(self._dom_window_nodes, required)
-        self.sync_from_store()
+        self.sync_from_store(load_earlier=True)
 
-        def _restore_scroll_anchor() -> None:
-            if not self._ui_mounted or self._stopping or self._sticky_bottom:
-                return
-            delta = max(0.0, float(scroll.max_scroll_y) - old_max_y)
-            target_y = min(float(scroll.max_scroll_y), old_scroll_y + delta)
-            scroll.scroll_to(y=target_y, animate=False, immediate=True)
-
-        self.call_after_refresh(_restore_scroll_anchor)
-
-    def sync_from_store(self) -> None:
+    def sync_from_store(self, *, load_earlier: bool = False) -> None:
         """Synchronize transcript widgets, header, phase ribbon, queue bar, and inspector."""
         if not self._ui_mounted:
             return
         self._sync_scheduler.close()
-        scroll = self.query_one("#transcript-scroll", VerticalScroll)
+        scroll = self.query_one("#transcript-scroll", _TranscriptScroll)
 
-        if not self._pending_bottom_scroll:
-            is_anchored = bool(getattr(scroll, "_anchored", False)) and not bool(
-                getattr(scroll, "_anchor_released", False)
+        if not self._pending_bottom_scroll and not load_earlier:
+            # Bottom alignment can give a short transcript a negative scroll_y.
+            self._sticky_bottom = (
+                scroll.is_anchored
+                or scroll.max_scroll_y == 0
+                or scroll.scroll_y >= scroll.max_scroll_y - 0.5
             )
-            if is_anchored:
-                self._sticky_bottom = True
-            elif scroll.max_scroll_y > 0:
-                self._sticky_bottom = scroll.scroll_y >= scroll.max_scroll_y - 0.5
-                if self._sticky_bottom:
-                    scroll.anchor()
-            else:
-                self._sticky_bottom = True
-                scroll.anchor()
+
+        if not self._sticky_bottom:
+            scroll.remember_reading_position()
 
         if not self.store.turns and not self.store.pre_turn_notices:
             self._cleared_turn_ids.clear()
@@ -1711,53 +1708,40 @@ class WorkbenchApp(FullscreenApp[str | None]):
         visible_notices = [
             n for n in self.store.pre_turn_notices if n.item_id not in self._cleared_notice_ids
         ]
-        visible_turns = [t for t in self.store.turns if t.turn_id not in self._cleared_turn_ids]
-        windowed_turns, hidden_earlier_count = self._select_windowed_turns(visible_turns)
+        visible_turns = self.store.turns
+        if self._cleared_turn_ids:
+            visible_turns = [t for t in visible_turns if t.turn_id not in self._cleared_turn_ids]
+        page = self._select_windowed_turns(visible_turns, load_earlier=load_earlier)
 
         first_visible_turn_id = visible_turns[0].turn_id if visible_turns else None
-        current_turn_ids = tuple(t.turn_id for t in windowed_turns)
-        turn_by_id = {t.turn_id: t for t in windowed_turns}
-        retained_prev = tuple(tid for tid in self._last_sync_turn_ids if tid in turn_by_id)
-        retained_curr = tuple(tid for tid in current_turn_ids if tid in self._turn_containers)
-        if retained_prev != retained_curr:
-            self._sealed_synced_turn_ids.clear()
-        elif (
-            first_visible_turn_id != self._last_sync_first_visible_turn_id
-            and first_visible_turn_id is not None
-        ):
-            self._sealed_synced_turn_ids.discard(first_visible_turn_id)
-        self._last_sync_turn_ids = current_turn_ids
-        self._last_sync_first_visible_turn_id = first_visible_turn_id
 
         live_notice_ids = {n.item_id for n in visible_notices}
         for nid in list(self._notice_widgets):
             if nid not in live_notice_ids:
                 self._notice_widgets.pop(nid).remove()
-        for tid in list(self._turn_containers):
-            existing_turn = turn_by_id.get(tid)
-            if existing_turn is None or self._turn_containers[tid].turn is not existing_turn:
-                self._turn_containers.pop(tid).remove()
-                self._sealed_synced_turn_ids.discard(tid)
+        first_existing_turn = self._turn_reconciler.prepare(
+            page.turns,
+            first_visible_turn_id=first_visible_turn_id,
+        )
 
-        if hidden_earlier_count > 0:
+        if first_existing_turn is None and page.turns:
+            # A different history has no reading position to preserve.
+            self._sticky_bottom = True
+
+        if page.start > 0:
             if self._earlier_banner is None:
-                banner = EarlierTurnsBanner(hidden_earlier_count)
+                banner = EarlierTurnsBanner(page.start)
                 if self._mount_transcript_header(scroll, banner):
                     self._earlier_banner = banner
             else:
-                self._earlier_banner.set_hidden_count(hidden_earlier_count)
+                self._earlier_banner.set_hidden_count(page.start)
         elif self._earlier_banner is not None:
             self._earlier_banner.remove()
             self._earlier_banner = None
 
         self._sync_startup_screen(scroll)
-
-        first_existing_turn: TranscriptTurnContainer | None = None
-        for turn in windowed_turns:
-            existing = self._turn_containers.get(turn.turn_id)
-            if existing is not None:
-                first_existing_turn = existing
-                break
+        if self._startup_screen is not None:
+            self._startup_screen.set_class(bool(visible_notices), "-with-notices")
 
         for notice in visible_notices:
             existing_notice = self._notice_widgets.get(notice.item_id)
@@ -1766,6 +1750,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     notice,
                     disclosure=self.disclosure,
                 )
+                if notice.rich_text is not None:
+                    widget.add_class("-rich")
                 self._notice_widgets[notice.item_id] = widget
                 if first_existing_turn is not None:
                     scroll.mount(widget, before=first_existing_turn)
@@ -1774,52 +1760,18 @@ class WorkbenchApp(FullscreenApp[str | None]):
             else:
                 existing_notice.refresh_from_item(notice, disclosure=self.disclosure)
 
-        older_mounts: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []
-        newer_mounts: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []
-        seen_existing = False
-        to_sync: list[tuple[TurnRecord, TranscriptTurnContainer, str | None]] = []
-
-        for w_idx, turn in enumerate(windowed_turns):
-            store_idx = hidden_earlier_count + w_idx
-            model_lbl = self.store.world.model if store_idx == 0 else None
-            container = self._turn_containers.get(turn.turn_id)
-            if container is not None:
-                seen_existing = True
-                if turn.ended_at is not None and turn.turn_id in self._sealed_synced_turn_ids:
-                    if container.disclosure == self.disclosure or container.try_sync_receipts(
-                        self.disclosure, model_lbl
-                    ):
-                        continue
-                to_sync.append((turn, container, model_lbl))
-                continue
-            container = TranscriptTurnContainer(
-                turn,
-                disclosure=self.disclosure,
-                model_label=model_lbl,
-            )
-            self._turn_containers[turn.turn_id] = container
-            if first_existing_turn is not None and not seen_existing:
-                older_mounts.append((turn, container, model_lbl))
-            else:
-                newer_mounts.append((turn, container, model_lbl))
-
-        if older_mounts:
-            scroll.mount(*(c for _, c, _ in older_mounts), before=first_existing_turn)
-            to_sync = older_mounts + to_sync
-        if newer_mounts:
-            scroll.mount(*(c for _, c, _ in newer_mounts))
-            to_sync.extend(newer_mounts)
-
-        for turn, container, model_lbl in to_sync:
-            container.sync_turn(turn, disclosure=self.disclosure, model_label=model_lbl)
-            if turn.ended_at is not None:
-                self._sealed_synced_turn_ids.add(turn.turn_id)
-            else:
-                self._sealed_synced_turn_ids.discard(turn.turn_id)
+        tail = self._turn_reconciler.sync_turns(
+            scroll,
+            page,
+            first_turn_model_label=self.store.world.model,
+        )
+        if tail is not None:
+            # The app can refresh while the new turn is still mounting its children.
+            # Queue on the turn itself so its answer gets a frame before backfill.
+            tail.call_after_refresh(self._flush_store_sync)
 
         if self._sticky_bottom:
             scroll.anchor()
-            scroll.scroll_end(animate=False, immediate=True)
             self._pending_bottom_scroll = False
 
         self.query_one("#queued-bar", QueuedInputBar).update_queue(
@@ -1831,7 +1783,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             inspector.refresh_view()
 
         composer = self.query_one("#live-composer", LiveComposer)
-        composer.set_busy(self.is_turn_active)
+        composer.set_busy(self.is_turn_active, steering_choice=self.store.steering_choice)
         composer.set_multiline(self.multiline_mode)
 
         self._refresh_header_and_phase()
@@ -1903,25 +1855,19 @@ class WorkbenchApp(FullscreenApp[str | None]):
             shortcuts_overlay.display = False
             shortcuts_widget.display = False
 
-        total_items = self._count_transcript_items()
-        new_items = max(0, total_items - self._live_badge_baseline_count)
+        live = self.store.world.phase != "idle"
+        new_items = 0
+        if not self._sticky_bottom and not live:
+            new_items = self._count_transcript_items() - self._live_badge_baseline_count
         # When everything fits, adding a badge row would reset the transcript's
         # bottom alignment on Tab, even though there's nothing to scroll to.
         show_badge = (
             not self._sticky_bottom
-            and (self.store.world.phase != "idle" or new_items > 0)
+            and (live or new_items > 0)
             and self.query_one("#transcript-scroll", VerticalScroll).max_scroll_y > 0
         )
         if show_badge:
-            badge_label = (
-                f"↓ {new_items} new · End"
-                if (new_items > 0 and self.store.world.phase == "idle")
-                else (
-                    "↓ live · End"
-                    if self.store.world.phase != "idle"
-                    else f"↓ {new_items} new · End"
-                )
-            )
+            badge_label = "↓ live · End" if live else f"↓ {new_items} new · End"
             if badge_label != self._last_live_badge_label:
                 self._last_live_badge_label = badge_label
                 badge.update(
@@ -1963,6 +1909,18 @@ class WorkbenchApp(FullscreenApp[str | None]):
         if keybar_key != self._last_keybar_key:
             self._last_keybar_key = keybar_key
             keybar_widget.update(keybar_text, layout=False)
+        # The inspector replaces the keybar. Its clock must advance even if a
+        # toast masks the hidden bar, but don't repaint the whole sheet at 10 Hz.
+        if self.store.world.stdio_startups or self._last_stdio_sheet_status:
+            sheet = self._open_sheet()
+            status = ""
+            if sheet is not None:
+                status = format_stdio_retry_status(
+                    self.store.world.stdio_startups, cols=cols or self.size.width
+                )
+                if status != self._last_stdio_sheet_status:
+                    sheet.refresh_sheet()
+            self._last_stdio_sheet_status = status
 
     def _count_transcript_items(self) -> int:
         return sum(len(turn.items) for turn in self.store.turns)
@@ -2057,12 +2015,26 @@ class WorkbenchApp(FullscreenApp[str | None]):
 
             ascii_mode = resolve_glyph_set() is ASCII_GLYPHS
             sep = " . " if ascii_mode else " · "
-            hint = "up edit queue" if ascii_mode else "↑ edit queue"
-            out = Text("Startup failed", style=resolve_style("state.fail"))
-            out.append(
-                sep + (self._toast_text or f"{hint}{sep}ctrl+c twice to exit"),
-                style=resolve_style("structure"),
-            )
+            extra = ""
+            if self._toast_text:
+                hint = self._toast_text
+            elif self._w_composer and self._w_composer.text.strip():
+                hint = "ctrl+c clear draft"
+            elif self.store.queued_inputs:
+                hint = "ctrl+d twice to quit"
+                extra = "up edit queue" if ascii_mode else "↑ edit queue"
+            else:
+                hint = "ctrl+d to quit"
+                if isinstance(self.focused, LifecycleWhisperWidget):
+                    extra = "enter fold" if self.focused._is_card_open() else "enter details"
+            title = "Startup failed"
+            if cols < len(title + sep + hint):
+                title = "Failed"
+            out = Text(title, style=resolve_style("state.fail"))
+            out.append(sep, style=resolve_style("structure"))
+            out.append(hint, style=resolve_style("text"))
+            if extra and out.cell_len + len(sep + extra) <= cols:
+                out.append(sep + extra, style=resolve_style("muted"))
             out.truncate(cols)
             return out
         if self._connecting and self.store.active_elicitation is None:
@@ -2089,6 +2061,13 @@ class WorkbenchApp(FullscreenApp[str | None]):
             active_elicitation=self.store.active_elicitation,
             multiline=self.multiline_mode,
             disclosure=self.disclosure,
+            can_interrupt_stdio=(
+                self._active_turn_task is not None
+                and not self._active_turn_task.done()
+                and not has_draft
+                and not self.shortcuts_open
+                and not self.store.inspector_open
+            ),
             toast=self._toast_text or None,
             show_startup_hints=show_startup,
             startup_exit_tick=self._startup_exit_tick(),
@@ -2222,9 +2201,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._submit_text_direct(event.text)
 
     def handle_hc_paste(self, raw_text: str) -> None:
-        """Intercept `<hc>` peer/notice paste and swallow the trailing CR sent ~200ms later."""
+        """Arm Enter suppression now, then deliver reports in composer submission order."""
         self._suppress_hc_enter_until = time.monotonic() + 1.0
-        self._enqueue_or_run(raw_text)
+        self.query_one("#live-composer", LiveComposer).post_message(LiveComposer.HcPasted(raw_text))
 
     def consume_suppressed_hc_enter(self) -> bool:
         """Return True (and clear window) if an Enter event is the trailing CR of an `<hc>` paste."""
@@ -2234,7 +2213,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         return False
 
     def on_live_composer_hc_pasted(self, event: LiveComposer.HcPasted) -> None:
-        self.handle_hc_paste(event.raw_text)
+        self._enqueue_or_run(event.raw_text)
 
     def on_paste(self, event: events.Paste) -> None:
         if is_hc_message(event.text):
@@ -2455,7 +2434,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.controller.available_agents = list(self.available_agents)
         outcome, forwarded = await self.controller.dispatch_slash(
             raw_line,
-            mode="fullscreen",
             command_io=self.command_io,
             is_turn_active=self.is_turn_active,
             is_turn_active_fn=lambda: self.is_turn_active,
@@ -2477,7 +2455,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self.controller.available_agents = list(self.available_agents)
             exit_code = await self.controller.execute_turn(
                 raw_input,
-                mode="fullscreen",
                 command_io=self.command_io,
                 cancel_uncancels_task=True,
                 is_turn_active=False,
@@ -2510,78 +2487,36 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.last_copied_text = text
         return self._host_services.copy_text(text)
 
-    async def edit_text_externally(
-        self,
-        text: str,
-        cursor: int | None = None,
-    ) -> tuple[str, int] | None:
-        """Suspend Textual and open ``$EDITOR`` on ``text`` for an open sheet."""
-        if not self._in_app_context() and self._app_context is not None:
-            return await self._await_in_app_context(
-                lambda: self.edit_text_externally(text, cursor=cursor)
-            )
-        from fast_agent.ui.prompt.editor import (
-            edit_in_external_editor_async,
-            edit_text_in_editor,
-        )
-
-        eff_cursor = len(text) if cursor is None else max(0, min(cursor, len(text)))
-        driver = getattr(self, "_driver", None)
-        can_suspend = (
+    def _can_suspend_editor(self) -> bool:
+        driver = self._driver
+        return (
             not self.is_headless
             and not self._stopping
             and driver is not None
             and bool(getattr(driver, "can_suspend", False))
             and not getattr(driver, "_hung_up", False)
         )
-        use_async_editor = (
-            self._editor_fn is None and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR
-        )
-        if not can_suspend and use_async_editor:
-            return None
 
-        async def _run_editor() -> Any:
-            if use_async_editor:
-                return await edit_in_external_editor_async(text, cursor=eff_cursor)
-            editor_callable = self._editor_fn or edit_text_in_editor
-            return await invoke_editor_callable(
-                editor_callable, text, cursor=eff_cursor, pass_cursor=True
+    async def edit_text_externally(
+        self,
+        text: str,
+        cursor: int | None = None,
+        *,
+        draft: bool = False,
+    ) -> tuple[str, int] | None:
+        if not self._in_app_context() and self._app_context is not None:
+            return await self._await_in_app_context(
+                lambda: self.edit_text_externally(text, cursor=cursor, draft=draft)
             )
-
-        outcome: Any = None
-        err_msg: str | None = None
-        if can_suspend:
-            self._suspended_for_shell = True
-            self._exit_tty_control_writer()
-            reraise_exc: BaseException | None = None
-            try:
-                with self.suspend():
-                    try:
-                        outcome = await _run_editor()
-                    except Exception as exc:
-                        err_msg = f"editor error: {exc}"
-                    except BaseException as exc:
-                        reraise_exc = exc
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-            finally:
-                self._suspended_for_shell = False
-                if not self._stopping and self.is_running:
-                    self._enter_tty_control_writer()
-                    self.sync_from_store()
-                    self._clear_and_repaint_alt_screen()
-            if reraise_exc is not None:
-                raise reraise_exc
-        else:
-            try:
-                outcome = await _run_editor()
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-
-        if err_msg is not None:
-            self.set_toast(err_msg)
-            return None
-        return normalize_editor_outcome(outcome)
+        return await run_host_editor(
+            text,
+            cursor,
+            suspend=self._suspend_terminal() if self._can_suspend_editor() else None,
+            notify=self.set_toast,
+            editor_fn=self._editor_fn,
+            pass_cursor=True,
+            draft=draft,
+        )
 
     async def request_elicitation(
         self,
@@ -2610,12 +2545,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
         sheet: InteractiveSheet[Any],
         *,
         on_receipt: Callable[[str], None] | None = None,
-        kind: Literal["user", "blocking"] = "user",
+        kind: SheetKind = "user",
     ) -> Any:
         """Mount a docked ``WorkbenchSheetWidget`` replacing the composer dock while open.
 
-        ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
-        of any open user picker so the picker resumes intact when the blocking sheet closes.
+        User pickers replace one another. Nested pickers preserve the parent until
+        they close. Blocking prompts always take priority over both.
         """
         if not self._in_app_context() and self._app_context is not None:
             return await self._await_in_app_context(
@@ -2696,13 +2631,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
             is_buried = False
             if kind == "user":
                 for existing in list(self._active_sheets):
-                    if self._sheet_kinds.get(existing, "user") == "user":
+                    if self._sheet_kinds.get(existing, "user") != "blocking":
                         existing.host.finish(None)
                         # Directly mounted sheets may not have our finish callback.
                         if existing in self._active_sheets:
                             self._unregister_sheet(existing)
                             if existing.is_attached:
                                 existing.remove()
+            if kind != "blocking":
                 first_blocking_idx = next(
                     (
                         i
@@ -2899,6 +2835,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     event.stop()
                     sheet.host.handle_event(ev)
                     return
+        if self._startup_failed and sheet is None:
+            if event.key == "ctrl+d":
+                event.prevent_default()
+                event.stop()
+                self.action_handle_ctrl_d()
+                return
+            if self._w_composer is not None and not self._w_composer.display:
+                # Never forward typing to a hidden editor on a failed startup.
+                return
         if event.key in ("shift+up", "shift+down") and self._transcript_nav_active():
             event.prevent_default()
             event.stop()
@@ -3227,6 +3172,10 @@ class WorkbenchApp(FullscreenApp[str | None]):
                     comp.apply_external_edit(sel.text, len(sel.text))
                 comp.focus_input()
 
+    def action_toggle_steering(self) -> None:
+        if toast := self.reducer.toggle_steering():
+            self.set_toast(toast)
+
     def action_open_queue_sheet(self) -> None:
         if self._open_sheet() is not None:
             return
@@ -3265,79 +3214,18 @@ class WorkbenchApp(FullscreenApp[str | None]):
         except NoMatches:
             return
 
-        from fast_agent.ui.prompt.editor import edit_text_in_editor
-
-        draft, cursor_offset = comp.expand_draft_with_cursor()
-        driver = getattr(self, "_driver", None)
-        can_suspend = (
-            not self.is_headless
-            and not self._stopping
-            and driver is not None
-            and bool(getattr(driver, "can_suspend", False))
-            and not getattr(driver, "_hung_up", False)
-        )
-        editor_callable = self._editor_fn or edit_text_in_editor
-        if (
-            not can_suspend
-            and self._editor_fn is None
-            and edit_text_in_editor is _REAL_EDIT_TEXT_IN_EDITOR
-        ):
+        if self._editor_fn is None and not self._can_suspend_editor():
             ta.action_cursor_line_end()
             return
-
-        outcome: Any = None
-        err_msg: str | None = None
-        if can_suspend:
-            self._suspended_for_shell = True
-            self._exit_tty_control_writer()
-            reraise_exc: BaseException | None = None
-            try:
-                with self.suspend():
-                    try:
-                        outcome = await asyncio.to_thread(
-                            editor_callable, draft, cursor=cursor_offset
-                        )
-                    except Exception as exc:
-                        err_msg = f"editor error: {exc}"
-                    except BaseException as exc:
-                        reraise_exc = exc
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-            finally:
-                self._suspended_for_shell = False
-                if not self._stopping and self.is_running:
-                    self._enter_tty_control_writer()
-                    self.sync_from_store()
-                    self._clear_and_repaint_alt_screen()
-            if reraise_exc is not None:
-                raise reraise_exc
-        else:
-            try:
-                outcome = await asyncio.to_thread(editor_callable, draft, cursor=cursor_offset)
-            except Exception as exc:
-                err_msg = f"editor error: {exc}"
-            if not self._stopping and self.is_running:
-                self.sync_from_store()
-
-        if err_msg is not None:
-            self.set_toast(err_msg)
-        elif isinstance(outcome, EditorOutcome):
-            if outcome.error:
-                self.set_toast(outcome.error)
-            elif outcome.aborted:
-                self.set_toast("edit cancelled · draft unchanged")
-            elif outcome.changed:
-                if comp.expanded_text == draft:
-                    comp.apply_external_edit(outcome.text, outcome.cursor)
-                    if outcome.cleared:
-                        self.set_toast("draft cleared in editor · Ctrl+Z undo")
-                    elif outcome.editor_label:
-                        self.set_toast(f"edited in {outcome.editor_label} · Ctrl+Z undo")
-                else:
-                    comp.push_history(outcome.text)
-                    self.set_toast("draft changed while editing · editor result kept in history")
-        elif isinstance(outcome, str):
-            comp.apply_external_edit(outcome, len(outcome))
+        draft, cursor_offset = comp.expand_draft_with_cursor()
+        edited = await self.edit_text_externally(draft, cursor_offset, draft=True)
+        if edited is not None:
+            text, cursor = edited
+            if comp.expanded_text == draft:
+                comp.apply_external_edit(text, cursor)
+            else:
+                comp.push_history(text)
+                self.set_toast("draft changed while editing · editor result kept in history")
 
         if not self._stopping and self._open_sheet() is None:
             comp.focus_input()
@@ -3403,7 +3291,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self._sticky_bottom = False
         self._pending_bottom_scroll = False
         scroll.release_anchor()
-        scroll._anchored = False
+        scroll.anchor(False)
 
     def _return_from_nav_to_composer(self) -> None:
         restore_live = self._was_sticky_before_nav
@@ -3502,6 +3390,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._refocus_composer()
         self.sync_from_store()
 
+    def action_open_harness(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
+        if self._open_sheet() is not None or self._suspended_for_shell:
+            return
+        sheet = self.controller.build_harness_sheet(self.command_io, lambda: self.is_turn_active)
+        self.run_worker(self.run_sheet(sheet), exclusive=False)
+
     def action_cycle_agent(self) -> None:
         if self._is_startup_blocked():
             self._notify_startup_blocked()
@@ -3521,14 +3418,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if self.current_agent in self.available_agents
             else -1
         )
-        self.current_agent = self.available_agents[(idx + 1) % len(self.available_agents)]
-        self.store.world.agent_name = self.current_agent
-        self.command_io.agent_name = self.current_agent
+        self.set_active_agent(self.available_agents[(idx + 1) % len(self.available_agents)])
+        self.controller.sync_world()
         self.set_toast(f"agent: {self.current_agent}")
-        self.store.notify()
 
     def action_cycle_reasoning(self) -> None:
         self._invoke_shortcut(self._on_cycle_reasoning)
+
+    def action_toggle_persistent(self) -> None:
+        self._invoke_shortcut(self._on_toggle_persistent)
 
     def action_cycle_verbosity(self) -> None:
         self._invoke_shortcut(self._on_cycle_verbosity)
@@ -3588,14 +3486,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             0.0,
             min(float(scroll.max_scroll_y), float(scroll.scroll_y) + delta),
         )
-        if delta < 0:
-            self._release_sticky_bottom()
-            scroll.scroll_to(y=target_y, animate=False, immediate=True)
-        else:
-            scroll.scroll_to(y=target_y, animate=False, immediate=True)
-            if target_y >= scroll.max_scroll_y - 0.5:
-                self._sticky_bottom = True
-                scroll.anchor()
+        scroll.scroll_to(y=target_y, animate=False, immediate=True)
         self._refresh_header_and_phase()
         return True
 
@@ -3926,20 +3817,6 @@ class WorkbenchApp(FullscreenApp[str | None]):
                 return
         await super().on_event(event)
 
-    def _on_transcript_user_scroll(self, *, scrolling_up: bool) -> None:
-        if not self._ui_mounted:
-            return
-        scroll = self.query_one("#transcript-scroll", VerticalScroll)
-        if scrolling_up:
-            self._sticky_bottom = False
-            self._pending_bottom_scroll = False
-            scroll.release_anchor()
-            scroll._anchored = False
-        elif scroll.scroll_y >= scroll.max_scroll_y - 0.5:
-            self._sticky_bottom = True
-            scroll.anchor()
-        self._refresh_header_and_phase()
-
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         self._scroll_transcript_wheel(-1, event)
 
@@ -3991,6 +3868,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._notify_startup_blocked()
             return
         if self.allow_mode_switch:
+            if not supports_interactive_scrollback():
+                self.set_toast("Scrollback requires a POSIX terminal")
+                return
             if self.store.active_elicitation is not None or self._open_sheet() is not None:
                 self.set_toast("finish or Esc active prompt before Ctrl+O")
                 return

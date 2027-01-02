@@ -34,6 +34,7 @@ from fast_agent.cli.runtime.agent_setup import (
 )
 from fast_agent.cli.runtime.harness_startup import (
     initial_harness_session_id,
+    resume_bootstrap_model,
     run_cli_flow,
     should_use_harness_startup,
 )
@@ -46,10 +47,12 @@ from fast_agent.cli.runtime.session_resume import resume_session_id
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError, PromptExitError
 from fast_agent.core.harness_app import DefaultHarnessApp
+from fast_agent.core.harness_persistence import FileHarnessSessionPersistence
+from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError, SessionManager
-from fast_agent.session.hydrator import SessionHydrationWarning
+from fast_agent.session.hydrator import SessionHydrationPolicy, SessionHydrationWarning
 from fast_agent.session.snapshot import SessionSnapshot
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
 from fast_agent.types import RequestParams
@@ -175,6 +178,7 @@ class _DummyAgentApp:
         agent_name: str | None = None,
         session_manager: object | None = None,
         harness_session: object | None = None,
+        **_options: object,
     ) -> None:
         del agent_name, session_manager, harness_session
         self.interactive_calls += 1
@@ -270,9 +274,17 @@ class _DummyHarness:
 
 
 class _DummyFastRuntime:
-    def __init__(self, *, harness_error: Exception | None = None) -> None:
+    def __init__(
+        self, *, harness_error: Exception | None = None, resumed: str | None = None
+    ) -> None:
         self.direct_app = _DummyAgentApp(["agent"])
         self.harness_app = _DummyAgentApp(["agent"])
+        if resumed:
+            self.harness_app._session_restore_result = ResumeSessionAgentsResult(
+                session=cast("Any", _fake_session(resumed)),
+                loaded={"agent": Path("session.json")},
+                missing_agents=[],
+            )
         self.session_manager = object()
         self.harness_session = _DummyHarness(self.harness_app, self.session_manager)
         self.args = SimpleNamespace()
@@ -281,6 +293,7 @@ class _DummyFastRuntime:
         self.run_environments: list[str | None] = []
         self.harness_environments: list[str | None] = []
         self.harness_error = harness_error
+        self.hydration_policy: SessionHydrationPolicy | None = None
         self.handled_errors: list[Exception] = []
 
     def run(self, *, environment: str | None = None) -> _AsyncContext:
@@ -288,7 +301,13 @@ class _DummyFastRuntime:
         self.run_environments.append(environment)
         return _AsyncContext(self.direct_app)
 
-    def harness(self, *, environment: str | None = None) -> _AsyncContext:
+    def harness(
+        self,
+        *,
+        environment: str | None = None,
+        hydration_policy: SessionHydrationPolicy | None = None,
+    ) -> _AsyncContext:
+        self.hydration_policy = hydration_policy
         self.harness_calls += 1
         self.harness_environments.append(environment)
         return _AsyncContext(self.harness_session, error=self.harness_error)
@@ -439,13 +458,12 @@ def test_apply_fast_args_rejects_no_home_resume_before_enabling_restore() -> Non
 
 def _seed_resume_session(home: Path, session_id: str) -> None:
     manager = SessionManager(home_override=home)
-    session = manager.create_session_with_id(session_id)
+    session = manager.create_session_with_id(session_id, metadata={"title": "Resume me"})
 
     def set_acp_id(snapshot: SessionSnapshot) -> None:
         snapshot.continuation.lineage.acp_session_id = "acp:abc"
 
     session.patch_snapshot(set_acp_id)
-    (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
     manager.close()
 
 
@@ -478,7 +496,7 @@ async def test_run_cli_flow_uses_harness_for_supported_modes(
         setattr(request, field, value)
     if execution_mode is not None:
         request.execution_mode = cast("Any", execution_mode)
-    fast = _DummyFastRuntime()
+    fast = _DummyFastRuntime(resumed=request.resume)
     flow = _RecordingFlow()
 
     assert should_use_harness_startup(request)
@@ -495,7 +513,7 @@ async def test_run_cli_flow_harness_resume_disables_core_double_restore(resume_h
     request = _make_request(result_file=None, message=None)
     request.home = resume_home
     request.resume = "2607032031-AiS7lt"
-    fast = _DummyFastRuntime()
+    fast = _DummyFastRuntime(resumed=request.resume)
     fast.args.resume_requested = True
 
     def _assert_restore_disabled() -> None:
@@ -507,7 +525,7 @@ async def test_run_cli_flow_harness_resume_disables_core_double_restore(resume_h
 
 
 @pytest.mark.asyncio
-async def test_run_cli_flow_harness_resume_queues_assistant_preview(
+async def test_run_cli_flow_harness_resume_does_not_duplicate_hydrated_history(
     monkeypatch: pytest.MonkeyPatch,
     resume_home: Path,
 ) -> None:
@@ -531,24 +549,15 @@ async def test_run_cli_flow_harness_resume_queues_assistant_preview(
 
     markdown_notices: list[tuple[str, dict[str, str | None]]] = []
 
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda *_args: None)
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         lambda text, **kwargs: markdown_notices.append((text, kwargs)),
     )
 
     await run_cli_flow(cast("Any", fast), request, flow=_noop_flow)
 
-    assert markdown_notices == [
-        (
-            "welcome back",
-            {
-                "title": "Last assistant message",
-                "right_info": "session",
-                "agent_name": "agent",
-            },
-        )
-    ]
+    assert not markdown_notices
 
 
 @pytest.mark.asyncio
@@ -620,6 +629,82 @@ def test_initial_harness_session_id_uses_explicit_resume_session(
     assert initial_harness_session_id(request) == "2607032031-AiS7lt"
 
 
+@pytest.mark.asyncio
+async def test_missing_explicit_resume_never_opens_a_new_harness_session(tmp_path: Path) -> None:
+    request = _make_request(result_file=None, message=None)
+    request.home = tmp_path
+    request.resume = "gone"
+    fast = _DummyFastRuntime()
+
+    with pytest.raises(SystemExit) as error:
+        await run_cli_flow(cast("Any", fast), request, flow=_noop_flow)
+
+    assert error.value.code == 1
+    assert fast.harness_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["deleted", "replaced", "workspace"])
+async def test_journal_resume_is_load_only_after_harness_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    session_id = "selected"
+    _seed_resume_session(tmp_path, session_id)
+    request = _make_request(result_file=None)
+    request.home = tmp_path
+    request.resume = session_id
+    if change == "replaced":
+        request.resume_model_override = "passthrough"
+    await resume_bootstrap_model(request)
+
+    manager = SessionManager(home_override=tmp_path)
+    fast = _DummyFastRuntime()
+    context = SimpleNamespace(session_manager=None)
+    instance = SimpleNamespace(agents={"agent": SimpleNamespace(context=context)})
+    manifest = manager.base_dir / session_id / "session.json"
+    before: bytes | None = None
+
+    def invalidate_selection() -> None:
+        nonlocal before
+        if change == "workspace":
+            before = manifest.read_bytes()
+            other = tmp_path / "other"
+            other.mkdir()
+            monkeypatch.chdir(other)
+            return
+        assert manager.delete_session(session_id)
+        if change == "replaced":
+            _seed_resume_session(tmp_path, session_id)
+            before = manifest.read_bytes()
+
+    async def open_selected(session_id: str, *, agent_name: str | None) -> None:
+        persistence = FileHarnessSessionPersistence(
+            tmp_path, hydration_policy=fast.hydration_policy
+        )
+        await persistence.create_or_load(session_id, cast("Any", instance), agent_name)
+        pytest.fail("A pinned resume must not create or hydrate another session")
+
+    monkeypatch.setattr(fast.harness_session, "session", open_selected)
+    try:
+        with pytest.raises(SystemExit) as error:
+            await run_cli_flow(
+                cast("Any", fast), request, flow=_noop_flow, prepare=invalidate_selection
+            )
+        assert error.value.code == 1
+        assert isinstance(fast.handled_errors[0], AgentConfigError)
+        reason = "another workspace" if change == "workspace" else "removed or replaced"
+        assert reason in str(fast.handled_errors[0])
+        assert context.session_manager is None
+        assert not manager.owned_elsewhere(session_id)
+        if before is not None:
+            assert manifest.read_bytes() == before
+        else:
+            assert not manifest.parent.exists()
+    finally:
+        manager.close()
+
+
 def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path: Path) -> None:
     manager = SessionManager(home_override=tmp_path)
     concurrent = manager.create_session_with_id("2607032031-Empty1")
@@ -630,52 +715,55 @@ def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path:
 
     assert session_id != concurrent.session_id
     assert concurrent.directory.exists()
-    assert not (tmp_path / "sessions" / session_id).exists()
+    assert not (manager.base_dir / session_id).exists()
+    manager.close()
 
 
+async def _save_preview_session(home: Path, session_id: str) -> None:
+    agent = ToolAgent(AgentConfig("agent"))
+    manager = SessionManager(home_override=home)
+    try:
+        session = manager.create_session_with_id(session_id)
+        agent.load_message_history([Prompt.assistant("previous answer")])
+        await session.save_history(agent, checkpoint=True)
+    finally:
+        manager.close()
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [RESUME_LATEST_SENTINEL, "latest"])
-def test_initial_harness_session_id_uses_latest_resume_alias(
-    tmp_path: Path,
-    resume: str,
+async def test_initial_harness_session_id_uses_latest_resume_alias(
+    tmp_path: Path, resume: str
 ) -> None:
-    manager = SessionManager(home_override=tmp_path)
-    session = manager.create_session_with_id("2607032031-AiS7lt")
-    (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
+    await _save_preview_session(tmp_path, "previous")
     request = _make_request(result_file=None, message=None)
     request.home = tmp_path
     request.resume = resume
-    manager.close()
 
-    assert initial_harness_session_id(request) == "2607032031-AiS7lt"
+    assert initial_harness_session_id(request) == "previous"
 
 
-def test_initial_harness_session_id_skips_latest_without_assistant_preview(
+@pytest.mark.asyncio
+async def test_initial_harness_session_id_skips_latest_without_assistant_preview(
     tmp_path: Path,
 ) -> None:
-    from fast_agent.mcp.prompt_serialization import save_messages
-
+    await _save_preview_session(tmp_path, "previous")
+    agent = ToolAgent(AgentConfig("agent"))
     manager = SessionManager(home_override=tmp_path)
-    assistant_session = manager.create_session_with_id("2607032031-AiS7lt")
-    save_messages(
-        [
-            PromptMessageExtended(
-                role="assistant",
-                content=[TextContent(type="text", text="previous answer")],
-            )
-        ],
-        str(assistant_session.directory / "history_agent.json"),
-    )
-    empty_session = manager.create_session_with_id("2607042031-Empty1")
-    (empty_session.directory / "history_agent.json").write_text(
-        '{"messages":[]}',
-        encoding="utf-8",
-    )
+    try:
+        newer = manager.create_session_with_id("newer")
+        agent.load_message_history([Prompt.user("not answered yet")])
+        await newer.save_history(agent, checkpoint=True)
+    finally:
+        manager.close()
+        await agent.shutdown()
 
     request = _make_request(result_file=None, message=None)
     request.home = tmp_path
     request.resume = RESUME_LATEST_SENTINEL
 
-    assert initial_harness_session_id(request) == "2607032031-AiS7lt"
+    assert initial_harness_session_id(request) == "previous"
 
 
 @pytest.mark.parametrize("resume", [RESUME_LATEST_SENTINEL, "latest", ""])
@@ -841,6 +929,33 @@ def test_find_last_assistant_text(
     history: list[PromptMessageExtended], expected: str | None
 ) -> None:
     assert _find_last_assistant_text(history) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("live", [True, False])
+async def test_windows_ptc_banner_follows_selected_agent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], enabled: bool, live: bool
+) -> None:
+    from fast_agent.cli.runtime import agent_setup
+
+    app = _DummyAgentApp(["default", "selected"])
+    monkeypatch.setattr(app.resolve_agent(), "ptc_enabled", not enabled, raising=False)
+    monkeypatch.setattr(app.resolve_agent("selected"), "ptc_enabled", enabled, raising=False)
+    monkeypatch.setattr(agent_setup, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(agent_setup, "cli_runtime_quiet", lambda request: not live)
+    warnings: list[str] = []
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_warning", warnings.append)
+    request = _make_request(result_file=None, target_agent_name="selected", message=None)
+    with pytest.raises(PromptExitError):
+        await _run_cli_flow(app, request)
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert len(warnings) == int(enabled and live)
+    assert bool(captured.err) == (enabled and not live)
+    if enabled:
+        text = warnings[0] if live else captured.err
+        assert "experimental on Windows" in text and text.count("--no-ptc") == 1
 
 
 @pytest.mark.asyncio
@@ -1166,6 +1281,7 @@ async def test_run_cli_flow_prompt_file_is_one_shot_and_exports_results(
             agent_name: str | None = None,
             session_manager: object | None = None,
             harness_session: object | None = None,
+            **_options: object,
         ) -> None:
             del agent_name, session_manager, harness_session
             self.interactive_calls += 1
@@ -1499,7 +1615,19 @@ async def test_export_result_histories_exits_nonzero_on_write_error(
 
 
 @pytest.mark.asyncio
-async def test_resume_session_interactive_queues_markdown_preview(
+async def test_direct_flow_stops_when_explicit_resume_was_not_restored() -> None:
+    request = _make_request(result_file=None, message=None)
+    request.resume = "gone"
+    app = _DummyAgentApp(["agent"])
+
+    with pytest.raises(AgentConfigError, match="Session not found: 'gone'"):
+        await _run_cli_flow(app, request)
+
+    assert app.interactive_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_resume_session_interactive_queues_status_without_repeating_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _make_request(result_file=None, message=None, prompt_file=None)
@@ -1532,22 +1660,20 @@ async def test_resume_session_interactive_queues_markdown_preview(
     def _capture_markdown_notice(text: str, **kwargs: str | None) -> None:
         markdown_notices.append((text, kwargs))
 
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", plain_notices.append)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", plain_notices.append)
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         _capture_markdown_notice,
     )
 
     await _resume_session_if_requested(app, request)
 
     assert any("Resumed session" in notice for notice in plain_notices)
-    assert markdown_notices
-    assert markdown_notices[0][0] == "## Welcome back\n\n- item"
-    assert markdown_notices[0][1]["title"] == "Last assistant message"
+    assert not markdown_notices
 
 
 @pytest.mark.asyncio
-async def test_resume_session_interactive_queues_git_warning_after_preview(
+async def test_resume_session_interactive_queues_git_warning_last(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     request = _make_request(result_file=None, message=None, prompt_file=None)
@@ -1579,27 +1705,26 @@ async def test_resume_session_interactive_queues_git_warning_after_preview(
     events: list[str] = []
 
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_notice",
+        "fast_agent.ui.startup_notices.queue_startup_notice",
         lambda notice: events.append(str(notice)),
     )
     monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
+        "fast_agent.ui.startup_notices.queue_startup_markdown_notice",
         lambda text, **kwargs: events.append(f"preview:{text}"),
     )
 
     await _resume_session_if_requested(app, request)
 
-    assert events[-2:] == [
-        "preview:last response",
+    assert events[-1:] == [
         "[yellow]Git state changed since session save: commit 746b5a9 -> af77669.[/yellow]",
     ]
 
 
 @pytest.mark.asyncio
 async def test_resume_session_preview_fallback_preserves_loaded_order(
-    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    request = _make_request(result_file=None, message=None, prompt_file=None)
+    request = _make_request(result_file=None, message="continue", prompt_file=None)
     request.resume = "latest"
 
     beta_message = PromptMessageExtended(
@@ -1629,21 +1754,11 @@ async def test_resume_session_preview_fallback_preserves_loaded_order(
         },
         missing_agents=[],
     )
-    markdown_notices: list[tuple[str, dict[str, str | None]]] = []
-
-    def _capture_markdown_notice(text: str, **kwargs: str | None) -> None:
-        markdown_notices.append((text, kwargs))
-
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        _capture_markdown_notice,
-    )
-
     await _resume_session_if_requested(app, request)
-
-    assert markdown_notices
-    assert markdown_notices[0][0] == "beta preview"
+    result = capsys.readouterr()
+    assert "beta preview" in result.err
+    assert "alpha preview" not in result.err
+    assert not result.out
 
 
 @pytest.mark.asyncio
@@ -1673,11 +1788,7 @@ async def test_resume_session_interactive_handles_usage_notices_from_result(
 
     plain_notices: list[str] = []
 
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", plain_notices.append)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        lambda *args, **kwargs: None,
-    )
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", plain_notices.append)
 
     await _resume_session_if_requested(app, request)
 
@@ -1720,22 +1831,9 @@ async def test_resume_session_applies_hydrated_active_agent_to_request(
         active_agent="alpha",
     )
 
-    markdown_notices: list[tuple[str, dict[str, str | None]]] = []
-
-    def _capture_markdown_notice(text: str, **kwargs: str | None) -> None:
-        markdown_notices.append((text, kwargs))
-
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        _capture_markdown_notice,
-    )
-
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda *_args: None)
     await _resume_session_if_requested(app, request)
-
     assert request.target_agent_name == "alpha"
-    assert markdown_notices
-    assert markdown_notices[0][0] == "alpha preview"
 
 
 @pytest.mark.asyncio
@@ -1757,11 +1855,7 @@ async def test_resume_session_prefers_explicit_target_agent_for_fallback_history
         loaded={"beta": Path("history_beta.json")},
         missing_agents=[],
     )
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", lambda *_args: None)
-    monkeypatch.setattr(
-        "fast_agent.ui.enhanced_prompt.queue_startup_markdown_notice",
-        lambda *args, **kwargs: None,
-    )
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda *_args: None)
 
     await _resume_session_if_requested(app, request)
 
@@ -1821,6 +1915,7 @@ async def test_run_cli_flow_interactive_runner_ctrl_c_retries_silently(
             agent_name: str | None = None,
             session_manager: object | None = None,
             harness_session: object | None = None,
+            **_options: object,
         ) -> None:
             del agent_name, session_manager, harness_session
             nonlocal calls
@@ -1875,6 +1970,9 @@ def _make_shell_preflight_fast(policy: str, cwd: str) -> SimpleNamespace:
         pytest.param(
             "warn", "missing-shell-cwd", False, False, "Shell cwd policy (warn):", id="warn-policy"
         ),
+        pytest.param(
+            "ask", "missing-shell-cwd", False, False, "Shell cwd policy (warn):", id="ask-no-tty"
+        ),
         pytest.param("create", "missing-shell-cwd", False, False, None, id="create-policy"),
         pytest.param(
             "create", "not-a-dir", True, True, None, id="create-policy-errors-on-blocking-file"
@@ -1892,7 +1990,8 @@ def test_apply_shell_cwd_policy_preflight_interactive(
     expected_notice: str | None,
 ) -> None:
     notices: list[str] = []
-    monkeypatch.setattr("fast_agent.ui.enhanced_prompt.queue_startup_notice", notices.append)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_warning", notices.append)
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_notice", lambda text: None)
     if create_blocking_file:
         (tmp_path / cwd).write_text("content", encoding="utf-8")
     fast = _make_shell_preflight_fast(policy, cwd)
@@ -1908,6 +2007,7 @@ def test_apply_shell_cwd_policy_preflight_interactive(
         _apply_shell_cwd_policy_preflight(fast, request)
         if expected_notice is not None:
             assert notices and expected_notice in notices[0]
+            assert not (tmp_path / cwd).exists()
         else:
             assert (tmp_path / cwd).is_dir()
 
@@ -2013,29 +2113,27 @@ async def test_live_atif_exports_cached_mcp_and_local_tools_after_server_loss(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("termination", ["success", "error", "cancelled"])
-async def test_live_atif_reconstructs_compaction_and_preserves_transient_results(
+async def test_live_atif_uses_transient_results_not_saved_journal_context(
     tmp_path: Path, termination: str
 ) -> None:
     from fast_agent.cli.runtime.agent_setup import (
         _export_failed_one_shot_atif,
         _export_live_atif_trajectory,
     )
-    from fast_agent.session import SessionManager
-    from tests.unit.fast_agent.history.test_atif_reconstruction import (
-        _checkpoint,
-        _exchange,
-        _message,
-    )
+    from tests.unit.fast_agent.history.test_atif_reconstruction import _exchange, _message
 
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
     session = manager.create_session()
     manager.set_current_session(session)
     agent = ToolAgent(AgentConfig("agent"))
-    archived = [_message(0), *_exchange(1), _message(2)]
-    current = _checkpoint(session.directory, archived)
-    agent.load_message_history(current + _exchange(3))
+    saved = [_message(0), *_exchange(1), _message(2)]
+    agent.load_message_history(saved)
+    await session.save_history(agent, checkpoint=True)
+    agent.load_message_history([_message(2), *_exchange(3)])
     agent.last_turn_messages = [_message(2), *_exchange(3), *_exchange(4)]
     app = SimpleNamespace(_agent=lambda _: agent)
     output = tmp_path / "trajectory.json"
@@ -2054,8 +2152,8 @@ async def test_live_atif_reconstructs_compaction_and_preserves_transient_results
             agent,
             "prompt",
             request,
-            # Larger than the compacted history: slicing at this length loses evidence.
-            history_before=archived * 3,
+            # Slicing the live history at this length would lose the transient results.
+            history_before=saved * 3,
             session_manager=manager,
             harness_session=None,
             error=asyncio.CancelledError() if termination == "cancelled" else RuntimeError("test"),
@@ -2065,12 +2163,12 @@ async def test_live_atif_reconstructs_compaction_and_preserves_transient_results
         call["tool_call_id"]
         for step in _original_steps(payload)
         for call in step.get("tool_calls", [])
-    ] == ["call-1", "call-3", "call-4"]
+    ] == ["call-3", "call-4"]
     assert [
         result["content"]
         for step in _original_steps(payload)
         for result in step.get("observation", {}).get("results", [])
-    ] == ["output 1\n", "output 3\n", "output 4\n"]
+    ] == ["output 3\n", "output 4\n"]
     if termination != "success":
         assert payload["extra"]["termination"]["status"] == termination
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -40,6 +39,7 @@ from fast_agent.ui.apply_patch_preview import (
 from fast_agent.ui.edit_file_preview import build_edit_file_preview, format_edit_file_preview
 from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
 from fast_agent.ui.message_styles import build_code_rule, format_code_tool_pill_label
+from fast_agent.ui.sandbox_display import is_sandbox_call, sandbox_display
 from fast_agent.ui.shell_output_truncation import (
     format_shell_output_line_count,
     truncate_shell_output_lines,
@@ -660,12 +660,14 @@ class ToolDisplay:
         if (
             arguments == "auto"
             and request_count == 1
+            and prepared.code_language is None
             and self._is_generic_tool(tool_name, metadata)
         ):
             console.console.print(self._compact_generic_argument_preview(tool_args))
             return
         show_specialized_body = (
-            metadata.get("variant") in {"code", "shell"}
+            prepared.code_language is not None
+            or metadata.get("variant") in {"code", "shell"}
             or is_apply_patch_tool_name(tool_name)
             or normalize_tool_name(tool_name) == EDIT_FILE_TOOL_NAME
         )
@@ -1008,7 +1010,6 @@ class ToolDisplay:
         is_app_integration_tool: bool,
         structured_content: object,
         app_resource_uri: str | None,
-        show_structured_content: bool = False,
     ) -> None:
         result_policy = self._display.tool_display_settings.results
         collapse_shell_exit = (
@@ -1028,17 +1029,16 @@ class ToolDisplay:
         preview = (
             preview_tool_result(result)
             if result_policy == "auto"
-            and not show_structured_content
             and not is_app_integration_tool
             and post_content is None
             and self._is_generic_tool(tool_name)
-            and normalize_tool_name(tool_name) != "exec_sandbox"
+            and not is_sandbox_call(tool_name)
             else None
         )
         annotations = [preview.status if preview else status, *(bottom_metadata or [])]
         if short_id := format_tool_call_id(tool_call_id):
             annotations.append(f"id: {short_id}")
-        if tool_name and normalize_tool_name(tool_name) == "exec_sandbox":
+        if is_sandbox_call(tool_name):
             line = self._compact_code_rule_line(
                 message_type=MessageType.TOOL_RESULT,
                 name=name,
@@ -1084,11 +1084,6 @@ class ToolDisplay:
             self._render_app_integration_structured_content(
                 structured_content=structured_content,
                 resource_uri=app_resource_uri,
-            )
-        elif show_structured_content and structured_content is not None:
-            self._render_structured_content(
-                structured_content=structured_content,
-                label="■ structured content",
             )
 
     @classmethod
@@ -1435,16 +1430,11 @@ class ToolDisplay:
         structured_content: object = None,
         tool_name: str | None,
         truncate_content: bool,
-        show_structured_content: bool = False,
     ) -> PreparedToolResultContent:
         source_content = content
-        display_content = (
-            content
-            if show_structured_content
-            else self._structured_tool_result_display_content(
-                content=content,
-                structured_content=structured_content,
-            )
+        display_content = self._structured_tool_result_display_content(
+            content=content,
+            structured_content=structured_content,
         )
         display_content = self._compact_managed_process_result(
             display_content,
@@ -1901,18 +1891,7 @@ class ToolDisplay:
         resource_uri: str | None,
     ) -> None:
         resource_label = f"app resource: {resource_uri}" if resource_uri else "app resource"
-        self._render_structured_content(
-            structured_content=structured_content,
-            label=resource_label,
-        )
-
-    def _render_structured_content(
-        self,
-        *,
-        structured_content: object,
-        label: str,
-    ) -> None:
-        label_text = Text(label, style="magenta")
+        label_text = Text(resource_label, style="magenta")
         line = self._display.style.metadata_line(label_text)
         console.console.print(line, markup=self._markup)
         console.console.print()
@@ -1940,7 +1919,6 @@ class ToolDisplay:
         is_app_integration_tool: bool,
         app_resource_uri: str | None,
         show_hook_indicator: bool,
-        show_structured_content: bool,
         post_content: RenderableType | None = None,
     ) -> None:
         config_map = MESSAGE_CONFIGS[MessageType.TOOL_RESULT]
@@ -1977,12 +1955,6 @@ class ToolDisplay:
             )
             return
 
-        if show_structured_content:
-            self._render_structured_content(
-                structured_content=structured_content,
-                label="■ structured content",
-            )
-
         self._render_tool_result_footer(
             highlight_color=config_map["highlight_color"],
             bottom_metadata_items=bottom_metadata_items,
@@ -2002,7 +1974,6 @@ class ToolDisplay:
         source_label: str | None = None,
         server_name: str | None = None,
         show_hook_indicator: bool = False,
-        show_structured_content: bool = False,
     ) -> None:
         """Display a tool result in the console."""
         logger = get_logger(__name__)
@@ -2020,7 +1991,6 @@ class ToolDisplay:
                 structured_content=structured_content,
                 tool_name=tool_name,
                 truncate_content=truncate_content,
-                show_structured_content=show_structured_content,
             )
             display_content = prepared_content.display_content
             source_content = prepared_content.source_content
@@ -2099,7 +2069,6 @@ class ToolDisplay:
                     is_app_integration_tool=(app_integration_details.is_app_integration_tool),
                     structured_content=structured_content,
                     app_resource_uri=app_integration_details.resource_uri,
-                    show_structured_content=show_structured_content,
                 )
                 return
 
@@ -2115,7 +2084,6 @@ class ToolDisplay:
                     is_app_integration_tool=(app_integration_details.is_app_integration_tool),
                     app_resource_uri=app_integration_details.resource_uri,
                     show_hook_indicator=show_hook_indicator,
-                    show_structured_content=show_structured_content,
                     post_content=post_content,
                 )
             else:
@@ -2404,9 +2372,17 @@ class ToolDisplay:
                 "language": language or "text",
             }
 
-        if metadata.get("variant") == "code":
+        sandbox = (
+            sandbox_display(tool_args, metadata) if is_sandbox_call(tool_name, metadata) else None
+        )
+        if sandbox or metadata.get("variant") == "code":
+            if sandbox:
+                metadata = {"language": "python"}
+                tool_args = {"code": sandbox.code}
             resolved_language = str(metadata.get("language") or "text")
             content, footer_items = self._build_code_tool_call_syntax(tool_args, metadata)
+            if sandbox and sandbox.rows:
+                content = Group(content, Text("\n".join(sandbox.rows), style="dim"))
             return PreparedToolCallDisplay(
                 content=content,
                 right_info=right_info,
@@ -2613,35 +2589,24 @@ class ToolDisplay:
         if not self._display.show_tools_enabled:
             return
 
-        try:
-            if "prompt_toolkit.application.current" not in sys.modules:
-                raise RuntimeError("prompt_toolkit not active")
-            from prompt_toolkit.application.current import get_app
+        if agent_name:
+            left = (
+                "[magenta]▎[/magenta][dim magenta]▶[/dim magenta] "
+                f"[magenta]{escape_markup(agent_name)}[/magenta]"
+            )
+        else:
+            left = "[magenta]▎[/magenta][dim magenta]▶[/dim magenta]"
 
-            app = get_app()
-            from fast_agent.ui import notification_tracker
+        right = f"[dim]{escape_markup(updated_server)}[/dim]"
+        self._display._create_combined_separator_status(left, right)
 
-            notification_tracker.add_tool_update(updated_server)
-            app.invalidate()
-        except Exception:
-            if agent_name:
-                left = (
-                    "[magenta]▎[/magenta][dim magenta]▶[/dim magenta] "
-                    f"[magenta]{escape_markup(agent_name)}[/magenta]"
-                )
-            else:
-                left = "[magenta]▎[/magenta][dim magenta]▶[/dim magenta]"
+        message = f"Updating tools for server {escape_markup(updated_server)}"
+        console.console.print(message, style="dim", markup=self._markup)
 
-            right = f"[dim]{escape_markup(updated_server)}[/dim]"
-            self._display._create_combined_separator_status(left, right)
-
-            message = f"Updating tools for server {escape_markup(updated_server)}"
-            console.console.print(message, style="dim", markup=self._markup)
-
-            console.console.print()
-            line = self._display.style.tool_update_line()
-            console.console.print(line, markup=self._markup)
-            console.console.print()
+        console.console.print()
+        line = self._display.style.tool_update_line()
+        console.console.print(line, markup=self._markup)
+        console.console.print()
 
     @staticmethod
     def _has_app_integration_signal(config: "AppServerConfig", resources: list[Any]) -> bool:

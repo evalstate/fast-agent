@@ -74,6 +74,7 @@ from fast_agent.constants import (
 from fast_agent.core.exceptions import ProviderKeyError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
+from fast_agent.history.tool_activities import is_server_tool_trace_payload
 from fast_agent.interfaces import ModelDumpable, ModelT
 from fast_agent.llm.compaction_support import (
     in_request_compaction_trigger,
@@ -94,12 +95,16 @@ from fast_agent.llm.provider.anthropic.web_tools import (
     build_web_tool_params,
     dedupe_preserve_order,
     extract_citation_payloads,
-    is_server_tool_trace_payload,
     resolve_web_tools,
     serialize_anthropic_block_payload,
-    web_tool_progress_label,
 )
 from fast_agent.llm.provider.error_utils import build_stream_failure_response
+from fast_agent.llm.provider.ptc_arguments import (
+    LiteralToolMatch,
+    is_literal_call,
+    literal_tool_match,
+    parse_literal_arguments,
+)
 from fast_agent.llm.provider.request_images import (
     ImageBudget,
     ImageFitReport,
@@ -137,7 +142,7 @@ from fast_agent.mcp.provider_management import (
     ProviderManagedToolState,
     build_anthropic_provider_managed_mcp_payload,
 )
-from fast_agent.tool_activity_presentation import build_tool_activity_presentation
+from fast_agent.tool_activity_presentation import hosted_tool_outcome, tool_event_payload
 from fast_agent.types import PromptMessageExtended
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.reasoning_chunk_join import ReasoningTextAccumulator
@@ -159,6 +164,7 @@ _ADAPTIVE_ONLY_MODELS = {
 STRUCTURED_OUTPUT_TOOL_NAME = "return_structured_output"
 STRUCTURED_OUTPUT_BETA = "structured-outputs-2025-11-13"
 _SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed"
+_PAUSE_REASONS = ("pause", "pause_turn")
 INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
 TASK_BUDGETS_BETA = "task-budgets-2026-03-13"
 THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
@@ -257,10 +263,11 @@ class _AnthropicProviderPayloads:
 
 @dataclass(slots=True)
 class _AnthropicStreamState:
+    literal_tool: LiteralToolMatch | None = None
     estimated_tokens: int = 0
     tool_tracker: ToolCallTracker = field(default_factory=ToolCallTracker)
     tool_input_buffers: dict[str, _AnthropicToolInputBuffer] = field(default_factory=dict)
-    provider_tool_names: dict[str, tuple[str, str | None]] = field(default_factory=dict)
+    pending_server_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
     thinking_segments: ReasoningTextAccumulator = field(default_factory=ReasoningTextAccumulator)
     streamed_text_segments: list[str] = field(default_factory=list)
     thinking_indices: set[int] = field(default_factory=set)
@@ -307,21 +314,20 @@ def _mcp_tool_result_preview_chunk(result_content: object) -> str:
     return preview_chunk or "…"
 
 
-def _provider_tool_display_name(
-    *,
-    tool_name: str,
-    server_name: str | None = None,
-    phase: Literal["call", "result"] = "call",
-) -> str:
-    if server_name is None:
-        return web_tool_progress_label(tool_name)
-    combined_name = f"{server_name}/{tool_name}" if server_name else tool_name
-    return build_tool_activity_presentation(
-        tool_name=combined_name,
-        phase="result" if phase == "result" else "call",
+def _server_tool_payload(
+    *, tool_name: str, server_name: str | None, tool_use_id: str, index: int
+) -> dict[str, Any]:
+    label = None
+    if not server_name and tool_name != "web_search":
+        label = "Fetching URL" if tool_name == "web_fetch" else f"Running {tool_name}"
+    return tool_event_payload(
+        tool_name=tool_name,
+        tool_use_id=tool_use_id,
         server_name=server_name,
-        remote=bool(server_name),
-    ).display_name
+        index=index,
+        display_name=label,
+        provider_hosted=True,
+    )
 
 
 def _is_beta_text_block_validation_error(error: Exception) -> bool:
@@ -1489,36 +1495,22 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         name = content_block.name
         server_name = content_block.server_name if is_mcp else None
         if is_mcp:
-            state.provider_tool_names[content_block.id] = (name, server_name)
             name = f"{server_name}/{name}"
 
         tool_state = state.tool_tracker.register(
             tool_use_id=content_block.id, name=name, index=event.index, kind="server_tool"
         )
-        if is_mcp:
-            family = "remote_tool"
-            progress_label = _provider_tool_display_name(
-                tool_name=content_block.name, server_name=server_name
-            )
-        else:
-            name = tool_state.name
-            family = build_tool_activity_presentation(tool_name=name, phase="call").family
-            progress_label = _provider_tool_display_name(tool_name=name)
-        self._notify_tool_stream_listeners(
-            "start",
-            {
-                "tool_name": name,
-                **({"server_name": server_name} if is_mcp else {}),
-                "presentation_family": family,
-                "preserve_details": is_mcp,
-                "tool_display_name": progress_label,
-                "chunk": _tool_input_preview(
-                    content_block.input if is_mcp else content_block.input or None
-                ),
-                "tool_use_id": tool_state.tool_use_id,
-                "index": event.index,
-            },
+        payload = _server_tool_payload(
+            tool_name=tool_state.name,
+            server_name=server_name,
+            tool_use_id=tool_state.tool_use_id,
+            index=event.index,
         )
+        state.pending_server_tools[tool_state.tool_use_id] = payload
+        preview = _tool_input_preview(
+            content_block.input if is_mcp else content_block.input or None
+        )
+        self._notify_tool_stream_listeners("start", {**payload, "chunk": preview})
         self.logger.info(
             "Anthropic MCP tool started" if is_mcp else "Anthropic server tool started",
             data={
@@ -1528,52 +1520,58 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 "tool_name": name,
                 "tool_use_id": tool_state.tool_use_id,
                 "tool_event": "start",
-                "details": progress_label,
+                "details": payload["tool_display_name"],
             },
         )
 
-    def _handle_mcp_tool_result_start(
-        self,
-        content_block: BetaMCPToolResultBlock,
-        event: BetaRawContentBlockStartEvent,
-        state: _AnthropicStreamState,
+    def _finish_server_tool(self, payload: dict[str, Any], model: str, status: str | None) -> None:
+        if status in ("failed", "cancelled"):
+            payload = {**payload, "status": status}
+        self._notify_tool_stream_listeners("stop", payload)
+        self.logger.info(
+            "Anthropic server tool finished",
+            data={
+                "progress_action": ProgressAction.CALLING_TOOL,
+                "agent_name": self.name,
+                "model": model,
+                "tool_name": payload["tool_name"],
+                "tool_use_id": payload["tool_use_id"],
+                "tool_event": "stop",
+                "tool_terminal": True,
+                "details": payload["tool_display_name"],
+            },
+        )
+
+    def _handle_server_tool_result(
+        self, event: BetaRawContentBlockStartEvent, model: str, state: _AnthropicStreamState
     ) -> None:
-        raw_tool_name, server_name = state.provider_tool_names.get(
-            content_block.tool_use_id,
-            ("mcp_tool", None),
-        )
-        combined_name = f"{server_name}/{raw_tool_name}" if server_name else raw_tool_name
-        display_name = _provider_tool_display_name(
-            tool_name=raw_tool_name,
-            server_name=server_name,
-            phase="result",
-        )
-        result_tool_use_id = f"{content_block.tool_use_id}:result"
-        self._notify_tool_stream_listeners(
-            "replace",
+        block = event.content_block
+        tool_use_id = getattr(block, "tool_use_id", None)
+        if not tool_use_id:
+            return
+        payload = state.pending_server_tools.pop(tool_use_id, None)
+        if payload is None:
+            return
+        outcome = hosted_tool_outcome(
             {
-                "tool_name": combined_name,
-                "server_name": server_name,
-                "presentation_family": "remote_tool",
-                "preserve_details": True,
-                "tool_display_name": display_name,
-                "tool_use_id": result_tool_use_id,
-                "index": event.index,
-                "chunk": _mcp_tool_result_preview_chunk(content_block.content),
-            },
+                "is_error": getattr(block, "is_error", False),
+                "content": getattr(block, "content", None),
+            }
         )
-        self._notify_tool_stream_listeners(
-            "stop",
-            {
-                "tool_name": combined_name,
-                **({"server_name": server_name} if server_name else {}),
-                "presentation_family": "remote_tool",
-                "preserve_details": True,
-                "tool_display_name": display_name,
-                "tool_use_id": result_tool_use_id,
-                "index": event.index,
-            },
-        )
+        self._finish_server_tool(payload, model, outcome)
+        if isinstance(block, BetaMCPToolResultBlock):
+            preview = tool_event_payload(
+                tool_name=payload["tool_name"],
+                tool_use_id=f"{tool_use_id}:result",
+                server_name=payload.get("server_name"),
+                family="remote_tool",
+                phase="result",
+                index=event.index,
+            )
+            self._notify_tool_stream_listeners(
+                "replace", {**preview, "chunk": _mcp_tool_result_preview_chunk(block.content)}
+            )
+            self._notify_tool_stream_listeners("stop", preview)
 
     def _handle_anthropic_content_block_start(
         self,
@@ -1599,8 +1597,8 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             self._start_client_tool_stream(content_block, event, model, state)
         elif isinstance(content_block, (BetaServerToolUseBlock, BetaMCPToolUseBlock)):
             self._start_provider_tool_stream(content_block, event, model, state)
-        elif isinstance(content_block, BetaMCPToolResultBlock):
-            self._handle_mcp_tool_result_start(content_block, event, state)
+        elif content_block.type.endswith("_tool_result"):
+            self._handle_server_tool_result(event, model, state)
 
     def _handle_thinking_delta(
         self,
@@ -1627,7 +1625,6 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             tool_state.tool_use_id,
             _AnthropicToolInputBuffer(),
         ).append(chunk)
-        preview = chunk if len(chunk) <= 80 else chunk[:77] + "..."
         self._notify_tool_stream_listeners(
             "delta",
             {
@@ -1637,6 +1634,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 "chunk": chunk,
             },
         )
+        if is_literal_call(tool_state.name, state.literal_tool):
+            return
+        preview = chunk if len(chunk) <= 80 else chunk[:77] + "..."
         self.logger.debug(
             "Streaming tool input delta",
             data={
@@ -1693,10 +1693,12 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if tool_state is None:
             return
 
-        preview_raw = state.tool_input_buffers.get(
-            tool_state.tool_use_id, _AnthropicToolInputBuffer()
-        ).joined()
-        if preview_raw:
+        buffer = state.tool_input_buffers.get(tool_state.tool_use_id)
+        if (
+            buffer
+            and not is_literal_call(tool_state.name, state.literal_tool)
+            and (preview_raw := buffer.joined())
+        ):
             preview = preview_raw if len(preview_raw) <= 120 else preview_raw[:117] + "..."
             self.logger.debug(
                 "Completed tool input stream",
@@ -1727,101 +1729,6 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             },
         )
 
-    def _server_tool_stop_details(
-        self,
-        event: BetaRawContentBlockStopEvent,
-        default_tool_name: str,
-    ) -> tuple[str, str | None, Any | None]:
-        content_block = getattr(event, "content_block", None)
-        server_name: str | None = None
-        tool_name = default_tool_name
-        raw_input: Any | None = None
-        content_block_type = (
-            content_block.get("type")
-            if isinstance(content_block, Mapping)
-            else getattr(content_block, "type", None)
-        )
-
-        if content_block_type == "mcp_tool_use":
-            raw_server_name = (
-                content_block.get("server_name")
-                if isinstance(content_block, Mapping)
-                else getattr(content_block, "server_name", None)
-            )
-            raw_tool_name = (
-                content_block.get("name")
-                if isinstance(content_block, Mapping)
-                else getattr(content_block, "name", None)
-            )
-            raw_input = (
-                content_block.get("input")
-                if isinstance(content_block, Mapping)
-                else getattr(content_block, "input", None)
-            )
-            if isinstance(raw_server_name, str) and isinstance(raw_tool_name, str):
-                server_name = raw_server_name
-                tool_name = f"{raw_server_name}/{raw_tool_name}"
-        elif isinstance(content_block, BetaServerToolUseBlock):
-            tool_name = content_block.name
-
-        return tool_name, server_name, raw_input
-
-    def _stop_server_tool_stream(
-        self,
-        event: BetaRawContentBlockStopEvent,
-        model: str,
-        state: _AnthropicStreamState,
-    ) -> None:
-        tool_state = state.tool_tracker.close(index=event.index)
-        if tool_state is None:
-            return
-
-        tool_name, server_name, raw_input = self._server_tool_stop_details(event, tool_state.name)
-        if raw_input is not None:
-            self._notify_tool_stream_listeners(
-                "replace",
-                {
-                    "tool_name": tool_name,
-                    "server_name": server_name,
-                    "presentation_family": "remote_tool",
-                    "preserve_details": True,
-                    "tool_use_id": tool_state.tool_use_id,
-                    "index": event.index,
-                    "chunk": _tool_input_preview(raw_input),
-                },
-            )
-
-        presentation = build_tool_activity_presentation(tool_name=tool_name, phase="call")
-        progress_label = _provider_tool_display_name(
-            tool_name=tool_name.split("/", 1)[-1],
-            server_name=server_name,
-        )
-        self._notify_tool_stream_listeners(
-            "stop",
-            {
-                "tool_name": tool_name,
-                **({"server_name": server_name} if server_name else {}),
-                "presentation_family": "remote_tool" if server_name else presentation.family,
-                "preserve_details": bool(server_name),
-                "tool_display_name": progress_label,
-                "tool_use_id": tool_state.tool_use_id,
-                "index": event.index,
-            },
-        )
-        self.logger.info(
-            "Anthropic server tool completed",
-            data={
-                "progress_action": ProgressAction.CALLING_TOOL,
-                "agent_name": self.name,
-                "model": model,
-                "tool_name": tool_name,
-                "tool_use_id": tool_state.tool_use_id,
-                "tool_event": "stop",
-                "tool_terminal": True,
-                "details": progress_label,
-            },
-        )
-
     def _handle_anthropic_content_block_stop(
         self,
         event: BetaRawContentBlockStopEvent,
@@ -1837,8 +1744,21 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             return
         if tool_state.kind == "tool":
             self._stop_client_tool_stream(event, model, state)
-        elif tool_state.kind == "server_tool":
-            self._stop_server_tool_stream(event, model, state)
+        else:
+            # This closes the input block. The result arrives in a separate block by ID.
+            state.tool_tracker.close(index=event.index)
+            payload = state.pending_server_tools[tool_state.tool_use_id]
+            if payload.get("server_name"):
+                block = getattr(event, "content_block", None)
+                value = (
+                    block.get("input")
+                    if isinstance(block, Mapping)
+                    else getattr(block, "input", None)
+                )
+                if value is not None:
+                    self._notify_tool_stream_listeners(
+                        "replace", {**payload, "chunk": _tool_input_preview(value)}
+                    )
 
     def _handle_anthropic_message_delta(
         self,
@@ -1950,10 +1870,12 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         stream: _AnthropicMessageStream,
         model: str,
         capture_filename: Path | None = None,
+        *,
+        literal_tool: LiteralToolMatch | None = None,
     ) -> tuple[BetaMessage, list[str], list[str]]:
         """Process the streaming response and display real-time token usage."""
-        # Track estimated output tokens by counting text chunks
-        state = _AnthropicStreamState()
+        state = _AnthropicStreamState(literal_tool=literal_tool)
+        pending_status: str | None = "failed"
         message_started = False
         snapshot: BetaMessage | None = None
 
@@ -1991,19 +1913,43 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             self._raise_for_incomplete_anthropic_thinking(model, state)
             message = await self._final_anthropic_stream_message(stream, model, state)
             self._raise_for_unfinished_anthropic_message(model, message)
+            # SDK snapshots may tolerate partial JSON or collapse duplicate members.
+            if literal_tool:
+                for block in message.content:
+                    if isinstance(block, BetaToolUseBlock) and is_literal_call(
+                        block.name, literal_tool
+                    ):
+                        buffer = state.tool_input_buffers.get(block.id)
+                        if buffer and buffer.chunks:
+                            block.input = parse_literal_arguments(buffer.joined())
             if message.usage:
                 logger.info(
                     f"Streaming complete - Model: {model}, Input tokens: {message.usage.input_tokens}, Output tokens: {message.usage.output_tokens}"
                 )
 
+            # A pause ends this prompt. Only normal completion can imply success
+            # for a hosted call without a separate result block.
+            pending_status = "cancelled" if message.stop_reason in _PAUSE_REASONS else None
             return message, state.thinking_segments.parts(), state.streamed_text_segments
+        except asyncio.CancelledError:
+            pending_status = "cancelled"
+            raise
         except APIError as error:
             if not is_tls_verification_error(error):
-                logger.error("Streaming APIError during Anthropic completion", exc_info=error)
+                logger.error(
+                    "Streaming APIError during Anthropic completion",
+                    data={
+                        "error_type": type(error).__name__,
+                        "status": getattr(error, "status_code", None),
+                    },
+                )
             raise
         except Exception as error:
             logger.error("Unexpected error during Anthropic stream processing", exc_info=error)
             raise
+        finally:
+            for payload in state.pending_server_tools.values():
+                self._finish_server_tool(payload, model, pending_status)
 
     def _handle_retry_failure(self, error: Exception) -> PromptMessageExtended | None:
         """Return the legacy error-channel response when retries are exhausted."""
@@ -2421,6 +2367,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         model: str,
         capture_filename: Path | None,
         timeout_seconds: float | None,
+        literal_tool: LiteralToolMatch | None = None,
     ) -> tuple[BetaMessage, list[str], list[str]]:
         response: BetaMessage | None = None
         timed_stream: _IdleTimeoutAsyncStream[Any] | None = None
@@ -2461,10 +2408,18 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     response,
                     thinking_segments,
                     streamed_text_segments,
-                ) = await self._process_stream(stream, model, capture_filename)
+                ) = await self._process_stream(
+                    stream, model, capture_filename, literal_tool=literal_tool
+                )
         except Exception as error:
             if isinstance(error, APIError) and not is_tls_verification_error(error):
-                logger.error("Streaming APIError during Anthropic completion", exc_info=error)
+                logger.error(
+                    "Streaming APIError during Anthropic completion",
+                    data={
+                        "error_type": type(error).__name__,
+                        "status": getattr(error, "status_code", None),
+                    },
+                )
             self._record_stream_outcome(
                 timed_stream.timing if timed_stream is not None else None,
                 error=error,
@@ -2547,7 +2502,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 return _AnthropicStopResult(LlmStopReason.MAX_TOKENS)
             case "refusal":
                 return _AnthropicStopResult(LlmStopReason.SAFETY)
-            case "pause" | "pause_turn":
+            case reason if reason in _PAUSE_REASONS:
                 return _AnthropicStopResult(LlmStopReason.PAUSE)
             case "compaction":
                 # Paused after server-side compaction; the turn continues from the block.
@@ -3176,13 +3131,16 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         capture_filename = _stream_capture_filename(self.chat_turn())
         _save_stream_request(capture_filename, arguments)
         self._record_image_fit(request.image_report, wire_format="messages")
+        execute_stream = self._execute_anthropic_stream
+        if literal_tool := literal_tool_match(tools):
+            execute_stream = partial(execute_stream, literal_tool=literal_tool)
 
         try:
             (
                 response,
                 thinking_segments,
                 streamed_text_segments,
-            ) = await self._execute_anthropic_stream(
+            ) = await execute_stream(
                 anthropic=request.client,
                 arguments=arguments,
                 model=model,
@@ -3229,7 +3187,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 response,
                 thinking_segments,
                 streamed_text_segments,
-            ) = await self._execute_anthropic_stream(
+            ) = await execute_stream(
                 anthropic=request.client,
                 arguments=arguments,
                 model=model,

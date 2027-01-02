@@ -159,6 +159,7 @@ class LocalShellExecutor:
         self._config = config
         self._default_env = dict(default_env or {})
         self._temporary_artifact_directory: Path | None = None
+        self._recover_process_cwd = True
 
     @property
     def timeout_seconds(self) -> float:
@@ -184,6 +185,11 @@ class LocalShellExecutor:
         self._working_directory = self.resolve_working_directory(
             working_directory if working_directory is not None else Path.cwd()
         )
+
+    def bind_session_working_directory(self, cwd: Path) -> None:
+        """Bind a local ACP executor without allowing it to change the process cwd."""
+        self.set_working_directory(cwd)
+        self._recover_process_cwd = False
 
     def _recover_deleted_process_cwd(self, working_directory: Path) -> None:
         try:
@@ -459,7 +465,8 @@ class LocalShellExecutor:
             raise
         finally:
             await self._cancel_task_if_running(watchdog_task)
-            self._recover_deleted_process_cwd(plan.working_dir)
+            if self._recover_process_cwd:
+                self._recover_deleted_process_cwd(plan.working_dir)
         try:
             drain_timed_out = await self._drain_output_tasks(
                 output_tasks,
@@ -792,6 +799,17 @@ class LocalShellExecutor:
 
 class LocalEnvironment(LocalShellExecutor):
     """Local shell environment with filesystem operations rooted at its cwd."""
+
+    def fork(self) -> LocalEnvironment:
+        """Keep local environment configuration, but not its mutable runtime state."""
+        return LocalEnvironment(
+            logger=self._logger,
+            timeout_seconds=self._timeout_seconds,
+            warning_interval_seconds=self._warning_interval_seconds,
+            working_directory=self.working_directory(),
+            config=self._config,
+            default_env=self._default_env,
+        )
 
     def resolve_path(self, path: str) -> str:
         return str(self._resolve_filesystem_path(path))

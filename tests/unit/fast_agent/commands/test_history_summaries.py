@@ -176,6 +176,54 @@ def test_build_history_turn_report_counts_provider_mcp_tools() -> None:
     assert report.total_tool_errors == 0
 
 
+def test_hosted_outcomes_agree_across_history_counts_and_detail() -> None:
+    from fast_agent.acp.command_io import render_history_turn_text
+    from fast_agent.commands.history_summaries import build_history_overview
+    from fast_agent.constants import ANTHROPIC_SERVER_TOOLS_CHANNEL
+    from fast_agent.ui.live.history_formatters import format_history_turn_markdown
+
+    hosted = [
+        {"type": "server_tool_use", "name": "web_search", "id": "a", "status": "failed"},
+        {
+            "type": "server_tool_use",
+            "provider_tool_type": "x_search_call",
+            "name": "x_search",
+            "id": "b",
+            "status": "completed",
+        },
+        {"type": "mcp_tool_use", "name": "lookup", "id": "c"},
+        {"type": "mcp_tool_result", "tool_use_id": "c", "isError": True},
+        {"type": "server_tool_use", "name": "web_fetch", "id": "d"},
+        {"type": "server_tool_use", "name": "code_execution", "id": "e"},
+        {
+            "type": "code_execution_tool_result",
+            "tool_use_id": "e",
+            "content": {"type": "code_execution_tool_result_error"},
+        },
+    ]
+    blocks = [TextContent(type="text", text=json.dumps(hosted))]
+    messages = [
+        PromptMessageExtended(role="user", content=[TextContent(type="text", text="Check")]),
+        PromptMessageExtended(
+            role="assistant",
+            channels={
+                ANTHROPIC_ASSISTANT_RAW_CONTENT: blocks,
+                ANTHROPIC_SERVER_TOOLS_CHANNEL: blocks,
+            },
+        ),
+    ]
+    overview = build_history_overview(messages)
+    report = build_history_turn_report(messages)
+    assert (overview.tool_calls, overview.tool_errors, overview.tool_successes) == (5, 3, 1)
+    assert (report.total_tool_calls, report.total_tool_errors) == (5, 3)
+    acp = render_history_turn_text("agent", messages)
+    live, _ = format_history_turn_markdown(messages)
+    assert "x_search (completed)" in acp and "`x_search`** — ✓ ok" in live
+    assert "web_fetch (pending)" in acp and "`web_fetch`** — pending" in live
+    for name in ("web_search", "lookup", "code_execution"):
+        assert f"{name} (failed)" in acp and f"`{name}`** — ✗ failed" in live
+
+
 def _measured_response(
     output_tokens: int | None,
     duration_ms: float | None,

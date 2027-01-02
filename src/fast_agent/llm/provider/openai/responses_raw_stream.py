@@ -27,21 +27,17 @@ class RawResponsesStream:
     """
 
     def __init__(self, raw_stream: Any) -> None:
-        self._raw_stream = raw_stream
-        self._iterator = self._iterate()
+        self._iterator = aiter(raw_stream)
         self._final_response: Any | None = None
 
     def __aiter__(self) -> RawResponsesStream:
         return self
 
     async def __anext__(self) -> Any:
-        return await self._iterator.__anext__()
-
-    async def _iterate(self):
-        async for event in self._raw_stream:
-            if is_responses_terminal_event(getattr(event, "type", None)):
-                self._final_response = getattr(event, "response", None) or self._final_response
-            yield event
+        event = await anext(self._iterator)
+        if is_responses_terminal_event(getattr(event, "type", None)):
+            self._final_response = getattr(event, "response", None) or self._final_response
+        return event
 
     async def get_final_response(self) -> Any:
         if self._final_response is not None:
@@ -53,11 +49,6 @@ class RawResponsesStream:
         if self._final_response is None:
             raise RuntimeError("Streaming completed without a final response payload.")
         return self._final_response
-
-    async def close(self) -> None:
-        response = getattr(self._raw_stream, "response", None)
-        if response is not None:
-            await response.aclose()
 
 
 @asynccontextmanager
@@ -73,8 +64,5 @@ async def open_raw_responses_stream(
         timeout_seconds=timeout_seconds,
         timeout_message=f"{label} stream did not start within {timeout_seconds} seconds.",
     )
-    wrapped_stream = RawResponsesStream(raw_stream)
-    try:
-        yield wrapped_stream
-    finally:
-        await wrapped_stream.close()
+    async with raw_stream as stream:
+        yield RawResponsesStream(stream)

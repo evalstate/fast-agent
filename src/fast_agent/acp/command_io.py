@@ -8,15 +8,14 @@ from typing import TYPE_CHECKING
 from fast_agent.commands.context import (
     NonInteractiveCommandIOBase,
 )
-from fast_agent.commands.history_summaries import HistoryOverview, build_history_overview
+from fast_agent.commands.history_summaries import (
+    HistoryOverview,
+    build_history_overview,
+    history_message_text,
+    history_tool_steps,
+)
 from fast_agent.commands.results import CommandMessage
 from fast_agent.commands.status_summaries import SystemPromptSummary
-from fast_agent.mcp.background_wake import (
-    is_mcp_wake_message,
-    mcp_wake_heading,
-    mcp_wake_summary_text,
-)
-from fast_agent.ptc.context_blocks import user_authored_text
 
 if TYPE_CHECKING:
     from fast_agent.llm.usage_tracking import UsageAccumulator
@@ -37,17 +36,12 @@ def render_history_turn_text(
             heading = f"{heading}/{total_turns}"
 
     lines = [heading, "", f"Agent: {agent_name}", ""]
-    for message in turn:
-        role = str(message.role)
-        text = user_authored_text(message.content)
-        if not text and is_mcp_wake_message(message):
-            body = mcp_wake_summary_text(message).strip() or message.first_text()
-            wake_heading = mcp_wake_heading(message)
-            text = (
-                f"{wake_heading}: {body}" if wake_heading and body else (body or wake_heading or "")
-            )
-
-        lines.append(f"- {role}: {' '.join(text.split()) if text else '<no text>'}")
+    for message, steps in zip(turn, history_tool_steps(turn), strict=True):
+        for step in steps:
+            lines.append(f"- {step.call.type_label}: {step.call.tool_name} ({step.status})")
+        text = " ".join(history_message_text(message).split())
+        if text or not (steps or message.tool_results):
+            lines.append(f"- {message.role}: {text or '<no text>'}")
 
     return "\n".join(lines)
 

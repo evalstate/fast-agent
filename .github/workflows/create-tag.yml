@@ -18,24 +18,16 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v7
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v10.3.3
-        with:
-          enable-cache: true
-
       - name: "Set up Python"
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install toml
-
       - name: Extract version from pyproject.toml
         id: get_version
         run: |
-          version=$(python -c "import toml; print(toml.load('pyproject.toml')['project']['version'])")
-          echo "version=$version" >> $GITHUB_OUTPUT
+          version=$(python -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["project"]["version"])' < pyproject.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Create Git tag if not exists
         run: |

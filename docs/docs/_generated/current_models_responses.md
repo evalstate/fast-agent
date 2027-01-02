@@ -1,6 +1,6 @@
 | Model string or alias | Resolves to / equivalent | Notes |
 | --- | --- | --- |
-| `gpt-6.3-astra` | `responses.gpt-6.3-astra?reasoning=medium` | — |
+| `gpt-6.3-astra` | `responses.gpt-6.3-astra?reasoning=medium` | Optional Persistent beta: 24h deadline, metered OpenAI API usage. |
 | `gpt-6.2-sol` | `responses.gpt-6.2-sol?reasoning=medium` | — |
 | `gpt-6.1-terra` | `responses.gpt-6.1-terra?reasoning=medium` | Fast |
 | `gpt-6-luna` | `responses.gpt-6-luna?reasoning=medium` | Fast |

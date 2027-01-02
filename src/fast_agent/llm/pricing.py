@@ -703,7 +703,12 @@ def price_turn_usage(attempt: TurnUsage, *, catalog: PricingCatalog | None = Non
     catalog, then an upstream-reported zero (free). Anything else is unpriced.
     """
     if attempt.cost_usd is not None and attempt.cost_usd > 0:
-        return PricedAttempt(attempt.cost_usd, "priced", pricing_version=PROVIDER_PRICING_VERSION)
+        return PricedAttempt(
+            attempt.cost_usd,
+            "priced",
+            is_approx=attempt.cost_is_approx,
+            pricing_version=PROVIDER_PRICING_VERSION,
+        )
     provider = provider_name(attempt)
     if provider in LOCAL_PROVIDERS:
         return _FREE
@@ -718,17 +723,25 @@ def price_turn_usage(attempt: TurnUsage, *, catalog: PricingCatalog | None = Non
     return PricedAttempt(
         cost,
         "priced",
-        is_approx=provider in SUBSCRIPTION_PROVIDERS,
+        is_approx=attempt.cost_is_approx or provider in SUBSCRIPTION_PROVIDERS,
         pricing_version=catalog.catalog_version,
     )
 
 
-def aggregate_priced(priced: Iterable[PricedAttempt]) -> PricedRollup:
-    """Roll up already-priced attempts."""
+def aggregate_priced(priced: Iterable[PricedAttempt | PricedRollup]) -> PricedRollup:
+    """Roll up disjoint attempts or subtotals, preserving unknown and free calls."""
     total = 0.0
     priced_calls = unpriced_calls = paid_calls = 0
     is_approx = False
     for item in priced:
+        if isinstance(item, PricedRollup):
+            priced_calls += item.priced_calls
+            unpriced_calls += item.unpriced_calls
+            total += item.cost_usd or 0.0
+            if item.status in ("priced", "partial"):
+                paid_calls += 1
+                is_approx |= item.is_approx
+            continue
         if item.cost_usd is None:
             unpriced_calls += 1
             continue

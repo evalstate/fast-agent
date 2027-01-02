@@ -8,7 +8,7 @@ social:
 
 # Plugins
 
-Plugins package reusable slash commands such as `/find`, `/peek`, or
+Plugins package reusable slash commands such as `/html-summary`, `/peek`, or
 `/edit-last`, post-user-turn displays, or both. They install into the active
 project or global fast-agent home under `plugins/` and are enabled by name from
 that scope's configuration file.
@@ -16,7 +16,7 @@ that scope's configuration file.
 ```yaml
 plugins:
   enabled:
-    - agent-finder
+    - session-html
     - edit-assistant
 ```
 
@@ -24,17 +24,17 @@ Install a plugin from the configured plugin registry (installs globally by
 default; pass `--project` to install only in the active project):
 
 ```bash
-fast-agent plugins add agent-finder
-fast-agent plugins add agent-finder --project
+fast-agent plugins add session-html
+fast-agent plugins add session-html --project
 ```
 
 From an interactive fast-agent session, `/plugins add` makes the scope
 explicit. If you omit it, fast-agent prompts with **global** as the default:
 
 ```text
-/plugins add agent-finder
-/plugins add agent-finder --global
-/plugins add agent-finder --project
+/plugins add session-html
+/plugins add session-html --global
+/plugins add session-html --project
 ```
 
 Global plugins are available across projects. Project plugins are available
@@ -56,7 +56,7 @@ Manage installed plugins:
 fast-agent plugins list
 fast-agent plugins update
 fast-agent plugins update --check
-fast-agent plugins remove agent-finder
+fast-agent plugins remove session-html
 ```
 
 `fast-agent plugins list` shows each installed plugin, the slash commands it
@@ -65,7 +65,7 @@ adds, and any configured key bindings from the plugin manifest.
 Use `--registry` to point at a local or remote marketplace:
 
 ```bash
-fast-agent plugins --registry ./marketplace.json add agent-finder
+fast-agent plugins --registry ./marketplace.json add session-html
 ```
 
 Plugin registries are used for direct plugin installs and updates. Card-pack
@@ -98,7 +98,7 @@ they use `~/.fast-agent`. The plugin is enabled in that directory's
 `fast-agent.yaml`:
 
 ```bash
-FAST_AGENT_HOME=~/.fast-agent fast-agent plugins add agent-finder
+FAST_AGENT_HOME=~/.fast-agent fast-agent plugins add session-html
 ```
 
 When `FAST_AGENT_HOME` is set, plugin names from
@@ -107,7 +107,7 @@ including when you run with `--home <dir>`. If `FAST_AGENT_HOME` is not set,
 `~/.fast-agent/fast-agent.yaml` is used as the global plugin layer when it
 exists.
 
-The global file contributes `plugins` and [on-demand MCP servers](../mcp/client-servers.md#global-shortcuts-for-connect).
+The global file contributes `plugins` and [MCP shortcuts](../mcp/client-servers.md#global-shortcuts-for-connect).
 Other settings come from the active config. Global plugins are loaded from the global
 `plugins/` directory, while project plugins are loaded from the active
 environment's `plugins/` directory. This allows a central set of slash commands
@@ -128,13 +128,11 @@ Plugin-specific configuration can be stored under `plugins.config`:
 ```yaml
 plugins:
   enabled:
-    - agent-finder
+    - usage-tracker
   config:
-    agent-finder:
-      urls:
-        - https://evalstate-hf-agentfinder.hf.space/search
-      page_size: 10
-      prompt_when_multiple: true
+    usage-tracker:
+      show_cost: true
+      show_perf: false
 ```
 
 Plugins can read their namespaced configuration from
@@ -146,15 +144,15 @@ A plugin is a directory containing `plugin.yaml`:
 
 ```yaml
 schema_version: 1
-name: agent-finder
-version: 0.1.0
-requires_fast_agent: ">=0.7.3"  # optional; published to the marketplace
-description: Discover skills and MCP servers.
+name: session-html
+version: 0.1.2
+requires_fast_agent: ">=0.7.0"  # optional; published to the marketplace
+description: Generate local HTML summaries of the current conversation.
 commands:
-  find:
-    description: Discover skills and MCP servers with Agent Finder
-    input_hint: "<query>"
-    handler: ./agentfinder.py:find
+  html-summary:
+    description: Write a clickable HTML summary of the current conversation
+    input_hint: "[agent-name] [output.html] [--serve] [--port N]"
+    handler: ./peek_commands.py:html_summary
 ```
 
 Handlers use the same async command-action API as inline `commands:` entries.
@@ -436,8 +434,22 @@ if run_sheet is not None:
     )
 ```
 
-For a standalone terminal picker instead, use `with ctx.terminal_interaction():` around both the
-**construction** and the **run** of each terminal picker. The live display owns
+### Plugins with their own terminal UI
+
+Starting with fast-agent 0.12, plugins supply their own terminal UI dependencies.
+The `prompt-toolkit` extra has been removed. If you use Session Finder 0.5.0,
+update to 0.6.0 or later rather than installing Prompt Toolkit:
+
+```bash
+fast-agent plugins update session-finder
+```
+
+Session Finder uses a native Live sheet in both views and returns text results
+when sheets are unavailable. If your plugin needs a separate library for a
+fallback picker, import it only inside that fallback.
+
+Wrap both the **construction** and the **run** of an external picker in
+`with ctx.terminal_interaction():`. The Live display owns
 stdin and screen updates outside this block. Keep searches, network calls, and
 result formatting outside it so the host stays responsive.
 
@@ -451,8 +463,8 @@ except TerminalInteractionUnavailable:
     return PluginCommandActionResult(markdown=summary)
 ```
 
-The classic TUI already yields the terminal. Live handoff requires an interactive
-POSIX TTY: a Windows or headless live session can have `ctx.is_tui` set without
+Live handoff requires an interactive POSIX TTY. A Windows or headless Live
+session can have `ctx.is_tui` set without
 being able to open a picker. The same fallback works on ACP. Catch the specific
 exception so errors in the picker itself are not mistaken for a missing terminal.
 
@@ -477,7 +489,7 @@ plugins:
   required:
     - edit-assistant
   recommended:
-    - agent-finder
+    - session-html
 ```
 
 Required plugins are installed and enabled when the pack is installed.

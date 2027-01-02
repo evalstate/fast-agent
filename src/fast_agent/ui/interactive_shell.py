@@ -655,20 +655,3 @@ def run_interactive_shell_with_meta(
             used_pty=resolved_targets.use_pty,
             saw_alt_screen=cleanup_state.saw_alt_screen,
         )
-
-
-def run_interactive_shell_command(
-    command: str,
-    *,
-    max_output_chars: int = 50000,
-    show_output: bool = True,
-    echo_command: bool = True,
-    restore_scroll_region: bool = False,
-) -> ShellExecutionResult:
-    return run_interactive_shell_with_meta(
-        command,
-        max_output_chars=max_output_chars,
-        show_output=show_output,
-        echo_command=echo_command,
-        restore_scroll_region=restore_scroll_region,
-    ).result

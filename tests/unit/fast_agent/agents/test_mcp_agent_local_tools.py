@@ -1228,7 +1228,7 @@ async def test_luna_defaults_to_writer_editor_pair_with_native_exec(model_name: 
 async def test_luna_explicit_apply_patch_overrides_writer_editor_default(model_name: str) -> None:
     settings = Settings(shell_execution=ShellSettings(write_text_file_mode="apply_patch"))
     config = _shell_agent_config(model_name)
-    agent = McpAgent(config=config, context=Context(config=settings))
+    agent = McpAgent(config=config, context=Context(config=settings, ptc_enabled=False))
 
     tool_names = {tool.name for tool in (await agent.list_tools()).tools}
     assert {LUNA_EXEC_TOOL_NAME, "process", "read_text_file", "apply_patch"} <= tool_names
@@ -1881,7 +1881,7 @@ async def test_grok_uses_aligned_shell_default_and_preserves_native_override(
             shell=True,
             model=model_name,
         ),
-        context=Context(config=Settings(shell_execution=ShellSettings())),
+        context=Context(config=Settings(shell_execution=ShellSettings()), ptc_enabled=False),
     )
     auto_runtime = auto_agent.shell_runtime
     assert auto_runtime is not None
@@ -1899,9 +1899,10 @@ async def test_grok_uses_aligned_shell_default_and_preserves_native_override(
             model=model_name,
         ),
         context=Context(
+            ptc_enabled=False,
             config=Settings(
                 shell_execution=ShellSettings(tool_profile="native"),
-            )
+            ),
         ),
     )
     native_runtime = native_agent.shell_runtime
@@ -1918,7 +1919,7 @@ async def test_grok_uses_aligned_shell_default_and_preserves_native_override(
 async def test_default_shell_output_limit_returns_after_switching_away_from_grok() -> None:
     settings = Settings(shell_execution=ShellSettings())
     config = _shell_agent_config("xai/grok-4.5")
-    agent = McpAgent(config=config, context=Context(config=settings))
+    agent = McpAgent(config=config, context=Context(config=settings, ptc_enabled=False))
 
     shell_runtime = agent.shell_runtime
     assert shell_runtime is not None
@@ -1950,7 +1951,7 @@ async def test_auto_shell_profile_switches_with_llm(
     settings = Settings(shell_execution=ShellSettings())
     agent = McpAgent(
         config=_shell_agent_config("claude-opus-4-6"),
-        context=Context(config=settings),
+        context=Context(config=settings, ptc_enabled=False),
     )
     shell_runtime = agent.shell_runtime
     assert shell_runtime is not None

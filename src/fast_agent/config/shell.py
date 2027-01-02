@@ -409,7 +409,8 @@ class ProgrammaticToolCallingSettings(BaseModel):
 
     enabled: bool | None = None
     """Expose tools through the Python code tool; null uses the model default.
-    Override with `--ptc` / `--no-ptc` or the `ptc` model query. Local POSIX only."""
+    Override with `--ptc` / `--no-ptc` or the `ptc` model query.
+    Local Windows support is experimental and uses tools for file access."""
 
     search: bool = True
     """With canonical names, defer extra stubs behind `search_tools()` when their combined
@@ -435,11 +436,59 @@ class ProgrammaticToolCallingSettings(BaseModel):
     `freeform` sends raw Python as a Responses custom (grammar) tool, avoiding JSON escaping.
     `auto` uses the model's default (freeform for GPT-6)."""
 
+    literal_blocks: Literal["auto", "on", "off"] = "auto"
+    """Pass file or script text separately from the Python program, for this call only.
+    `auto` enables literals for canonical PTC except on Bedrock or if names conflict.
+    Set `"off"` for legacy input or `"on"` to require literals.
+    Does not enable PTC or change the tool format, permissions or persistence."""
+
+    literal_example: Literal["file", "shell", "multiline", "multiline_edit"] = "file"
+    """Experimental literal guidance. `shell` changes just the example; `multiline` also
+    asks for a literal for every multiline argument. `multiline_edit` adds a JSON edit
+    example when available. These modes do not enable tools or literals."""
+
+    @field_validator("literal_blocks", mode="before")
+    @classmethod
+    def _literal_mode(cls, value: object) -> object:
+        # YAML 1.1 loaders can decode unquoted on/off as booleans.
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        return value
+
     inherit_env: list[str] = Field(default_factory=list)
     """Additional exact host variable names visible to sandbox Python with local shell access."""
 
     type_check: bool = True
     """Type-check code against generated tool stubs before running it."""
+
+    function_persistence: Literal["auto", "off", "session"] = "auto"
+    """Allow checked @persist definitions for this agent, including local session resume.
+    Auto follows the model default with canonical PTC and type checking."""
+
+    @property
+    def allows_session_helpers(self) -> bool:
+        """Whether the configured sandbox can host checked session definitions."""
+        return (
+            self.function_persistence != "off"
+            and self.enabled is not False
+            and self.function_names == "canonical"
+            and self.type_check
+        )
+
+    @field_validator("function_persistence", mode="before")
+    @classmethod
+    def _persistence_mode(cls, value: object) -> object:
+        # Some YAML loaders treat unquoted `off` as a boolean.
+        return "off" if value is False else value
+
+    @model_validator(mode="after")
+    def _check_persistence(self) -> "ProgrammaticToolCallingSettings":
+        if self.function_persistence == "session" and not self.allows_session_helpers:
+            raise ValueError(
+                "ptc.function_persistence: session requires PTC enabled, "
+                "function_names: canonical and type_check: true."
+            )
+        return self
 
     output_guidance: Literal["auto", "off", "print", "helpers"] = "auto"
     """How the code tool tells the model to read bounded shell captures, which the model

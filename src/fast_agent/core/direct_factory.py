@@ -26,7 +26,6 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.model_resolution import get_context_cli_model_override, resolve_model_spec
 from fast_agent.core.validation import (
     get_dependencies_groups,
-    is_basic_like_agent_type,
     normalize_agent_type_value,
 )
 from fast_agent.event_progress import ProgressAction
@@ -82,7 +81,8 @@ class _ToolRunnerAgentProvider(Protocol):
 
 
 class CoreContextProtocol(Protocol):
-    context: Context
+    @property
+    def context(self) -> Context: ...
 
 
 @runtime_checkable
@@ -96,25 +96,10 @@ class AgentToolAttachable(Protocol):
     ) -> str: ...
 
 
-class _ContextCoreShim:
-    def __init__(self, context: Context) -> None:
-        self.context = context
-
-
 def _class_display_name(cls: object) -> str:
     if isinstance(cls, type):
         return cls.__name__
     return repr(cls)
-
-
-def _ensure_basic_only_agents(agents_dict: AgentConfigDict) -> None:
-    for name, agent_data in agents_dict.items():
-        agent_type = agent_data.get("type") if isinstance(agent_data, Mapping) else None
-        if not is_basic_like_agent_type(agent_type):
-            raise AgentConfigError(
-                "Basic agent creation only supports 'agent' cards",
-                f"Card '{name}' has unsupported type '{agent_type}'",
-            )
 
 
 def _load_configured_function_tools(
@@ -1112,33 +1097,6 @@ async def create_agents_in_dependency_order(
         await active_agents_in_dependency_group_partial(group, active_agents)
 
     return active_agents
-
-
-async def create_basic_agents_in_dependency_order(
-    context: Context,
-    agents_dict: AgentConfigDict,
-    model_factory_func: ModelFactoryFunctionProtocol,
-    allow_cycles: bool = False,
-) -> AgentDict:
-    """
-    Create BASIC agents in dependency order without a full Core instance.
-
-    Args:
-        context: Application context
-        agents_dict: Dictionary of agent configurations
-        model_factory_func: Function for creating model factories
-        allow_cycles: Whether to allow cyclic dependencies
-
-    Returns:
-        Dictionary of initialized agent instances
-    """
-    _ensure_basic_only_agents(agents_dict)
-    return await create_agents_in_dependency_order(
-        _ContextCoreShim(context),
-        agents_dict,
-        model_factory_func,
-        allow_cycles=allow_cycles,
-    )
 
 
 async def _create_default_fan_in_agent(

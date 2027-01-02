@@ -83,11 +83,11 @@ def apply_hunks_to_files(
 
     for hunk in hunks:
         if hunk.kind == "add":
-            _write_file(_resolve_target_path(hunk.path, base_directory), hunk.contents)
+            _write_file(resolve_patch_target_path(hunk.path, base_directory), hunk.contents)
             added.append(hunk.path)
         elif hunk.kind == "delete":
             try:
-                _resolve_target_path(hunk.path, base_directory).unlink()
+                resolve_patch_target_path(hunk.path, base_directory).unlink()
             except OSError as exc:
                 raise ApplyPatchError(f"Failed to delete file {hunk.path}") from exc
             deleted.append(hunk.path)
@@ -97,10 +97,10 @@ def apply_hunks_to_files(
                 hunk.chunks,
                 base_directory=base_directory,
             )
-            source_path = _resolve_target_path(hunk.path, base_directory)
+            source_path = resolve_patch_target_path(hunk.path, base_directory)
             destination = hunk.move_path
             if destination is not None:
-                target_path = _resolve_target_path(destination, base_directory)
+                target_path = resolve_patch_target_path(destination, base_directory)
                 if _is_same_directory_entry(source_path, target_path):
                     _write_file(source_path, applied.new_contents)
                     if source_path.name != target_path.name:
@@ -133,7 +133,7 @@ def derive_new_contents_from_chunks(
     base_directory: Path | None = None,
 ) -> AppliedPatch:
     try:
-        original_contents = _read_file(_resolve_target_path(path, base_directory))
+        original_contents = _read_file(resolve_patch_target_path(path, base_directory))
     except OSError as exc:
         raise IoError(
             context=f"Failed to read file to update {path}",
@@ -223,7 +223,8 @@ def print_summary(affected: AffectedPaths, out: TextIO) -> None:
     out.writelines(f"D {path}\n" for path in affected.deleted)
 
 
-def _resolve_target_path(path: Path, base_directory: Path | None) -> Path:
+def resolve_patch_target_path(path: Path, base_directory: Path | None) -> Path:
+    """Resolve a patch target, preserving the leaf directory entry for file moves/deletes."""
     if path.is_absolute():
         return path
     if base_directory is None:

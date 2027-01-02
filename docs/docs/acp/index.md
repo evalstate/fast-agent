@@ -27,9 +27,10 @@ Why use **`fast-agent`**?:
 | Cancellation | ✅  | LLM Streaming Cancellation |
 | Multimodal | ✅ | Support for Images  | 
 | Slash Commands | ✅ | Save, Load, Status and Clear/Clear Last message |
-| File System / Terminal | ✅ | Start with `-x` option to enable access to Client terminal |
-| MCP Servers | ✅ | MCP Servers supplied by the Client are attached to the Agent |
-| Sessions | ✅ | Session listing supported  |
+| File System / Terminal | ✅ | `-x` enables native tools. Add `--acp-client-tools` to delegate supported operations to the editor. |
+| MCP Servers | ✅ | Client-supplied servers are scoped to the session. Configured servers can be shared. |
+| Sessions | ✅ | List, load with replay, and resume without replay (when storage is enabled) |
+| Provider sign-in | ✅ | Local readiness check and setup guidance; Codex terminal sign-in on supported clients |
 
 ACP MCP commands distinguish inventory, status, configured attachment, and
 ad-hoc connection:
@@ -42,33 +43,67 @@ ad-hoc connection:
 
 ## Getting Started
 
+### First launch and provider sign-in
+
+Configure your editor to launch `uvx fast-agent-acp` over stdio. With no model or agent card
+configured, the launcher answers locally with setup instructions. It does not select a paid model,
+run tools, start MCP servers, or save the prompt. Your client may keep its own history.
+Invalid explicit settings are still errors.
+Use `--model passthrough` for an echo-only transport check.
+
+Choose a model with `--model`, `FAST_AGENT_MODEL`, or `default_model` in `fast-agent.yaml`.
+Then configure the corresponding credentials **outside chat**:
+
+- **Codex** (`codexplan`): use the editor's Codex sign-in action if offered. Otherwise run
+  `uvx fast-agent-acp auth provider login codex` in a separate terminal under the same account
+  and credential store. An unexpired Codex CLI sign-in takes precedence; use `codex login`
+  to update that profile.
+- **API keys**: set the provider variable in the environment **of the launched agent** or use
+  `fast-agent.secrets.yaml`. GUI apps may not inherit your shell environment. Don't paste a key
+  into a prompt, a slash command, or an editor launch descriptor.
+
+After changing credentials or model settings, **restart the editor's agent process** and
+explicitly resend your message. A failed turn is not retried automatically. On a configured
+agent, `/setup` and `/login` (no arguments) report local readiness and next steps for the
+selected mode. `/status auth` concerns **tool permissions**, not model login.
+
+For client authors: after initialization, `auth/status` checks the default route without making
+a model request or refreshing a token. `authenticated` means credentials are configured locally,
+not that the provider has accepted them. The other states are `not_required`, `unauthenticated`
+and `unknown`. A confirmed rejection can change the state via `auth/status_update`.
+The dedicated `fast-agent-acp` launcher can advertise a Codex OAuth terminal method when the
+client sets `auth.terminal` (separate from tool `terminal`). Append the advertised
+`--acp-login codex` to the launch arguments, then reconnect after successful exit.
+Do not call `authenticate` for a terminal method.
+
+### Trying Toad
+
+With [Toad](https://github.com/batrachianai/toad) and `fast-agent-acp` on your `PATH`,
+run one of these commands from your project directory. Quote the **whole agent command**
+so its options go to fast-agent, not Toad.
+
+```bash
+toad acp "fast-agent-acp --model passthrough"  # Echo only; no credentials needed
+toad acp "fast-agent-acp --model codexplan -x"  # Codex with shell and file tools
+```
+
+Toad 0.6.20 may append “The agent failed to start” to a prompt error even after connecting.
+Read the error above it or send `/setup` in the same session. For a saved conversation,
+start `toad` without `acp`, press **Ctrl+R** on Home, select the session and press **Enter**.
+Running `toad acp` again starts a new conversation.
+
 ### Customizing Agents
 
 See [Customizing Agents](customizing_agents/) for building ACP-aware agents, slash commands, and controlling the ACP Mode display name/description.
 
-## No Install Quick Start:
+## No Install Quick Start
 
-To try it out immediately with your Client: simply set an API Key environment variable and run:
-
-**Hugging Face**
+Use one of these launch commands after configuring the corresponding credential:
 
 ```bash
-export HF_TOKEN=hf_.......
-uvx fast-agent-acp@latest --model kimi
-```
-
-**OpenAI**
-
-```bash
-export OPENAI_API_KEY=......
-uvx fast-agent-acp@latest --model "gpt-5-mini?reasoning=low"
-```
-
-**Anthropic**
-
-```bash
-export ANTHROPIC_API_KEY=......
-uvx fast-agent-acp@latest --model sonnet
+uvx fast-agent-acp@latest --model kimi                       # HF_TOKEN
+uvx fast-agent-acp@latest --model "gpt-5-mini?reasoning=low"  # OPENAI_API_KEY
+uvx fast-agent-acp@latest --model sonnet                     # ANTHROPIC_API_KEY
 ```
 
 Tip: Use `uvx fast-agent-acp check` to help diagnose issues.
@@ -82,25 +117,17 @@ configured in the ACP process environment is a server-side credential for model 
 not an inbound web authentication gate. For public HTTP deployments that should require Hugging Face
 auth before tool execution, use the MCP or A2A server transports with `FAST_AGENT_SERVE_OAUTH=huggingface`.
 
-An example Zed configuration is:
+For example, with `HF_TOKEN` available to Zed:
 
 ```json
-...
-"agent_servers": {
-    "fast-agent-uvx": {
-        "command": "uvx",
-        "args": [
-        "fast-agent-acp@latest",
-        "--model",
-        "kimi",
-        "-x",
-        "--url",
-        "https://huggingface.co/mcp"
-        ],
-        "env": { "HF_TOKEN": "hf_xxxxxxxxxxx" }
+{
+    "agent_servers": {
+        "fast-agent-uvx": {
+            "command": "uvx",
+            "args": ["fast-agent-acp@latest", "--model", "kimi"]
+        }
     }
 }
-
 ```
 
 ### Hugging Face Inference ACP (`hf-inference-acp`)
@@ -108,7 +135,8 @@ An example Zed configuration is:
 `hf-inference-acp` is a dedicated ACP agent for Hugging Face Inference Providers (built on `fast-agent-mcp`).
 
 - Run: `uvx hf-inference-acp@latest`
-- Setup mode (when `HF_TOKEN` is missing) includes: `/set-model` (lists suggested models when called with no args), `/login`, `/check`
+- To use a [saved Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity), run `uvx hf-inference-acp@latest --agent-profile reviewer` or set `HF_PROFILE=reviewer` in the client's environment.
+- Setup mode (the default when no Hugging Face credential is available) includes: `/set-model` (lists suggested models when called with no args), `/login`, `/check`
 - `/set-model` accepts `alias`, `hf.<org>/<model>[:provider]`, or `<org>/<model>` (auto-adds `hf.` and can display available providers)
 
 ### Installing 
@@ -119,15 +147,18 @@ uv tool install -U fast-agent-mcp
 
 The ACP Server can then be started with the `fast-agent-acp` command. Custom agents can be started with `uv run <agent.py> --transport acp`.
 
-For example:
+## Sessions
 
-```bash
-fast-agent-acp -x --model kimi --url https://huggingface.co/mcp --auth ${HF_TOKEN}
-```
+Each session has its own conversation, working directory and client-supplied MCP server
+definitions. When restoring a **live** session, keep an existing server's definition unchanged.
+Use a new name or restart the agent process before restoring with different settings for that
+name. A different session can use the same name with different settings.
 
-Starts an ACP Agent, with shell access and access to the Hugging Face MCP Server.
-
-Documentation in Progress.
+`session/list` without a directory lists sessions in known stores, not every
+workspace on disk. Supply an absolute `cwd` to look up a particular workspace after restart.
+`session/load` replays visible messages and tool calls for the selected agent without running
+them again. `session/resume` restores state without replaying the transcript.
+The server speaks ACP v1 and does not accept `systemPrompt` overrides.
 
 ## Shell and File Access
 
@@ -140,13 +171,13 @@ If you want to opt into ACP client filesystem and terminal delegation (for examp
 "follow-along" file access and client terminal tabs), pass `--acp-client-tools`:
 
 ```bash
-fast-agent-acp -x --acp-client-tools
+fast-agent-acp --model kimi -x --acp-client-tools
 ```
 
 The same option is available when using the generic server command:
 
 ```bash
-fast-agent serve --transport acp -x --acp-client-tools
+fast-agent serve --transport acp --model kimi -x --acp-client-tools
 ```
 
 You can also enable this in `fast-agent.yaml` (and override it per run with `--no-acp-client-tools`):
@@ -160,26 +191,51 @@ When `--acp-client-tools` is enabled alongside `-x`, you can still keep `fast-ag
 runtime instead of delegating to the ACP client's terminal capability by passing
 `--prefer-local-shell` (or setting `shell_execution.prefer_local_shell: true`).
 
+When a client provides only one filesystem operation, only that read or write tool is
+exposed through delegation. An unsupported counterpart does not silently use the local
+disk. Separate native tools such as `edit_file` or `apply_patch` may still be available.
+
+### Session working directories
+
+Relative native file paths and delegated file and terminal paths start at the ACP session's
+working directory, not the directory that launched fast-agent. The local shell also defaults to
+the session directory, unless the agent card configures a shell `cwd`: a relative configured
+directory is based on the session directory, and an absolute one is used as written. A shell tool
+that accepts a per-call `cwd` can override that default; its relative values are based on the session
+directory. These rules also apply to detached agents in the session. They do not rebase remote
+execution environments. **A working directory is not a sandbox**: absolute paths, `..` and shell
+commands can access other locations allowed to the agent process.
+
 ## Permissions
 
-Tool calls in ACP mode prompt for permission by default. You will see options for Allow Once / Always Allow / Reject Once / Never Allow.
+By default, ACP asks before running shell commands, file operations and MCP tools, including
+calls made through programmatic tool calling (PTC). Reading configured skills and asking you for
+input do not require a separate approval. Inspect the command and resolved targets before approving.
+The built-in file and shell previews show targets, not file bodies or environment values.
+If your client does not show enough detail to evaluate a request, reject it.
+When permissions are enabled, use the checked file tools inside PTC; direct Python host file access
+via `open()` or `pathlib` is disabled.
 
-- Disable prompts entirely with `fast-agent-acp --no-permissions` (all tools are allowed).
-- Persistent “Always” decisions are stored in the fast-agent home (default `.fast-agent/auths.md`) so you can audit or edit them later. The file is only created when you choose an “Always” option.
-- “Once” decisions are remembered only for the current session and are not written to disk. Removing the permissions file clears any saved Always rules. Use `fast-agent --home <path>` or `home` in the config file to relocate the home.
+- **Allow Once / Reject Once** applies to just this invocation. The next call asks again.
+- **Always Allow / Never Allow** covers the **source and tool name**, not a specific path,
+  command, server URL or argument. Decisions are stored in `auths.md` under the fast-agent
+  home (normally `.fast-agent` in the workspace). A shared `--home` shares these rules across
+  sessions **even in different workspaces**. Use `/status auth` to inspect them and
+  `/status authreset` to clear them.
+- `--no-permissions` explicitly skips approval and allows direct PTC file access where supported.
+  Only use it with trusted tools and workspaces. It is not required for an ephemeral session.
 
 ### `--no-home` in ACP mode
 
 Use `fast-agent-acp --no-home` (or `fast-agent serve --transport acp --no-home`) for ephemeral runs.
 
-- Session persistence and resume are disabled.
-- Slash session operations are disabled.
-- ACP tool permission prompts and permission-store writes (`auths.md`) are disabled.
+- Create a session and send prompts normally. The conversation stays in memory.
+- The client won't see `session/list`, `session/load` or `session/resume` as available capabilities.
+- Session slash commands are disabled.
+- Tool calls still prompt, with one-time options only. Existing `auths.md` grants are ignored and
+  no new grants are saved. This does not disable logging or prevent an approved tool from writing files.
 
-Conflicts (fail fast):
-
-- `--no-home` + `--home`
-- `--no-home` + `--resume`
+Use `--no-home` on its own. It conflicts with `--home` and `--resume`.
 
 ## Structured Outputs
 

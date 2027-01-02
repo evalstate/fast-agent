@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal, TypeGuard
 
-from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+from fast_agent.commands.mcp_command_intents import McpConfigQuery, ToolsCacheQuery
 from fast_agent.mcp.connect_targets import (
     McpConnectMode,
     ParsedMcpConnectRequest,
@@ -102,6 +102,12 @@ class McpListCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class McpConfigCommand(CommandBase):
+    argument: McpConfigQuery
+    kind: Literal["mcp_config"] = "mcp_config"
+
+
+@dataclass(frozen=True, slots=True)
 class McpCacheCommand(CommandBase):
     argument: ToolsCacheQuery = ToolsCacheQuery()
     kind: Literal["mcp_cache"] = "mcp_cache"
@@ -182,6 +188,12 @@ class McpReconnectCommand(CommandBase):
     server_name: str | None
     error: str | None
     kind: Literal["mcp_reconnect"] = "mcp_reconnect"
+
+
+@dataclass(frozen=True, slots=True)
+class HelpersCommand(CommandBase):
+    argument: str | None = None
+    kind: Literal["helpers"] = "helpers"
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,6 +309,13 @@ class LoadPromptCommand(CommandBase):
     filename: str | None
     error: str | None
     kind: Literal["load_prompt"] = "load_prompt"
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryBranchCommand(CommandBase):
+    action: Literal["list", "show", "switch"]
+    branch: str | None = None
+    kind: Literal["history_branch"] = "history_branch"
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,28 +524,6 @@ class ModelSwitchCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
-class InterruptCommand(CommandBase):
-    """Represents a Ctrl+C user interrupt captured by the prompt layer."""
-
-    kind: Literal["interrupt"] = "interrupt"
-
-
-@dataclass(frozen=True, slots=True)
-class EOFCommand(CommandBase):
-    """Represents a Ctrl+D end-of-file event captured by the prompt layer."""
-
-    kind: Literal["eof"] = "eof"
-
-
-@dataclass(frozen=True, slots=True)
-class EventWakeCommand(CommandBase):
-    """Represents an MCP event that ended an idle prompt to start a turn."""
-
-    buffer_text: str = ""
-    kind: Literal["event_wake"] = "event_wake"
-
-
-@dataclass(frozen=True, slots=True)
 class UnknownCommand(CommandBase):
     command: str
     kind: Literal["unknown_command"] = "unknown_command"
@@ -554,10 +551,12 @@ CommandPayload = (
     | CommandsCommand
     | McpListCommand
     | McpCacheCommand
+    | McpConfigCommand
     | McpAttachCommand
     | McpConnectCommand
     | McpDisconnectCommand
     | McpReconnectCommand
+    | HelpersCommand
     | ListToolsCommand
     | ListPromptsCommand
     | ListSkillsCommand
@@ -575,6 +574,7 @@ CommandPayload = (
     | SaveHistoryCommand
     | LoadHistoryCommand
     | LoadPromptCommand
+    | HistoryBranchCommand
     | HistoryRewindCommand
     | HistoryReviewCommand
     | HistoryFixCommand
@@ -604,9 +604,6 @@ CommandPayload = (
     | ModelXSearchCommand
     | ModelWebFetchCommand
     | ModelSwitchCommand
-    | InterruptCommand
-    | EOFCommand
-    | EventWakeCommand
     | CommandError
     | UnknownCommand
 )

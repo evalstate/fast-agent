@@ -155,8 +155,8 @@ def test_glimmer_15_dedicated_endpoint_defaults_and_overrides(suffix: str) -> No
     assert resolved.context_window == 1_048_576
     assert resolved.model_params is not None
     assert {"image/png", "video/mp4"} <= set(resolved.model_params.tokenizes)
-    assert resolved.resolve_ptc_enabled() is False
-    assert ModelFactory.resolve_model_spec(f"{model}?ptc=on").resolve_ptc_enabled() is True
+    assert resolved.resolve_ptc_enabled() is True
+    assert ModelFactory.resolve_model_spec(f"{model}?ptc=off").resolve_ptc_enabled() is False
     llm = ModelFactory.create_factory_for_resolved_model(resolved)(
         agent=LlmAgent(AgentConfig(name="glimmer-15")),
         context=Context(

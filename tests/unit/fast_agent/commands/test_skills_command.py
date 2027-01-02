@@ -10,7 +10,6 @@ from typer._click.utils import strip_ansi
 from typer.testing import CliRunner
 
 import fast_agent.cli.commands.skills as skills_command
-from fast_agent.cli.main import LAZY_SUBCOMMANDS
 from fast_agent.commands.handlers.shared import unique_selection_options
 from fast_agent.config import get_settings, update_global_settings
 from fast_agent.skills.marketplace_source import MarketplaceSkillSource
@@ -60,10 +59,6 @@ def _marketplace_path(repo: Path, path: Path, *, skill_name: str = "alpha") -> P
         encoding="utf-8",
     )
     return path
-
-
-def test_skills_lazy_subcommand_registered() -> None:
-    assert LAZY_SUBCOMMANDS["skills"] == "fast_agent.cli.commands.skills:app"
 
 
 def test_skills_add_list_remove_via_cli(tmp_path: Path) -> None:

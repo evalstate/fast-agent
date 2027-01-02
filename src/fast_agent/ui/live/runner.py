@@ -6,11 +6,12 @@ import asyncio
 import os
 import re
 import sys
-import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
+from rich.errors import MarkupError
 from rich.text import Text
 
 from fast_agent.command_actions.models import TerminalInteractionUnavailable
@@ -21,6 +22,8 @@ from fast_agent.human_input.tool_review_prompt import use_tool_review_prompt
 from fast_agent.integrations.herdr_lifecycle import release_agent
 from fast_agent.llm.response_telemetry import observe_requests
 from fast_agent.mcp.oauth_prompt import use_live_oauth_callback_prompt
+from fast_agent.mcp.server_lifecycle import server_inventory_for
+from fast_agent.mcp.stdio_startup import observe_stdio_startups
 from fast_agent.mcp.tasks_context import use_interactive_task_detach
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.types.view_mode import DEFAULT_VIEW_MODE
@@ -46,7 +49,7 @@ from fast_agent.ui.live.controller import (
 )
 from fast_agent.ui.live.display_adapter import LiveDisplay, LiveProgressBusListener
 from fast_agent.ui.live.model import SessionActivityStore
-from fast_agent.ui.live.reducer import ActivityReducer
+from fast_agent.ui.live.reducer import ActivityReducer, agent_usage_accumulator
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.styles import sanitize_display_text
 from fast_agent.ui.markdown.renderables import build_markdown_renderable
@@ -55,21 +58,25 @@ from fast_agent.ui.session_exit import format_session_exit_message
 from fast_agent.ui.startup_screen import startup_screen
 from fast_agent.ui.terminal_streams import (
     ensure_blocking_tty_outputs,
+    supports_interactive_scrollback,
     unwrap_tty_stream,
     use_tty_control_stream,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Sequence
     from contextlib import AbstractContextManager
+    from pathlib import Path
 
-    from fast_agent.agents.agent_types import AgentType
     from fast_agent.config import Settings
     from fast_agent.llm.response_telemetry import RequestTimingCapture
+    from fast_agent.llm.turn_summary import ReceiptWatermark
+    from fast_agent.session.session_manager import Session, SessionManager
     from fast_agent.session.subagent_runs import HcChildLedgerSnapshot
     from fast_agent.ui.live.stream_session import StreamSession
     from fast_agent.ui.live.styles import DisclosureLevel
     from fast_agent.ui.live.workbench_app import WorkbenchApp
+    from fast_agent.ui.live_mode import LiveUIMode
 
 __all__ = [
     "ShortcutCallbacks",
@@ -86,13 +93,39 @@ __all__ = [
 ]
 
 
-class _LiveTurnOutcomeError(RuntimeError):
-    """Internal signal carrying an interactive turn error already surfaced to the reducer."""
-
-
 _RELEASE_UPDATE_RE = re.compile(
     r"^fast-agent\s+(?P<version>\S+)\s+is\s+available\s*(?:\((?P<cmd>[^)]+)\))?\s*$"
 )
+
+
+def _plain_notice(text: str) -> str:
+    try:
+        return Text.from_markup(text).plain
+    except MarkupError:
+        return text
+
+
+def _add_agent_startup_notices(reducer: ActivityReducer, agent: Any, *, active: bool) -> None:
+    inventory = server_inventory_for(agent)
+    for server in inventory.servers if inventory else ():
+        if server.failure is None:
+            continue
+        prefix = "" if active else f"{agent.name}: "
+        reducer.add_notice(
+            "warning",
+            f"{prefix}MCP server '{server.label}' failed to start: "
+            f"{server.failure.summary} · /mcp for details and retry",
+        )
+    warnings = getattr(agent, "warnings", ())
+    if isinstance(warnings, (list, tuple)):
+        for warning in warnings:
+            reducer.add_notice("warning", _plain_notice(warning))
+    if active:
+        image_model = getattr(agent, "image_gen_model", None)
+        if isinstance(image_model, str) and image_model:
+            from fast_agent.ui.live.image_gen_sheet import format_image_gen_status
+
+            reducer.add_notice("info", format_image_gen_status(image_model))
 
 
 def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
@@ -102,47 +135,41 @@ def _drain_queued_startup_notices(reducer: ActivityReducer) -> None:
     startup screen displays them in the version header instead of duplicating
     them as separate pre-turn notices.
     """
-    try:
-        # Queuing a notice already loads prompt.input. Don't load either classic
-        # prompt module just to inspect its otherwise-empty queue.
-        prompt_input = sys.modules.get("fast_agent.ui.prompt.input")
-        enhanced_prompt = sys.modules.get("fast_agent.ui.enhanced_prompt")
-        notices = list(getattr(prompt_input, "_startup_notices", ()) or ())
-        if hasattr(prompt_input, "_startup_notices"):
-            prompt_input._startup_notices.clear()
-        if hasattr(enhanced_prompt, "_startup_notices"):
-            enhanced_prompt._startup_notices.clear()
-        for notice in notices:
-            if isinstance(notice, Text):
-                plain = notice.plain.strip()
-            elif hasattr(notice, "text") and not isinstance(notice, str):
-                title = str(getattr(notice, "title", "") or "").strip()
-                if title.lower().startswith("last assistant"):
-                    continue
-                body = str(getattr(notice, "text", "") or "").strip()
-                first_line = body.splitlines()[0].strip() if body else ""
-                plain = (
-                    f"{title}: {first_line}" if (title and first_line) else (first_line or title)
-                )
-            else:
-                plain = Text.from_markup(str(notice)).plain.strip()
-            if not plain:
+    from fast_agent.ui.startup_notices import StartupNotice, drain_startup_notices
+
+    for notice in drain_startup_notices():
+        if isinstance(notice, Text):
+            plain = notice.plain.strip()
+        elif isinstance(notice, StartupNotice):
+            if notice.kind == "warning":
+                for line in notice.text.splitlines():
+                    reducer.add_notice("warning", line)
                 continue
-            remaining_lines: list[str] = []
-            for raw_line in plain.splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                match = _RELEASE_UPDATE_RE.match(line)
-                if match is not None:
-                    reducer.store.world.latest_version = match.group("version").strip()
-                    reducer.store.world.update_command = (match.group("cmd") or "").strip()
-                    continue
-                remaining_lines.append(line)
-            if remaining_lines:
-                reducer.add_notice("info", "\n".join(remaining_lines))
-    except Exception:
-        pass
+            title = (notice.title or "").strip()
+            body = notice.text.strip()
+            first_line = body.splitlines()[0].strip() if body else ""
+            plain = f"{title}: {first_line}" if (title and first_line) else (first_line or title)
+        else:
+            plain = _plain_notice(notice).strip()
+        if not plain:
+            continue
+        remaining_lines: list[str] = []
+        for raw_line in plain.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            match = _RELEASE_UPDATE_RE.match(line)
+            if match is not None:
+                reducer.store.world.latest_version = match.group("version").strip()
+                reducer.store.world.update_command = (match.group("cmd") or "").strip()
+                continue
+            remaining_lines.append(line)
+        if remaining_lines:
+            body = "\n".join(remaining_lines)
+            # Preserve command styling when the notice survived release filtering intact.
+            reducer.add_notice(
+                "info", notice if isinstance(notice, Text) and notice.plain == body else body
+            )
 
 
 def _snapshot_and_bind_agent_display(
@@ -278,144 +305,71 @@ def _record_turn_usage_hops(
     agent_name: str,
     start_offset: int,
 ) -> None:
-    """Project `TurnUsage` provider telemetry from `usage_accumulator` into `RequestInferenceMetrics`."""
-    if agent is None:
-        return
-    usage_acc = getattr(agent, "usage_accumulator", None)
-    if usage_acc is None and getattr(agent, "llm", None) is not None:
-        usage_acc = getattr(agent.llm, "usage_accumulator", None)
-    turns = getattr(usage_acc, "turns", None)
-    if not isinstance(turns, (list, tuple)) or len(turns) <= start_offset:
-        return
-
-    for turn_usage in turns[start_offset:]:
-        prompt = getattr(turn_usage, "prompt", None)
-        completion = getattr(turn_usage, "completion", None)
-        timing = getattr(turn_usage, "timing", None)
-
-        input_tokens = int(getattr(prompt, "total", 0) or 0)
-        cached_tokens = int(getattr(prompt, "cache_read", 0) or 0)
-        cache_write_tokens = int(getattr(prompt, "cache_write", 0) or 0)
-        output_tokens = int(getattr(completion, "total", 0) or 0)
-        reasoning_tokens = int(getattr(completion, "reasoning", 0) or 0)
-
-        duration_ms = getattr(timing, "duration_ms", None) if timing is not None else None
-        ttft_ms = getattr(timing, "ttft_ms", None) if timing is not None else None
-        duration_s = float(duration_ms) / 1000.0 if duration_ms is not None else 0.0
-        ttft_s = float(ttft_ms) / 1000.0 if ttft_ms is not None else None
-
-        output_tok_per_s: float | None = None
-        if output_tokens > 0 and duration_s > 0:
-            gen_window = duration_s - (ttft_s or 0.0)
-            if gen_window <= 0.02:
-                gen_window = duration_s
-            output_tok_per_s = output_tokens / gen_window
-
-        provider_raw = getattr(turn_usage, "provider", "")
-        provider = str(getattr(provider_raw, "value", provider_raw) or "")
-        model = str(getattr(turn_usage, "model", "") or "")
-        cost_usd = getattr(turn_usage, "cost_usd", None)
-        is_approx = False
-        if not isinstance(cost_usd, (int, float)) or isinstance(cost_usd, bool) or cost_usd == 0:
-            try:
-                from fast_agent.llm.pricing import price_turn_usage
-
-                price = price_turn_usage(turn_usage)
-                cost_usd = price.cost_usd
-                is_approx = price.is_approx
-            except Exception:
-                cost_usd = None
-        service_tier = getattr(turn_usage, "service_tier", None)
-
-        reducer.record_hop_metrics(
-            agent_name=agent_name,
-            provider=provider,
-            model=model,
-            duration_s=duration_s,
-            ttft_s=ttft_s,
-            output_tok_per_s=output_tok_per_s,
-            input_tokens=input_tokens,
-            cached_input_tokens=cached_tokens,
-            cache_write_tokens=cache_write_tokens,
-            output_tokens=output_tokens,
-            reasoning_tokens=reasoning_tokens,
-            cost_usd=float(cost_usd) if cost_usd is not None else None,
-            cost_is_approx=is_approx,
-            service_tier=str(service_tier) if service_tier else None,
+    usage = agent_usage_accumulator(agent)
+    if usage is not None:
+        reducer.record_provider_attempts(
+            [a for a in usage.turns[start_offset:] if not a.merged_subagent], agent_name=agent_name
         )
 
 
 logger = get_logger(__name__)
 
 
+def _receipt_watermark(
+    cache: dict[str, ReceiptWatermark],
+    session: Session | None,
+    previous_children: Sequence[HcChildLedgerSnapshot] = (),
+) -> ReceiptWatermark:
+    """Count finished workers just once when resuming a session without a watermark."""
+    from fast_agent.llm.turn_summary import ReceiptWatermark
+    from fast_agent.session.snapshot import session_receipt_watermark
+
+    key = session.session_id if session is not None else "__ephemeral__"
+    if key not in cache:
+        saved = session_receipt_watermark(session)
+        if saved is None and session is not None:
+            with suppress(Exception):
+                saved = session.load_snapshot_unlocked().analysis.receipt_watermark
+        # Snapshots from before watermark tracking load with an empty mapping.
+        if not saved:
+            saved = {
+                child.child_session_id: len(child.attempts)
+                for child in previous_children
+                if not child.running and child.attempts
+            }
+        cache[key] = ReceiptWatermark.from_dict(saved)
+    return cache[key]
+
+
 def _finalize_turn_telemetry(
     *,
     reducer: ActivityReducer,
-    store: SessionActivityStore,
     agent_after: Any,
     hc_children: tuple[HcChildLedgerSnapshot, ...],
     turns_before: int,
     sub_turns_before: int,
-    turn_wall_s: float,
-    session_manager: Any | None,
-    harness_session: Any | None,
-    watermarks_by_session: dict[str, Any],
+    session_manager: SessionManager | None,
+    watermarks_by_session: dict[str, ReceiptWatermark],
+    previous_message: Any | None = None,
 ) -> None:
-    """Compute conservation ``TurnSummary`` across main + subagents + ``hc`` children and persist watermark."""
-    from fast_agent.llm.turn_summary import ReceiptWatermark, build_turn_summary
-    from fast_agent.session.snapshot import session_receipt_watermark
+    """Build one receipt across the main agent, subagents and hc workers."""
+    from fast_agent.llm.turn_summary import build_turn_summary
     from fast_agent.types.conversation_summary import split_into_turns
 
-    eff_sm = session_manager or (
-        getattr(harness_session, "session_manager", None) if harness_session is not None else None
-    )
-    cur_session = eff_sm.current_session if eff_sm is not None else None
-    sess_id = cur_session.session_id if cur_session is not None else None
+    main_usage = agent_usage_accumulator(agent_after)
+    sub_usage = getattr(agent_after, "subagent_usage_accumulator", None)
+    all_main_attempts = main_usage.turns if main_usage is not None else ()
+    all_sub_attempts = sub_usage.turns if sub_usage is not None else ()
+    # Offsets refer to the inclusive parent ledger, not its filtered view.
+    main_turn_attempts = [a for a in all_main_attempts[turns_before:] if not a.merged_subagent]
+    sub_turn_attempts = all_sub_attempts[sub_turns_before:]
+    if not (main_turn_attempts or sub_turn_attempts or hc_children):
+        return
 
-    wm_key = sess_id or "__ephemeral__"
-    wm = watermarks_by_session.get(wm_key)
-    if wm is None:
-        persisted_wm = session_receipt_watermark(cur_session) if cur_session is not None else None
-        if (
-            persisted_wm is None
-            and cur_session is not None
-            and hasattr(cur_session, "load_snapshot_unlocked")
-        ):
-            with suppress(Exception):
-                persisted_wm = cur_session.load_snapshot_unlocked().analysis.receipt_watermark
-        wm = ReceiptWatermark.from_dict(persisted_wm)
-        watermarks_by_session[wm_key] = wm
-
-    usage_acc_after = (
-        getattr(agent_after, "usage_accumulator", None) if agent_after is not None else None
-    )
-    if (
-        usage_acc_after is None
-        and agent_after is not None
-        and getattr(agent_after, "llm", None) is not None
-    ):
-        usage_acc_after = getattr(agent_after.llm, "usage_accumulator", None)
-
-    all_main_attempts = (
-        list(getattr(usage_acc_after, "turns", ()) or ()) if usage_acc_after is not None else []
-    )
-    main_turn_attempts = (
-        all_main_attempts[turns_before:] if turns_before < len(all_main_attempts) else []
-    )
-
-    sub_acc_after = (
-        getattr(agent_after, "subagent_usage_accumulator", None)
-        if agent_after is not None
-        else None
-    )
-    all_sub_attempts = (
-        list(getattr(sub_acc_after, "turns", ()) or ()) if sub_acc_after is not None else []
-    )
-    sub_turn_attempts = (
-        all_sub_attempts[sub_turns_before:] if sub_turns_before < len(all_sub_attempts) else []
-    )
-
-    raw_history = getattr(agent_after, "message_history", None) if agent_after is not None else None
+    store = reducer.store
+    cur_session = session_manager.current_session if session_manager else None
+    wm = _receipt_watermark(watermarks_by_session, cur_session)
+    raw_history = getattr(agent_after, "message_history", None)
     msg_turns = (
         split_into_turns(list(raw_history))
         if isinstance(raw_history, (list, tuple)) and raw_history
@@ -425,26 +379,38 @@ def _finalize_turn_telemetry(
     active_turn = store.active_turn
     cache_busted = bool(active_turn and any(h.cache_busted for h in active_turn.hops))
 
-    del turn_wall_s
-    if main_turn_attempts or sub_turn_attempts or hc_children:
-        summary = build_turn_summary(
-            main_turn_attempts=main_turn_attempts,
-            all_main_attempts=all_main_attempts,
-            subagent_turn_attempts=sub_turn_attempts,
-            all_subagent_attempts=all_sub_attempts,
-            hc_children=hc_children,
-            watermark=wm,
-            advance_watermark=True,
-            turn_messages=turn_messages,
-            context_tokens=store.world.context_tokens_used or None,
-            context_window=store.world.context_window_max,
-            compaction_trigger_tokens=store.world.compaction_trigger_tokens,
-            compaction_auto=store.world.compaction_auto,
-            cache_busted=cache_busted,
-        )
-        reducer.set_pending_turn_summary(summary)
-        if cur_session is not None and hasattr(cur_session, "persist_receipt_watermark"):
-            cur_session.persist_receipt_watermark(wm.to_dict())
+    summary = build_turn_summary(
+        main_turn_attempts=main_turn_attempts,
+        all_main_attempts=[a for a in all_main_attempts if not a.merged_subagent],
+        subagent_turn_attempts=sub_turn_attempts,
+        all_subagent_attempts=all_sub_attempts,
+        session_workers=store.world.worker_totals or None,
+        hc_children=hc_children,
+        watermark=wm,
+        advance_watermark=True,
+        turn_messages=turn_messages,
+        context_tokens=store.world.context_tokens_used or None,
+        context_window=store.world.context_window_max,
+        compaction_trigger_tokens=store.world.compaction_trigger_tokens,
+        compaction_auto=store.world.compaction_auto,
+        cache_busted=cache_busted,
+    )
+    reducer.set_pending_turn_summary(summary)
+    if cur_session is not None and hasattr(cur_session, "persist_receipt_watermark"):
+        # History can already be saved by now. Only an exact, new assistant
+        # message can anchor a receipt; never bill a failed send to the prior turn.
+        last = turn_messages[-1] if turn_messages else None
+        turn = None
+        if (
+            summary.delegated
+            and active_turn is not None
+            and last is not None
+            and last is not previous_message
+            and last.role == "assistant"
+            and last.timestamp is not None
+        ):
+            turn = (active_turn.agent_name, last, summary.costs())
+        cur_session.persist_receipt_watermark(wm.to_dict(), turn=turn)
 
 
 @dataclass(slots=True)
@@ -477,7 +443,7 @@ def prepare_live_terminal(settings: Settings, workbench: WorkbenchApp | None = N
 
 
 async def run_workbench(app: WorkbenchApp, *, ready: asyncio.Event | None = None) -> str | None:
-    """Run the fullscreen driver, which owns stderr until Textual restores the terminal."""
+    """Run the fullscreen driver and capture diagnostics from a shared terminal."""
     from fast_agent.ui.live.stream_session import _LiveStderrCapture
 
     loop = asyncio.get_running_loop()
@@ -548,25 +514,24 @@ async def run_live_interactive(
     quiet_send_func: Callable[[Any, str], Awaitable[str]] | None = None,
     default_agent: str,
     available_agents: list[str],
-    agent_types: Mapping[str, AgentType] | None = None,
-    pinned_agent: str | None = None,
+    plain: bool = False,
     default_prompt: str = "",
     session_manager: Any | None = None,
     harness_session: Any | None = None,
-    live_mode: Literal["fullscreen", "scrollback"] = "fullscreen",
+    live_mode: LiveUIMode = "fullscreen",
     settings: Settings | None = None,
 ) -> str:
     """Run an interactive live TUI session (fullscreen or scrollback)."""
     from fast_agent.human_input.elicitation_handler import use_live_elicitation_prompt
-
-    del agent_types, pinned_agent
 
     screen = startup_screen.get()
     startup = screen.workbench if screen is not None and live_mode == "fullscreen" else None
     # Textual captures sys.stdout for the life of an already-mounted workbench.
     # Use the original TTY for control sequences and subsequent Ctrl+O switches.
     output = startup.stdout if startup is not None else sys.stdout
-    if unwrap_tty_stream(output) is None or os.environ.get("TERM", "").lower() == "dumb":
+    if not plain and (
+        unwrap_tty_stream(output) is None or os.environ.get("TERM", "").lower() == "dumb"
+    ):
         raise ValueError("live interactive mode requires a non-dumb TTY stdout")
 
     if settings is None:
@@ -598,71 +563,42 @@ async def run_live_interactive(
         session_manager=eff_sm,
     )
     _drain_queued_startup_notices(reducer)
+    for name in available_agents:
+        agent, _ = _resolve_active_agent_and_llm(prompt_provider, name)
+        _add_agent_startup_notices(reducer, agent, active=name == default_agent)
 
     saved_displays: dict[int, tuple[Any, Any, Any, Any]] = {}
     use_display_fn = getattr(prompt_provider, "use_display", None)
     has_use_display = callable(use_display_fn)
 
     def _resolve_bound_agent(target_agent: str) -> Any:
-        if has_use_display:
+        if plain or has_use_display:
             agent, _ = _resolve_active_agent_and_llm(prompt_provider, target_agent)
             return agent
         return _rebind_agent_display(prompt_provider, target_agent, live_display, saved_displays)
 
-    watermarks_by_session: dict[str, Any] = {}
+    watermarks_by_session: dict[str, ReceiptWatermark] = {}
 
     async def _wrapped_send(raw_message: Any, target_agent: str) -> str:
         agent = _resolve_bound_agent(target_agent)
-        usage_acc = getattr(agent, "usage_accumulator", None) if agent is not None else None
-        if usage_acc is None and agent is not None and getattr(agent, "llm", None) is not None:
-            usage_acc = getattr(agent.llm, "usage_accumulator", None)
-        turns_before = len(getattr(usage_acc, "turns", ()) or ())
-        sub_acc = getattr(agent, "subagent_usage_accumulator", None) if agent is not None else None
-        sub_turns_before = len(getattr(sub_acc, "turns", ()) or ())
-        history_before = (
-            len(getattr(agent, "message_history", ()) or ()) if agent is not None else 0
-        )
-        turn_started_mono = time.perf_counter()
+        usage_acc = agent_usage_accumulator(agent)
+        turns_before = len(usage_acc.turns) if usage_acc is not None else 0
+        sub_acc = getattr(agent, "subagent_usage_accumulator", None)
+        sub_turns_before = len(sub_acc.turns) if sub_acc is not None else 0
+        history = getattr(agent, "message_history", ()) or ()
+        history_before = len(history)
+        previous_message = history[-1] if history else None
 
         sid, stitle = _current_session_meta(session_manager, harness_session)
-        # Pre-seed watermark for pre-watermark resumed sessions so already-finished historical
-        # `hc` workers from prior runs do not lump into the new turn's delta.
-        wm_init_key = sid or "__ephemeral__"
-        if wm_init_key not in watermarks_by_session and turns_before > 0 and eff_sm is not None:
-            with suppress(Exception):
-                from fast_agent.llm.turn_summary import ReceiptWatermark
-                from fast_agent.session.snapshot import session_receipt_watermark
-                from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
-
-                cur_sess_init = eff_sm.current_session
-                persisted_init = (
-                    session_receipt_watermark(cur_sess_init) if cur_sess_init is not None else None
-                )
-                if (
-                    persisted_init is None
-                    and cur_sess_init is not None
-                    and hasattr(cur_sess_init, "load_snapshot_unlocked")
-                ):
-                    persisted_init = (
-                        cur_sess_init.load_snapshot_unlocked().analysis.receipt_watermark
-                    )
-                if not persisted_init:
-                    seeded = {
-                        child.child_session_id: len(child.attempts)
-                        for child in collect_hc_child_ledger_snapshots(
-                            eff_sm, parent_agent_name=target_agent
-                        )
-                        if not child.running and child.attempts
-                    }
-                    watermarks_by_session[wm_init_key] = ReceiptWatermark.from_dict(seeded)
-
-        reducer.sync_world_from_provider(
+        previous_children = reducer.sync_world_from_provider(
             prompt_provider,
             target_agent,
             session_id=sid,
             session_title=stitle,
             session_manager=eff_sm,
         )
+        if turns_before and eff_sm is not None:
+            _receipt_watermark(watermarks_by_session, eff_sm.current_session, previous_children)
         aggregator = getattr(agent, "aggregator", None) if agent is not None else None
         # Keep the receipt's start offset fixed. Only the inspector advances per request.
         recorded = turns_before
@@ -690,7 +626,6 @@ async def run_live_interactive(
             ):
                 res = await send_func(raw_message, target_agent)
         finally:
-            turn_wall_s = max(0.001, time.perf_counter() - turn_started_mono)
             agent_after = _resolve_bound_agent(target_agent)
             _record_turn_usage_hops(
                 reducer,
@@ -709,15 +644,13 @@ async def run_live_interactive(
             try:
                 _finalize_turn_telemetry(
                     reducer=reducer,
-                    store=store,
                     agent_after=agent_after,
                     hc_children=hc_children,
                     turns_before=turns_before,
                     sub_turns_before=sub_turns_before,
-                    turn_wall_s=turn_wall_s,
-                    session_manager=session_manager,
-                    harness_session=harness_session,
+                    session_manager=eff_sm,
                     watermarks_by_session=watermarks_by_session,
+                    previous_message=previous_message,
                 )
             except Exception:
                 logger.debug(
@@ -728,7 +661,7 @@ async def run_live_interactive(
         if stop_reason == LlmStopReason.CANCELLED.value:
             raise asyncio.CancelledError()
         if stop_reason in (LlmStopReason.ERROR.value, LlmStopReason.TIMEOUT.value):
-            raise _LiveTurnOutcomeError(stop_detail or f"Generation stopped ({stop_reason})")
+            raise RuntimeError(stop_detail or f"Generation stopped ({stop_reason})")
         return res or ""
 
     controller = LiveSessionController(
@@ -742,6 +675,16 @@ async def run_live_interactive(
         current_agent=default_agent,
         available_agents=available_agents,
     )
+
+    if plain:
+        from fast_agent.ui.live.plain import run_plain_input
+
+        try:
+            with progress_display.paused():
+                return await run_plain_input(controller, default_prompt, settings)
+        finally:
+            if store.world.herdr_terminal_id:
+                release_agent()
 
     final_exit_reason: str | None = None
     scrollback_reply_id: str | None = None
@@ -797,6 +740,7 @@ async def run_live_interactive(
             prepare_live_terminal(settings)
         else:
             startup.stop_capture()
+        stack.enter_context(observe_stdio_startups(reducer.update_stdio_startup))
         stack.enter_context(use_tty_control_stream(output))
         stack.enter_context(
             capture_console_for_live(
@@ -826,9 +770,10 @@ async def run_live_interactive(
         )
         controller.rebuild_plugin_keymap()
         wake_task: asyncio.Task[None] | None = None
-        active_mode: Literal["fullscreen", "scrollback"] = (
-            "scrollback" if live_mode == "scrollback" else "fullscreen"
-        )
+        active_mode = live_mode
+        if active_mode == "scrollback" and not supports_interactive_scrollback():
+            reducer.add_notice("warning", "Scrollback requires a POSIX terminal. Using fullscreen.")
+            active_mode = "fullscreen"
         pending_prompt = default_prompt
         handoff = HostHandoff(detail=tui_settings.detail)
         shared_stream_renderer = PrimaryStreamRenderer(
@@ -836,6 +781,19 @@ async def run_live_interactive(
             glyph_mode=tui_settings.glyphs,
             disclosure=tui_settings.detail,
         )
+        # Count once, after history hydration, not on redraws or view switches.
+        # Don't use up the invitation if the startup header won't be visible.
+        if (
+            store.show_startup_screen
+            and not pending_prompt.strip()
+            and shared_stream_renderer.cols >= 48
+        ):
+            from fast_agent.cli.support_notice import record_live_start
+
+            store.world.show_support_link = record_live_start(
+                store.world.version, update_available=bool(store.world.latest_version)
+            )
+
         from fast_agent.ui.prompt.completion_adapter import CompletionAdapter
 
         loop = asyncio.get_running_loop()
@@ -857,6 +815,27 @@ async def run_live_interactive(
             progress_listener_name,
             LiveProgressBusListener(store=store, reducer=reducer),
         )
+        usage_task = None
+        if (
+            eff_sm is not None
+            and store.world.herdr_terminal_id
+            and not _resolve_no_home(prompt_provider)
+        ):
+            from fast_agent.integrations.hc_usage import monitor_native_usage
+
+            def worker_owner() -> tuple[Path, str] | None:
+                session = eff_sm.current_session
+                if session is None:
+                    return None
+                # A wake can target another agent, and Ctrl+G can change the selection mid-turn.
+                turn = store.active_turn
+                return session.directory, turn.agent_name if turn else controller.current_agent
+
+            usage_task = asyncio.create_task(
+                monitor_native_usage(
+                    worker_owner, controller.sync_world, running=eff_sm.running_native_workers
+                )
+            )
         try:
             while True:
                 shared_completion_adapter.update_context(
@@ -982,6 +961,10 @@ async def run_live_interactive(
                     break
         finally:
             observer_active = False
+            if usage_task is not None:
+                usage_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await usage_task
             with suppress(Exception):
                 event_bus.remove_listener(progress_listener_name)
             if wake_task is not None and not wake_task.done():
@@ -1103,10 +1086,13 @@ async def _run_stream_mode(
         return stream_session.terminal_interaction()
 
     command_io = LiveCommandIO(
+        live_mode="scrollback",
+        settings=settings,
         store=controller.store,
         prompt_text_callback=_stream_prompt_text,
         prompt_selection_callback=_stream_prompt_selection,
         run_sheet_callback=_stream_run_sheet,
+        open_mcp_config=controller.open_mcp_config,
         interactive_shell_callback=_stream_run_interactive_shell,
         terminal_interaction_callback=_stream_terminal_interaction,
         terminal_width_provider=lambda: max(40, renderer.cols),
@@ -1118,7 +1104,6 @@ async def _run_stream_mode(
         assert sess is not None
         outcome = await controller.dispatch_mid_turn_slash(
             raw_cmd,
-            mode="scrollback",
             command_io=command_io,
             is_turn_active_fn=lambda: sess.is_turn_active,
         )
@@ -1128,7 +1113,6 @@ async def _run_stream_mode(
     async def _submit_stream_turn(raw_text: Any) -> int:
         return await controller.execute_turn(
             raw_text,
-            mode="scrollback",
             command_io=command_io,
             cancel_uncancels_task=False,
             is_turn_active=False,
@@ -1157,6 +1141,7 @@ async def _run_stream_mode(
         immediate_slash_handler=_handle_immediate_mid_turn_slash,
         enable_clipboard_image_paste=_llm_supports_image_paste(init_llm),
         plugin_keymap=controller.plugin_keymap,
+        harness_sheet_builder=partial(controller.build_harness_sheet, command_io),
         on_agent_changed=lambda nxt: setattr(command_io, "agent_name", nxt),
         **shortcut_cbs,
     )

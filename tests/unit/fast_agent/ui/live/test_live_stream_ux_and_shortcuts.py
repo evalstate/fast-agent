@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
+from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import ReasoningEffortSetting, ReasoningEffortSpec
 from fast_agent.llm.text_verbosity import TextVerbositySpec
 from fast_agent.ui.live import renderers as renderers_mod
@@ -25,8 +26,13 @@ from fast_agent.ui.live.renderers import (
 from fast_agent.ui.live.runner import build_live_shortcut_callbacks
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.stream_session import StreamSession
-from fast_agent.ui.live.styles import UNICODE_GLYPHS
+from fast_agent.ui.live.styles import ASCII_GLYPHS, UNICODE_GLYPHS
 from tests.unit.fast_agent.ui.live.test_stream_renderer import RecordingStream, VirtualVT
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from fast_agent.llm.reasoning_effort import ReasoningEffortLevel
 
 
 def test_spinner_cadence_is_110ms_monotonic_and_immune_to_token_rate(
@@ -66,7 +72,7 @@ def test_spinner_cadence_is_110ms_monotonic_and_immune_to_token_rate(
 class _ConfigurableFakeLLM:
     def __init__(self) -> None:
         self.model_name = "gpt-5"
-        self.provider = "responses"
+        self.provider = Provider.RESPONSES
         self.service_tier_supported = True
         self.available_service_tiers = ("fast", "flex")
         self.service_tier: str | None = None
@@ -135,6 +141,155 @@ def test_reasoning_gauge_counts_only_the_active_models_supported_levels() -> Non
     assert gauge() == "⠰⠆"
     llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value="high")
     assert gauge() == "⠰⠶"
+
+    llm.model_name = "gpt-6.3-astra"
+    llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value="persistent")
+    for route in (Provider.RESPONSES, Provider.CODEX_RESPONSES):
+        llm.provider = route
+        reducer.sync_world_from_provider(provider, "fast-agent")
+        for glyphs in (ASCII_GLYPHS, UNICODE_GLYPHS):
+            bar = render_status_bar(store.world, cols=100, glyphs=glyphs)
+            prefix = ""
+            if route is Provider.CODEX_RESPONSES:
+                prefix = "inf:" if glyphs is ASCII_GLYPHS else "∞"
+            assert f" {prefix}gpt-6.3-astra persistent" in bar.plain
+            assert "Codex" not in bar.plain
+            assert "API" not in bar.plain
+
+
+@pytest.mark.asyncio
+async def test_f11_toggles_persistent_across_live_views_and_ctrl_x_l() -> None:
+    from io import StringIO
+
+    from fast_agent.llm.model_database import ModelDatabase
+    from fast_agent.ui.live.controller import LiveSessionController
+    from fast_agent.ui.live.status_bar import render_shortcuts_card
+    from fast_agent.ui.live.stream_terminal import TerminalInputParser
+    from fast_agent.ui.live.workbench_app import WorkbenchApp
+
+    store = SessionActivityStore()
+    llm = _ConfigurableFakeLLM()
+    llm.model_name = "gpt-6.3-astra"
+    agent = SimpleNamespace(name="agent", llm=llm, usage_accumulator=None)
+    controller = LiveSessionController(
+        store=store,
+        reducer=ActivityReducer(store),
+        prompt_provider=SimpleNamespace(_agent=lambda name: agent),
+        current_agent="agent",
+    )
+
+    def select(route: Provider, effort: ReasoningEffortLevel) -> None:
+        params = ModelDatabase.get_model_params(llm.model_name, provider=route)
+        assert params is not None and params.reasoning_effort_spec is not None
+        llm.provider = route
+        llm.reasoning_effort_spec = params.reasoning_effort_spec
+        llm.reasoning_effort = ReasoningEffortSetting(kind="effort", value=effort)
+        controller.sync_world()
+
+    def startup() -> str:
+        return render_status_bar(store.world, cols=80, show_startup_hints=True).plain
+
+    def help_card() -> str:
+        return "\n".join(row.plain for row in render_shortcuts_card(store.world, cols=120))
+
+    select(Provider.COPILOT, "high")
+    assert "F11" not in startup() and "F11" not in help_card()
+    stream = StreamSession(store, output_stream=StringIO(), **controller.build_shortcut_callbacks())
+    stream.set_buffer("draft")
+    parser = TerminalInputParser()
+
+    async def press(keys: bytes) -> None:
+        for event in parser.feed(keys):
+            await stream.handle_event(event)
+
+    await press(b"\x1b[23~")
+    assert store.world.reasoning_effort == "high"
+    select(Provider.CODEX_RESPONSES, "xhigh")
+    assert "F11 persistent" in startup()
+    assert "F11/^x l" in help_card()
+    await press(b"\x1b[23~")
+    assert store.world.reasoning_effort == "persistent"
+    assert "Codex subscription" in (stream._active_toast() or "")
+    assert stream.buffer == "draft"
+
+    # A fresh view builds fresh callbacks, but must remember the original effort.
+    app = WorkbenchApp(controller=controller, **controller.build_shortcut_callbacks())
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.press("f11")
+        assert store.world.reasoning_effort == "xhigh"
+        await pilot.press("ctrl+x", "l")
+        assert store.world.reasoning_effort == "persistent"
+
+    select(Provider.RESPONSES, "persistent")
+    assert "F11 leave persistent" in startup()
+    await press(b"\x18l")
+    assert store.world.reasoning_effort == "medium"  # API default, not the Codex selection
+    await press(b"\x1b[23~")
+    assert "OpenAI API billing" in (stream._active_toast() or "")
+    await press(b"\x18l")
+    assert store.world.reasoning_effort == "medium"
+    select(Provider.RESPONSES, "max")
+    await press(b"\x1b[17~")  # F6 cycles into persistent; F11 still restores the prior level.
+    assert store.world.reasoning_effort == "persistent"
+    await press(b"\x1b[23~")
+    assert store.world.reasoning_effort == "max"
+    assert stream.buffer == "draft"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_save", [False, True])
+@pytest.mark.parametrize("shortcut", ["on_cycle_reasoning", "on_toggle_persistent"])
+async def test_reasoning_shortcut_updates_resume_without_another_turn(
+    tmp_path: Path,
+    during_save: bool,
+    shortcut: Literal["on_cycle_reasoning", "on_toggle_persistent"],
+) -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
+    from fast_agent.context import Context
+    from fast_agent.llm.model_factory import ModelFactory
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.session import SessionManager
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    session = manager.create_session()
+    agent = LlmAgent(AgentConfig("worker"), context=Context())
+    try:
+        await agent.attach_llm(ModelFactory.create_factory("astra?reasoning=max"))
+        agent.load_message_history([Prompt.user("first question")])
+        callbacks = build_live_shortcut_callbacks(
+            prompt_provider=SimpleNamespace(agents={"worker": agent}),
+            reducer=ActivityReducer(SessionActivityStore()),
+            get_agent_name=lambda: "worker",
+            session_manager=manager,
+        )
+        cycle = callbacks[shortcut]
+        if during_save:
+            # The save captures the agent synchronously, then yields for staging.
+            # Change the selection on that first yield, before the journal commits.
+            asyncio.get_running_loop().call_soon(cycle)
+        await session.save_history(agent)
+        if not during_save:
+            cycle()
+
+        manager.release_session(session)
+        resumed = manager.load_session(session.session_id)
+        assert resumed is not None
+        saved = resumed.snapshot.continuation.agents["worker"]
+        assert saved.model_spec is not None
+        resolved = ModelFactory.resolve_model_spec(saved.model_spec)
+        assert resolved.provider is Provider.CODEX_RESPONSES
+        assert resolved.model_config.reasoning_effort == ReasoningEffortSetting(
+            kind="effort", value="persistent"
+        )
+        assert not list(resumed.directory.glob("*_previous.json"))
+    finally:
+        await agent.shutdown()
+        manager.close()
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,7 @@ from rich.style import Style
 from rich.text import Text
 
 from fast_agent.ui.context_usage_display import resolve_context_severity
+from fast_agent.ui.cost_display import format_cost
 from fast_agent.ui.live.animation import (
     _BRAILLE_BASE as _BRAILLE_BASE,
 )
@@ -42,7 +43,7 @@ from fast_agent.ui.live.animation import (
 from fast_agent.ui.live.animation import (
     render_diffuse_cloud_frame as render_diffuse_cloud_frame,
 )
-from fast_agent.ui.live.cost_inspector import format_cost, render_cost, turn_cost
+from fast_agent.ui.live.cost_inspector import render_cost, turn_cost
 from fast_agent.ui.live.inspector_view import (
     inference_turns,
     inspector_tab_bar,
@@ -850,6 +851,9 @@ def _render_sandbox_cell_parts(
                 RenderedBlockPart(kind="payload", text=highlighted, copy_artifact=script_artifact)
             )
 
+    for row in cell.literal_rows:
+        parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(Text(row, style=muted), cols)))
+
     has_stdout = bool(cell.stdout_text.strip())
     # Use the same start-order numbers as fullscreen and the /copy picker.
     # Keep raw child bodies out of permanent scrollback unless the script
@@ -1383,6 +1387,11 @@ def render_item_parts(
         return parts
 
     if isinstance(item, LifecycleNoticeItem):
+        if item.rich_text is not None:
+            rich = sanitize_rich_text_ansi16(item.rich_text, no_color=is_no_color)
+            if item.count > 1:
+                rich.append(f" ×{item.count}", style=muted)
+            return [RenderedBlockPart(kind="payload", text=rich)]
         if item.compaction is not None:
             c_lines = render_compaction_notice_lines(
                 item,
@@ -2328,7 +2337,7 @@ def render_inspector_lines(
             for srv in world.mcp_servers.values():
                 if srv.state in ("connected", "on-demand"):
                     glyph, s_style = g.done_dot, muted
-                elif srv.state in ("disconnected", "auth_expired"):
+                elif srv.unavailable:
                     glyph, s_style = g.fail, fail
                 else:
                     glyph, s_style = g.running, warn
@@ -2351,6 +2360,7 @@ def render_inspector_lines(
                 lines.extend(_wrap_cell_text(Text(f"  {tools} · {activity}", style=muted), cols))
         else:
             lines.append(_fit_line(Text("no MCP servers attached", style=muted), cols))
+            lines.extend(_wrap_cell_text(Text("  /connect · F5 MCP Config", style=strong), cols))
 
         ptc_status = "enabled" if world.ptc_enabled else "disabled"
         keys_str = ", ".join(
@@ -2361,6 +2371,44 @@ def render_inspector_lines(
                 Text(f"ptc: {ptc_status} · stored(): {keys_str or 'none'}", style=muted), cols
             )
         )
+        if world.sandbox_helpers:
+            helpers = world.sandbox_helpers
+            unavailable = sum(1 for helper in helpers if helper.native and helper.reason)
+            if unavailable:
+                callable_count = sum(1 for helper in helpers if helper.native and not helper.reason)
+                header = (
+                    f"Helpers · {len(helpers)} "
+                    f"({callable_count} callable, {unavailable} unavailable)"
+                )
+            else:
+                header = f"Helpers · {len(helpers)}"
+            lines.append(_fit_line(Text(header, style=strong), cols))
+            for helper in helpers:
+                signature = sanitize_display_text(helper.signature, preserve_newlines=False)
+                if len(signature) > 180:
+                    signature = signature[:179] + "…"
+                row = Text("  " + signature, style=strong)
+                pin = f"@{helper.revision[:10]}"
+                details = [sanitize_display_text(helper.provenance, preserve_newlines=False)]
+                if row.cell_len + 2 + len(pin) <= cols:
+                    row.append(f"  {pin}", style=muted)
+                else:
+                    details.insert(0, pin)
+                lines.extend(_wrap_cell_text(row, cols))
+                detail = Text("    " + " · ".join(details), style=muted)
+                status = sanitize_display_text(helper.status, preserve_newlines=False)
+                if helper.native:
+                    status += f" · {helper.usage}"
+                status_style = warn if helper.saved_in is None or helper.reason else muted
+                if detail.cell_len + 3 + len(status) > cols:
+                    lines.extend(_wrap_cell_text(detail, cols))
+                    detail = Text("    " + status, style=status_style)
+                else:
+                    detail.append(" · " + status, style=status_style)
+                lines.extend(_wrap_cell_text(detail, cols))
+            lines.extend(
+                _wrap_cell_text(Text("/helpers for source, log, diff & export", style=muted), cols)
+            )
         lines.append(
             _fit_line(Text("/mcp for channels, timelines & capabilities", style=muted), cols)
         )
@@ -2775,19 +2823,6 @@ def _subagent_group_elapsed(item: SubagentGroupItem) -> float:
     return max(0.0, max(ends) - min(starts))
 
 
-def _local_session_uri(session_id: str) -> str | None:
-    if not session_id:
-        return None
-    for base in (Path.cwd() / ".fast-agent" / "sessions", Path.home() / ".fast-agent" / "sessions"):
-        cand = base / session_id
-        try:
-            if cand.exists():
-                return cand.resolve().as_uri()
-        except OSError:
-            continue
-    return None
-
-
 _SUBAGENT_SPINNER_UNICODE: tuple[str, ...] = ("⠶", "⠷", "⠯", "⠟", "⠻", "⠽", "⠾")
 _SUBAGENT_SPINNER_ASCII: tuple[str, ...] = ("*", "+", "x", "+")
 
@@ -2914,15 +2949,7 @@ def _render_subagent_row(
         if summary:
             line.append(f"  {summary}", style=fail_s if is_failed else text_s)
         if row.child_session_id and (cols >= 98 or detail == "detail"):
-            uri = _local_session_uri(row.child_session_id)
-            line.append("  ")
-            if uri:
-                line.append(
-                    f"session {row.child_session_id} {glyphs.ext_link}",
-                    style=make_link_style(uri, no_color=no_color),
-                )
-            else:
-                line.append(f"session {row.child_session_id}", style=peer_s)
+            line.append(f"  session {row.child_session_id}", style=peer_s)
         return _fit_line(line, cols), art
 
     # Monotonic responsive column shedding (>=98, 84-97, 72-83, <72)

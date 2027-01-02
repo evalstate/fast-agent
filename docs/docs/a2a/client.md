@@ -113,8 +113,8 @@ relative_card_path: "/.well-known/agent-card.json"
 For Hugging Face URLs (`hf.co`, `huggingface.co`, and `*.hf.space`),
 fast-agent has two different auth policies:
 
-- Ambient Hugging Face auth discovers `HF_TOKEN` or the local Hub login and adds
-  it only to Hugging Face URLs. It uses `Authorization` for `hf.co` and
+- Ambient Hugging Face auth uses the [selected Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity)
+  only for Hugging Face URLs. It uses `Authorization` for `hf.co` and
   `huggingface.co`, and `X-HF-Authorization` for `*.hf.space`. This is intended
   for ordinary HF MCP calls and Space apps that consume the caller's HF token
   without taking over app-level `Authorization`.
@@ -124,9 +124,9 @@ fast-agent has two different auth policies:
 
 For `*.hf.space` A2A URLs, fast-agent first fetches the public AgentCard. If the
 card advertises HTTP bearer security and no explicit headers were configured,
-the client treats the Space as a protected endpoint: a discovered local
-`HF_TOKEN`/Hub login is sent as `Authorization`, not `X-HF-Authorization`. If no
-local token is available and OAuth is allowed, the client uses the OAuth flow.
+the client treats the Space as a protected endpoint: it sends the selected
+Hub token as `Authorization`, not `X-HF-Authorization`. If no token is
+available and OAuth is allowed, the client uses the OAuth flow.
 
 When a remote AgentCard advertises OAuth2 or OpenID Connect security schemes,
 fast-agent can reuse the existing browser OAuth flow. If `auth` is omitted, the
@@ -231,7 +231,7 @@ input received: blue
 ```
 
 Between turns, open `/a2a tasks` in Live to inspect the context ID, task ID and
-current state. In the classic interface, use `/a2a status`.
+current state.
 
 ### Turn Continuation Recording
 

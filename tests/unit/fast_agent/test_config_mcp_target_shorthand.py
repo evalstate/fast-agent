@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from fast_agent.config import MCPServerSettings, MCPSettings, Settings, load_yaml_mapping
+from fast_agent.mcp.server_declaration import MCPServerDeclaration
 
 
 def test_default_mcp_settings_are_per_settings_instance() -> None:
@@ -61,22 +62,73 @@ def test_mcp_source_and_effective_views_preserve_shorthand_and_redact_secrets() 
     assert effective["docs"]["_provenance"]["protocol_mode"] == "mcp.defaults"
 
 
-def test_wrapping_mcp_settings_preserves_source_declarations_and_provenance() -> None:
+@pytest.mark.parametrize("url_field", ["target", "url"])
+def test_wrapping_mcp_settings_preserves_token_headers_and_source(url_field: str) -> None:
     original = MCPSettings.model_validate(
         {
             "servers": {
                 "docs": {
-                    "target": "https://example.com/mcp",
+                    url_field: "https://example.com",
+                    "access_token": "secret-token",
+                    "headers": {"X-Tenant": "engineering"},
                 }
             }
         }
     )
 
-    wrapped = Settings(mcp=original)
+    wrapped = Settings(mcp=original, _env_file=None)
 
     assert wrapped.mcp is not None
-    assert wrapped.mcp.source_server_view() == {"docs": {"target": "https://example.com/mcp"}}
-    assert wrapped.mcp.effective_server_view()["docs"]["_provenance"]["url"] == "target"
+    assert wrapped.mcp.servers["docs"].headers == {
+        "X-Tenant": "engineering",
+        "Authorization": "Bearer secret-token",
+    }
+    assert wrapped.mcp.source_server_view()["docs"] == {
+        url_field: "https://example.com",
+        "access_token": "[REDACTED]",
+        "headers": {"X-Tenant": "engineering"},
+    }
+    effective = wrapped.mcp.effective_server_view()["docs"]
+    assert effective["url"] == "https://example.com/mcp"
+    assert effective["headers"]["Authorization"] == "[REDACTED]"
+    assert effective["access_token"] == "[REDACTED]"
+    assert effective["_provenance"]["url"] == ("target" if url_field == "target" else "declaration")
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+def test_typed_servers_keep_generated_auth_and_implicit_transport(wrap: bool) -> None:
+    servers = {
+        "docs": MCPServerSettings(url="https://example.com", access_token="secret-token"),
+        "mail": MCPServerSettings(
+            management="provider", connector_id="connector_gmail", access_token="provider-token"
+        ),
+    }
+    mcp = MCPSettings(servers=servers) if wrap else {"servers": servers}
+    wrapped = Settings(mcp=mcp, _env_file=None)
+
+    assert wrapped.mcp is not None
+    assert wrapped.mcp.servers["docs"].headers == {"Authorization": "Bearer secret-token"}
+    assert wrapped.mcp.servers["mail"].connector_id == "connector_gmail"
+    assert "headers" not in wrapped.mcp.source_server_view()["docs"]
+    effective = wrapped.mcp.effective_server_view()["docs"]
+    assert effective["_provenance"]["headers"] == "model_default"
+    assert servers["docs"].headers == {"Authorization": "Bearer secret-token"}
+
+
+def test_wrapping_resolved_mcp_preserves_nested_edits_and_server_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = MCPSettings(servers={"docs": MCPServerSettings(command="echo")})
+    original.client.auto_sampling = False
+    original.diagnostics.timeline.steps = 42
+    monkeypatch.setenv("MCP__SERVERS__DOCS__LOAD_ON_START", "false")
+
+    wrapped = Settings(mcp=original, _env_file=None)
+
+    assert wrapped.mcp is not None
+    assert wrapped.mcp.client.auto_sampling is False
+    assert wrapped.mcp.diagnostics.timeline.steps == 42
+    assert wrapped.mcp.servers["docs"].load_on_start is True
 
 
 def test_config_mcp_target_shorthand_url_expansion() -> None:
@@ -121,6 +173,57 @@ def test_mcp_server_settings_rejects_forced_modern_over_legacy_sse() -> None:
                 "protocol_mode": "modern",
             }
         )
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        pytest.param({"target": "https://example.com/sse"}, id="target"),
+        pytest.param({"transport": "sse", "url": "https://example.com/sse"}, id="explicit"),
+        pytest.param(MCPServerSettings(transport="sse", url="https://example.com/sse"), id="typed"),
+    ],
+)
+def test_mcp_settings_rejects_inherited_modern_over_legacy_sse(
+    server: dict[str, str] | MCPServerSettings,
+) -> None:
+    with pytest.raises(ValidationError, match="not supported with legacy SSE"):
+        MCPSettings.model_validate(
+            {"defaults": {"protocol_mode": "modern"}, "servers": {"demo": server}}
+        )
+
+
+def test_shorthand_null_uses_builtin_value_while_omitted_fields_inherit() -> None:
+    mcp = MCPSettings.model_validate(
+        {
+            "defaults": {"protocol_mode": "modern", "include_instructions": False},
+            "servers": {"stream": {"target": "https://example.com/sse", "protocol_mode": None}},
+        }
+    )
+    assert mcp.servers["stream"].protocol_mode == "auto"
+    assert mcp.servers["stream"].include_instructions is False
+
+
+def test_card_declaration_validates_inherited_protocol() -> None:
+    declaration = MCPServerDeclaration(target="https://example.com/sse")
+    with pytest.raises(ValidationError, match="not supported with legacy SSE"):
+        declaration.materialize(
+            source_path="mcp_connect.docs", defaults={"protocol_mode": "modern"}
+        )
+
+
+@pytest.mark.parametrize("protocol_mode", ["legacy", "auto"])
+def test_mcp_server_protocol_mode_overrides_inherited_modern_for_sse(protocol_mode: str) -> None:
+    settings = MCPSettings.model_validate(
+        {
+            "defaults": {"protocol_mode": "modern"},
+            "servers": {
+                "demo": {"target": "https://example.com/sse", "protocol_mode": protocol_mode}
+            },
+        }
+    )
+
+    assert settings.servers["demo"].transport == "sse"
+    assert settings.servers["demo"].protocol_mode == protocol_mode
 
 
 def test_config_mcp_target_shorthand_preserves_operational_siblings() -> None:
@@ -306,38 +409,22 @@ def test_target_shorthand_with_access_token_keeps_synthesized_authorization_head
     assert demo.headers == {"Authorization": "Bearer secret-token"}
 
 
-def test_resolved_target_serialization_filters_padded_synthesized_authorization_header() -> None:
-    resolved_settings = MCPServerSettings.model_construct(
-        name="demo",
-        transport="http",
-        url="https://demo.hf.space/mcp",
-        management="client",
-        access_token="secret-token",
-        headers={" Authorization ": "Bearer secret-token"},
-    )
-
-    payload = MCPSettings._serialize_resolved_target_settings(resolved_settings)
-
-    assert payload["headers"] is None
-
-
-def test_access_token_conflicts_with_explicit_authorization_header() -> None:
-    with pytest.raises(ValidationError) as exc_info:
-        Settings.model_validate(
+@pytest.mark.parametrize("url_field", ["target", "url"])
+def test_access_token_conflicts_with_explicit_authorization_header(url_field: str) -> None:
+    with pytest.raises(
+        ValidationError, match=r"access_token cannot be combined with headers\.Authorization"
+    ):
+        MCPSettings.model_validate(
             {
-                "mcp": {
-                    "servers": {
-                        "demo": {
-                            "url": "https://example.com",
-                            "access_token": "token-123",
-                            "headers": {"Authorization": "Bearer override"},
-                        }
+                "servers": {
+                    "demo": {
+                        url_field: "https://example.com",
+                        "access_token": "token-123",
+                        "headers": {" Authorization ": "Bearer token-123"},
                     }
                 }
             }
         )
-
-    assert "access_token cannot be combined with headers.Authorization" in str(exc_info.value)
 
 
 def test_provider_managed_rejects_prompt_and_resource_settings() -> None:
@@ -436,6 +523,28 @@ def test_provider_managed_connector_rejects_unknown_connector_id() -> None:
         )
 
     assert "connector_id must be one of:" in str(exc_info.value)
+
+
+def test_merged_mcp_server_uses_first_yaml_source_then_explicit_overrides(tmp_path) -> None:
+    path = tmp_path / "fast-agent.yaml"
+    path.write_text(
+        """\
+mcp:
+  servers:
+    first: &first {command: echo, args: [first]}
+    second: &second {command: python, args: [second]}
+    merged:
+      <<: [*first, *second]
+      args: [explicit]
+""",
+        encoding="utf-8",
+    )
+
+    settings = Settings.model_validate(load_yaml_mapping(path))
+    assert settings.mcp is not None
+    server = settings.mcp.servers["merged"]
+    assert server.command == "echo"
+    assert server.args == ["explicit"]
 
 
 def test_load_yaml_mapping_resolves_provider_access_token_env(

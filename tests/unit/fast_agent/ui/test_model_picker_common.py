@@ -20,10 +20,6 @@ from fast_agent.llm.model_overlays import load_model_overlay_registry
 from fast_agent.llm.model_selection import CatalogModelEntry
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.model_picker_common import (
-    GENERIC_CUSTOM_MODEL_SENTINEL,
-    LLAMACPP_IMPORT_SENTINEL,
-    LLAMACPP_PROVIDER_KEY,
-    ModelOption,
     ModelPickerSnapshot,
     ProviderOption,
     build_snapshot,
@@ -36,7 +32,6 @@ from fast_agent.ui.model_picker_common import (
     model_options_for_provider,
     provider_activation_action,
     provider_credential_summary,
-    provider_option_count_label,
 )
 
 if TYPE_CHECKING:
@@ -49,30 +44,6 @@ def _overlay_group(snapshot: ModelPickerSnapshot):
 
 def _provider_option(snapshot: ModelPickerSnapshot, provider: Provider) -> ProviderOption:
     return next(option for option in snapshot.providers if option.provider == provider)
-
-
-def test_generic_provider_uses_custom_local_model_option() -> None:
-    snapshot = build_snapshot()
-
-    options = model_options_for_provider(snapshot, Provider.GENERIC, source="curated")
-
-    assert options == [
-        ModelOption(
-            spec=GENERIC_CUSTOM_MODEL_SENTINEL,
-            label="Enter local model string (e.g. llama3.2)",
-        )
-    ]
-
-
-def test_refer_to_docs_provider_uses_synthetic_setup_option() -> None:
-    options = model_options_for_provider(build_snapshot(), Provider.OPENROUTER, source="curated")
-
-    assert options == [
-        ModelOption(
-            spec="openrouter.refer-to-docs",
-            label="Refer to docs (provider-specific setup)",
-        )
-    ]
 
 
 def test_format_catalog_model_entry_label_includes_tags_and_description() -> None:
@@ -221,66 +192,6 @@ def test_openresponses_models_do_not_report_web_search_support() -> None:
 
     assert capabilities.provider == Provider.OPENRESPONSES
     assert capabilities.web_search_supported is False
-
-
-def test_provider_option_count_label_names_curated_models() -> None:
-    option = ProviderOption(
-        provider=Provider.ANTHROPIC,
-        active=True,
-        curated_entries=(CatalogModelEntry(alias="sonnet", model="anthropic.sonnet"),),
-    )
-
-    assert provider_option_count_label(option) == "1 curated model"
-
-    plural_option = ProviderOption(
-        provider=Provider.ANTHROPIC,
-        active=True,
-        curated_entries=(
-            CatalogModelEntry(alias="sonnet", model="anthropic.sonnet"),
-            CatalogModelEntry(alias="haiku", model="anthropic.haiku"),
-        ),
-    )
-
-    assert provider_option_count_label(plural_option) == "2 curated models"
-
-
-def test_provider_option_count_label_names_overlay_groups() -> None:
-    option = ProviderOption(
-        provider=None,
-        active=True,
-        curated_entries=(CatalogModelEntry(alias="one", model="responses.one", local=True),),
-        key="overlays",
-        display_name="Overlays",
-        overlay_group=True,
-    )
-
-    assert provider_option_count_label(option) == "1 overlay"
-
-    plural_option = ProviderOption(
-        provider=None,
-        active=True,
-        curated_entries=(
-            CatalogModelEntry(alias="one", model="responses.one", local=True),
-            CatalogModelEntry(alias="two", model="responses.two", local=True),
-        ),
-        key="overlays",
-        display_name="Overlays",
-        overlay_group=True,
-    )
-
-    assert provider_option_count_label(plural_option) == "2 overlays"
-
-
-def test_provider_option_count_label_names_llamacpp_import_flow() -> None:
-    option = ProviderOption(
-        provider=None,
-        active=False,
-        curated_entries=(),
-        key=LLAMACPP_PROVIDER_KEY,
-        display_name="llama.cpp",
-    )
-
-    assert provider_option_count_label(option) == "import flow"
 
 
 def test_provider_credential_summary_accepts_provider_specific_fallbacks() -> None:
@@ -488,59 +399,6 @@ def test_build_snapshot_shows_empty_overlay_group_even_without_overlays(tmp_path
             os.environ["FAST_AGENT_HOME"] = previous_home
 
 
-def test_build_snapshot_includes_llamacpp_import_flow(tmp_path: Path) -> None:
-    empty_home = tmp_path / ".fast-agent"
-    empty_home.mkdir(parents=True, exist_ok=True)
-    previous_home = os.environ.get("FAST_AGENT_HOME")
-    os.environ["FAST_AGENT_HOME"] = str(empty_home)
-    try:
-        snapshot = build_snapshot(config_payload={})
-    finally:
-        reset_home = tmp_path / ".empty-fast-agent-llamacpp"
-        reset_home.mkdir(parents=True, exist_ok=True)
-        load_model_overlay_registry(start_path=tmp_path, home=reset_home)
-        if previous_home is None:
-            os.environ.pop("FAST_AGENT_HOME", None)
-        else:
-            os.environ["FAST_AGENT_HOME"] = previous_home
-
-    option = next(
-        provider for provider in snapshot.providers if provider.option_key == LLAMACPP_PROVIDER_KEY
-    )
-
-    assert option.display_name == "llama.cpp"
-    assert option.active is False
-    assert model_options_for_option(option, source="curated") == [
-        ModelOption(
-            spec=LLAMACPP_IMPORT_SENTINEL,
-            label="Discover local llama.cpp models and write overlay",
-        )
-    ]
-
-    option_keys = [provider.option_key for provider in snapshot.providers]
-    assert (
-        option_keys.index(LLAMACPP_PROVIDER_KEY)
-        == option_keys.index(Provider.DEEPSEEK.config_name) - 1
-    )
-
-    generic_option = next(
-        provider
-        for provider in snapshot.providers
-        if provider.option_key == Provider.GENERIC.config_name
-    )
-    assert generic_option.display_name == "Generic (ollama)"
-
-
-def test_build_snapshot_places_deepseek_under_llamacpp() -> None:
-    snapshot = build_snapshot(config_payload={})
-    option_keys = [provider.option_key for provider in snapshot.providers]
-
-    assert (
-        option_keys.index(Provider.DEEPSEEK.config_name)
-        == option_keys.index(LLAMACPP_PROVIDER_KEY) + 1
-    )
-
-
 def test_build_snapshot_includes_native_zai_provider() -> None:
     snapshot = build_snapshot(config_payload={})
     option = next(
@@ -625,20 +483,6 @@ def test_has_explicit_provider_prefix_handles_supported_delimiters() -> None:
     assert has_explicit_provider_prefix("gpt-4.1") is False
     assert has_explicit_provider_prefix("openai") is False
     assert has_explicit_provider_prefix("unknown/model") is False
-
-
-def test_refer_to_docs_providers_show_docs_option() -> None:
-    snapshot = build_snapshot(config_payload={})
-    option = next(
-        provider for provider in snapshot.providers if provider.provider == Provider.AZURE
-    )
-
-    assert model_options_for_option(option, source="curated") == [
-        ModelOption(
-            spec="azure.refer-to-docs",
-            label="Refer to docs (provider-specific setup)",
-        )
-    ]
 
 
 def test_build_snapshot_loads_overlays_relative_to_config_path(tmp_path: Path) -> None:

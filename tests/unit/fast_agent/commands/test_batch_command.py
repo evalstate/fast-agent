@@ -201,19 +201,37 @@ def test_batch_run_missing_file_reports_error_without_traceback(
 
 
 @pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("--limit", "-1"),
+        ("--offset", "-1"),
+        ("--sample", "-1"),
+        ("--seed", "-1"),
+        ("--max-errors", "-1"),
+        ("--parallel", "0"),
+        ("--progress-every", "0"),
+        ("--trackio-every", "0"),
+    ],
+)
+def test_batch_run_rejects_invalid_numbers_before_checking_input(
+    tmp_path: Path, option: str, value: str
+) -> None:
+    output_path = tmp_path / "out.jsonl"
+    result = _invoke_batch(
+        tmp_path,
+        input_arg=tmp_path / "missing.jsonl",
+        output_path=output_path,
+        extra_args=[option, value],
+    )
+
+    assert result.exit_code == 2, result.output
+    assert option in strip_ansi(result.output)
+    assert not output_path.exists()
+
+
+@pytest.mark.parametrize(
     ("setup_fn", "expected_exit_code", "expected_error"),
     [
-        pytest.param(
-            lambda tmp: (
-                tmp / "rows.jsonl",
-                tmp / "out.jsonl",
-                "passthrough",
-                ["--project", "demo", "--trackio-every", "0"],
-            ),
-            None,
-            "--trackio-every must be greater than zero",
-            id="trackio-every-must-be-positive",
-        ),
         pytest.param(
             lambda tmp: (
                 tmp / "rows.jsonl",

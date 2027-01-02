@@ -257,6 +257,7 @@ class ShellRuntime:
         canonical_ptc: bool = False,
     ) -> None:
         self._working_directory = str(working_directory) if working_directory is not None else None
+        self._session_working_directory: Path | None = None
         self._environment = shell_environment or LocalShellExecutor(
             logger=logger,
             timeout_seconds=timeout_seconds,
@@ -688,6 +689,33 @@ class ShellRuntime:
     def set_working_directory(self, working_directory: Path | None) -> None:
         """Set the working directory used for shell execution."""
         self._working_directory = str(working_directory) if working_directory is not None else None
+
+    def bind_session_working_directory(self, cwd: Path) -> None:
+        """Set the ACP base for local shell cwd values without rewriting commands."""
+        self._session_working_directory = cwd
+        if isinstance(self._environment, LocalShellExecutor):
+            self._environment.bind_session_working_directory(cwd)
+
+    def permission_arguments(
+        self, name: str, arguments: dict[str, Any] | None, tool_use_id: str | None
+    ) -> dict[str, Any] | None:
+        """Show the resolved cwd for command approval, including tools with no cwd parameter."""
+        if self._session_working_directory is None or not self._is_execute_tool(name):
+            return arguments
+        programmatic = is_programmatic_tool_call(tool_use_id)
+        try:
+            payload = pop_check_argument(arguments)[0] if programmatic else arguments
+            parsed = self._parse_execute_tool_arguments(name, payload, programmatic=programmatic)
+        except ValueError:
+            return arguments
+        if parsed is None:
+            return arguments
+        return {**(arguments or {}), "cwd": self._resolve_managed_working_directory(parsed.cwd)}
+
+    def _direct_working_directory(self, cwd: str | Path | None) -> str | Path | None:
+        if self._session_working_directory is not None:
+            return self._resolve_managed_working_directory(str(cwd) if cwd is not None else None)
+        return cwd if cwd is not None else self._working_directory
 
     def runtime_info(self) -> ShellRuntimeInfo:
         """Best-effort detection of the shell runtime used for execution.
@@ -1131,7 +1159,11 @@ class ShellRuntime:
         execution = await self._environment.execute(
             ShellExecutionRequest(
                 command=command,
-                cwd=str(cwd) if cwd is not None else self._working_directory,
+                cwd=(
+                    str(directory)
+                    if (directory := self._direct_working_directory(cwd)) is not None
+                    else None
+                ),
                 env=env,
                 timeout=self._timeout_seconds if timeout is None else timeout,
             ),
@@ -1252,7 +1284,12 @@ class ShellRuntime:
         base_cwd = self._working_directory or self._environment.cwd
         runtime_info = self.runtime_info()
         if runtime_info.kind == "local":
-            base_path = Path(base_cwd)
+            if self._session_working_directory is not None:
+                base_path = self._session_working_directory
+                if requested_cwd is None and self._working_directory is not None:
+                    base_path /= Path(self._working_directory)
+            else:
+                base_path = Path(base_cwd)
             if not base_path.is_absolute():
                 # Relative to the process, as the local executor resolved it: the executor's
                 # cwd is already this directory, so joining onto it would double it.
@@ -2012,7 +2049,7 @@ class ShellRuntime:
         return await execute_shell(
             self._environment,
             command,
-            cwd=cwd if cwd is not None else self._working_directory,
+            cwd=self._direct_working_directory(cwd),
             env=env,
             timeout=self._timeout_seconds if timeout is None else timeout,
         )
@@ -2250,9 +2287,7 @@ class ShellRuntime:
                 executor=self._environment,
             )
 
-        progress_context = (
-            progress_display.paused(keep_dock=True) if display_tools_enabled() else nullcontext()
-        )
+        progress_context = progress_display.paused() if display_tools_enabled() else nullcontext()
         process: ManagedShellProcess | None = None
         with progress_context:
             try:

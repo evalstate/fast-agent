@@ -1,0 +1,17 @@
+{
+  "messages": [
+    {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+    {
+      "role": "assistant",
+      "content": [{"type": "text", "text": "done"}],
+      "channels": {
+        "fast-agent-usage": [
+          {
+            "type": "text",
+            "text": "{\"schema\":\"fast-agent.usage/v2\",\"provider_attempts\":[{\"provider\":\"openai\",\"usage_schema\":\"openai-chat\",\"model\":\"test\",\"prompt\":{\"total\":100,\"cache_read\":10,\"cache_write\":0},\"completion\":{\"total\":20,\"reasoning\":5},\"raw_usage\":{\"prompt_tokens\":100,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":10,\"cache_write_tokens\":0},\"completion_tokens_details\":{\"reasoning_tokens\":5}}}]}"
+          }
+        ]
+      }
+    }
+  ]
+}

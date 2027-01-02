@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -14,14 +13,16 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.constants import FAST_AGENT_PTC_CALLS
 from fast_agent.history.history_exporter import HistoryExporter
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_serialization import load_messages, save_messages, to_json
+from fast_agent.mcp.prompt_serialization import save_messages, to_json
 from fast_agent.ptc.transcript import ChildSnapshot, SandboxResult
 from fast_agent.session import SessionManager
+from fast_agent.session.inspection import inspect_session
 from fast_agent.session.trace_export_models import ExportRequest
 from fast_agent.session.trace_exporter import SessionTraceExporter
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.session import Session
@@ -30,7 +31,9 @@ if TYPE_CHECKING:
 @pytest.fixture
 def session(tmp_path: Path) -> Iterator[Session]:
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
     try:
         yield manager.create_session()
@@ -78,11 +81,8 @@ async def test_checkpoint_then_full_save_preserves_transcript_only_in_metadata(
     for checkpoint in (True, False):
         path = await session.save_history(_agent(messages), checkpoint=checkpoint)
         assert path is not None
-        payload = json.loads(Path(path).read_bytes())
-        assert "sentinel" in json.dumps(payload["metadata"])
-        assert "sentinel" not in json.dumps(payload["messages"])
-
-        messages = load_messages(path)
+        messages = inspect_session(session.directory).messages("main")
+        assert "sentinel" not in to_json(messages)
         assert messages[-1].tool_results is not None
         result = messages[-1].tool_results["s"]
         assert isinstance(result, SandboxResult)
@@ -93,7 +93,7 @@ async def test_checkpoint_then_full_save_preserves_transcript_only_in_metadata(
 async def test_public_exports_omit_restored_transcript(session: Session, tmp_path: Path) -> None:
     path = await session.save_history(_agent(_history()))
     assert path is not None
-    messages = load_messages(path)
+    messages = inspect_session(session.directory).messages("main")
     agent = _agent(messages)
 
     raw = tmp_path / "raw.json"
@@ -101,8 +101,10 @@ async def test_public_exports_omit_restored_transcript(session: Session, tmp_pat
     exported = tmp_path / "export.json"
     await HistoryExporter.save(agent, str(exported), compact=True)
     external = tmp_path / "external.json"
-    await session.save_history(agent, filename=str(external))
-    for text in (to_json(messages), raw.read_text(), exported.read_text(), external.read_text()):
+    with pytest.raises(ValueError, match="use history export"):
+        await session.save_history(agent, filename=str(external))
+    assert not external.exists()
+    for text in (to_json(messages), raw.read_text(), exported.read_text()):
         assert "sentinel" not in text
         assert "metadata" not in json.loads(text)
         assert "visible" in text

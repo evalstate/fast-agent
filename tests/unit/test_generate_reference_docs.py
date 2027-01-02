@@ -108,6 +108,27 @@ def test_models_reference_uses_reasoning_query_parameter() -> None:
 
     assert "Example: `grok?reasoning=high`" in reference
     assert "Example: `grok.high`" not in reference
+    astra = next(line for line in reference.splitlines() if line.startswith("| `astra` |"))
+    assert "`codexresponses`" in astra and "`persistent`" in astra
+    public = next(line for line in reference.splitlines() if line.startswith("| `gpt63astra` |"))
+    assert "`responses`" in public and "`persistent`" in public
+
+
+def test_models_reference_examples_select_the_advertised_route() -> None:
+    from fast_agent.llm.model_factory import ModelFactory
+
+    reference = _load_generator().generate_models_reference()
+    rows = [line for line in reference.splitlines() if line.startswith("| `")]
+    assert rows
+    for row in rows:
+        label, provider, *_ = re.findall(r"`([^`]+)`", row)
+        selected = ModelFactory.parse_model_string(label, presets=ModelFactory.MODEL_PRESETS)
+        assert selected.provider.config_name == provider, label
+        for example in re.findall(r"Example: `([^`]+)`", row):
+            parsed = ModelFactory.parse_model_string(example, presets=ModelFactory.MODEL_PRESETS)
+            assert (parsed.provider, parsed.model_name) == (selected.provider, selected.model_name)
+
+    assert "| `hf.google/gemma-4-31b-it` | `hf` |" in reference
 
 
 def test_compaction_snippets_use_compaction_settings_defaults() -> None:
@@ -177,7 +198,7 @@ def test_ptc_model_defaults_match_catalog_policy() -> None:
     for name in ModelDatabase.MODELS:
         params = ModelDatabase.get_model_params(name)
         assert params is not None
-        assert (name in documented) is params.ptc_enabled, name
+        assert (name not in documented) is params.ptc_enabled, name
     overrides = {
         route: value == "on"
         for route, value in re.findall(r"^- `([^`]+)`: \*\*(on|off)\*\*$", snippet, re.MULTILINE)
@@ -186,5 +207,5 @@ def test_ptc_model_defaults_match_catalog_policy() -> None:
         params = ModelDatabase.get_model_params(name, provider=provider)
         assert params is not None
         route = f"{provider.value}.{name}"
-        assert overrides.pop(route, name in documented) is params.ptc_enabled, route
+        assert overrides.pop(route, name not in documented) is params.ptc_enabled, route
     assert not overrides, f"Unknown provider defaults: {overrides}"

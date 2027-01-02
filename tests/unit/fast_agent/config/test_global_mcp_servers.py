@@ -46,7 +46,7 @@ def test_global_servers_are_detached_and_only_use_their_own_secrets(
               headers: {X-Config-Header: global-config}
               load_on_start: true
             fetch: {target: uvx mcp-server-fetch}
-            shared: {target: https://global.example.invalid/mcp}
+            shared: {target: https://global.example.invalid/mcp, auto_connect: true}
         """,
     )
     _write_yaml(
@@ -80,12 +80,49 @@ def test_global_servers_are_detached_and_only_use_their_own_secrets(
     assert servers["shared"].url == "https://project.example.invalid/mcp"
     assert servers["shared"].headers == {"X-Test-Token": "project-token"}
     assert servers["shared"].load_on_start
+    assert not servers["shared"].auto_connect
     assert not servers["fetch"].load_on_start
     assert not servers["docs"].load_on_start
     assert servers["docs"].headers == {
         "X-Config-Header": "global-config",
         "X-Test-Token": "global-token",
     }
+
+
+def test_global_auto_connect_is_opt_in_and_keeps_explicit_load_policy(
+    global_home: Path, tmp_path: Path
+) -> None:
+    _write_yaml(
+        global_home / "fast-agent.yaml",
+        """
+        mcp:
+          servers:
+            docs: {target: https://docs.example.invalid/mcp, auto_connect: true}
+            enabled: {command: echo, auto_connect: true, load_on_start: true}
+            disabled: {command: echo, auto_connect: true, load_on_start: false}
+            legacy: {command: echo, load_on_start: true}
+        """,
+    )
+    _write_yaml(
+        global_home / "fast-agent.secrets.yaml",
+        "mcp: {servers: {docs: {headers: {X-Test-Token: global-token}}}}",
+    )
+    _write_yaml(
+        tmp_path / "project" / "fast-agent.yaml",
+        "mcp: {servers: {local: {command: echo, auto_connect: true}}}",
+    )
+
+    mcp = get_settings().mcp
+    assert mcp is not None
+    assert mcp.servers["local"].auto_connect
+    assert mcp.servers["local"].load_on_start
+    assert mcp.servers["docs"].auto_connect
+    assert mcp.servers["docs"].load_on_start
+    assert mcp.servers["docs"].headers == {"X-Test-Token": "global-token"}
+    assert mcp.servers["enabled"].load_on_start
+    assert not mcp.servers["disabled"].load_on_start
+    assert not mcp.servers["legacy"].auto_connect
+    assert not mcp.servers["legacy"].load_on_start
 
 
 @pytest.mark.parametrize("env_home", [False, True])

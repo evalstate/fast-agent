@@ -9,7 +9,7 @@ from mcp.client.oauth import OAuthError
 
 from fast_agent import config as config_module
 from fast_agent.acp.slash.handlers import mcp as mcp_handler_module
-from fast_agent.commands.mcp_command_intents import MCP_TOP_LEVEL_ACTIONS
+from fast_agent.commands.handlers import discover as discover_handlers
 from fast_agent.commands.results import CommandOutcome
 from fast_agent.config import MCPServerSettings, MCPSettings, Settings
 from fast_agent.mcp.connect_targets import parse_connect_command_text
@@ -32,10 +32,6 @@ class _Agent:
 
     async def get_server_status(self):
         return {}
-
-
-def test_acp_mcp_handlers_cover_shared_top_level_actions() -> None:
-    assert set(mcp_handler_module._MCP_COMMAND_HANDLERS) | {"connect"} == set(MCP_TOP_LEVEL_ACTIONS)
 
 
 def test_mcp_connect_tool_call_title_preserves_quoted_target_token() -> None:
@@ -187,20 +183,14 @@ class _OAuthFailingMcpApp(_App):
 class _FakeACPContext:
     def __init__(self) -> None:
         self.updates: list[object] = []
+        self.invalidate_instruction_cache = AsyncMock()
+        self.send_available_commands_update = AsyncMock()
         self.session_cwd = None
         self.session_store_scope = "workspace"
         self.session_store_cwd = None
 
     async def send_session_update(self, update: object) -> None:
         self.updates.append(update)
-
-    async def invalidate_instruction_cache(
-        self, agent_name: str | None, new_instruction: str | None
-    ) -> None:
-        del agent_name, new_instruction
-
-    async def send_available_commands_update(self) -> None:
-        return None
 
 
 def _mcp_handler(app: _App, *, callbacks: _App | None = None) -> "SlashCommandHandler":
@@ -270,6 +260,95 @@ async def test_slash_command_mcp_inventory_status_attach_connect_reconnect_disco
 
     disconnected = await handler.execute_command("mcp", "DISCONNECT demo")
     assert "Disconnected MCP server 'demo'" in disconnected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "arguments"),
+    [("discover", 'example.test "weather data"'), ("mcp", 'discover example.test "weather data"')],
+)
+@pytest.mark.parametrize("requires_refresh", [True, False])
+async def test_acp_discover_refreshes_available_commands(
+    monkeypatch, command: str, arguments: str, requires_refresh: bool
+) -> None:
+    outcome = CommandOutcome(requires_refresh=requires_refresh, buffer_prefill="draft command")
+    monkeypatch.setattr(
+        discover_handlers, "handle_discover_command", AsyncMock(return_value=outcome)
+    )
+    handler = make_slash_handler(_App(), _Agent())
+    context = _FakeACPContext()
+    handler.set_acp_context(cast("ACPContext", context))
+
+    assert "draft command" in await handler.execute_command(command, arguments)
+    if requires_refresh:
+        context.send_available_commands_update.assert_awaited_once_with()
+    else:
+        context.send_available_commands_update.assert_not_awaited()
+    context.invalidate_instruction_cache.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ("attach docs", "docs attached"),
+        ("connect --name demo npx demo-server", "demo connected"),
+        ("reconnect local", "local reconnected"),
+        ("disconnect local", "Disconnected MCP server 'local'"),
+    ],
+)
+async def test_successful_legacy_mcp_callbacks_refresh_acp(arguments: str, expected: str) -> None:
+    handler = _mcp_handler(_App())
+    context = _FakeACPContext()
+    handler.set_acp_context(cast("ACPContext", context))
+
+    assert expected in await handler.execute_command("mcp", arguments)
+    context.invalidate_instruction_cache.assert_awaited_once_with("main", _Agent.instruction)
+    context.send_available_commands_update.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_mcp_list_reports_unavailable_without_runtime_capabilities() -> None:
+    handler = make_slash_handler(_App(), _Agent())
+
+    assert "is not available" in await handler.execute_command("mcp", "list")
+
+
+@pytest.mark.asyncio
+async def test_mcp_attach_accepts_callback_without_listing() -> None:
+    app = _App()
+    handler = make_slash_handler(app, _Agent(), attach_mcp_server_callback=app.attach_mcp_server)
+
+    assert "docs attached" in await handler.execute_command("mcp", "attach docs")
+    assert "docs" in await app.list_attached_mcp_servers("main")
+    assert "is not available" in await handler.execute_command("mcp", "list")
+
+
+@pytest.mark.asyncio
+async def test_mcp_disconnect_accepts_callback_without_listing() -> None:
+    app = _App()
+    handler = make_slash_handler(app, _Agent(), detach_mcp_server_callback=app.detach_mcp_server)
+    context = _FakeACPContext()
+    handler.set_acp_context(cast("ACPContext", context))
+
+    assert "was not attached" in await handler.execute_command("mcp", "disconnect missing")
+    context.invalidate_instruction_cache.assert_not_awaited()
+    context.send_available_commands_update.assert_not_awaited()
+
+    assert "Disconnected MCP server" in await handler.execute_command("mcp", "disconnect local")
+    assert await app.list_attached_mcp_servers("main") == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_list_only_callbacks_report_mutations_unavailable() -> None:
+    app = _App()
+    handler = make_slash_handler(
+        app, _Agent(), list_attached_mcp_servers_callback=app.list_attached_mcp_servers
+    )
+
+    assert "Attached MCP servers: local" in await handler.execute_command("mcp", "list")
+    assert "attachment is not available" in await handler.execute_command("mcp", "attach docs")
+    assert "detachment is not available" in await handler.execute_command("mcp", "disconnect local")
 
 
 @pytest.mark.asyncio

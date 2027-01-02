@@ -15,8 +15,14 @@ from rich.table import Table
 from rich.text import Text
 
 from fast_agent.cli.home_helpers import resolve_home_option
+from fast_agent.cli.runtime.model_bootstrap import activate_picker_selection
 from fast_agent.cli.shared_options import CommonAgentOptions
-from fast_agent.commands.context import CommandContext, CommandIO, StaticAgentProvider
+from fast_agent.commands.context import (
+    CommandContext,
+    CommandIO,
+    NonInteractiveCommandIOBase,
+    StaticAgentProvider,
+)
 from fast_agent.commands.handlers import models_manager
 from fast_agent.commands.results import CommandMessage, CommandOutcome
 from fast_agent.config import (
@@ -25,8 +31,8 @@ from fast_agent.config import (
     load_implicit_settings,
     load_yaml_mapping,
 )
+from fast_agent.home import resolve_fast_agent_home
 from fast_agent.llm.llamacpp_discovery import (
-    DEFAULT_LLAMA_CPP_URL,
     LlamaCppDiscoveredModel,
     LlamaCppDiscoveryCatalog,
     LlamaCppDiscoveryError,
@@ -56,12 +62,14 @@ from fast_agent.llm.model_reference_diagnostics import (
 )
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
-from fast_agent.ui.adapters.tui_io import TuiCommandIO
 from fast_agent.ui.console import console
 from fast_agent.utils.async_utils import run_coroutine
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
+
+    from fast_agent.commands.context import ModelReferenceSelection
+    from fast_agent.llm.model_reference_config import ModelReferenceWriteTarget as WriteTarget
 from fast_agent.ui.llamacpp_model_picker import (
     LlamaCppModelPickerContext,
     run_llamacpp_model_picker_async,
@@ -72,12 +80,12 @@ from fast_agent.ui.model_reference_picker import (
     ModelReferencePickerResult,
     run_model_reference_picker_async,
 )
+from fast_agent.ui.terminal_streams import supports_interactive_live
 from fast_agent.utils.action_normalization import normalize_action_token
 from fast_agent.utils.commandline import join_commandline, quote_commandline_token
 from fast_agent.utils.count_display import format_count
 from fast_agent.utils.text import strip_casefold, strip_to_none
 
-type WriteTarget = Literal["env", "project"]
 type LlamaCppAuthMode = Literal["none", "env", "secret_ref"]
 type _LlamaCppImportAction = Literal[
     "start_now",
@@ -220,6 +228,101 @@ async def _prompt_manual_reference_token(io: CommandIO) -> str | None:
             allow_empty=False,
         )
     )
+
+
+def _reference_picker_item(item: ModelReferenceSetupItem) -> ModelReferencePickerItem:
+    return ModelReferencePickerItem(
+        token=item.token,
+        priority=item.priority,
+        status=item.status,
+        summary=item.summary,
+        current_value=item.current_value,
+        references=item.references,
+        removable=False,
+    )
+
+
+@dataclass(slots=True)
+class ModelCommandIO(NonInteractiveCommandIOBase):
+    """Terminal input and output for standalone model setup and diagnosis."""
+
+    config_payload: dict[str, Any]
+    start_path: Path | None = None
+    config_path: Path | None = None
+
+    async def emit(self, message: CommandMessage) -> None:
+        style = {"error": "red", "warning": "yellow", "info": "cyan"}.get(message.channel)
+        if message.title:
+            console.print(Text(message.title, style="bold"), style=style)
+        content = message.text if isinstance(message.text, Text) else Text(message.plain_text())
+        console.print(content, style=style)
+
+    async def prompt_text(
+        self,
+        prompt: str,
+        *,
+        default: str | None = None,
+        allow_empty: bool = True,
+    ) -> str | None:
+        from fast_agent.ui.live.sheet_host import TextSheet
+        from fast_agent.ui.live.standalone import run_standalone_sheet
+
+        return await run_standalone_sheet(
+            TextSheet(prompt, default=default, allow_empty=allow_empty)
+        )
+
+    async def prompt_selection(
+        self,
+        prompt: str,
+        *,
+        options: Sequence[str],
+        allow_cancel: bool = False,
+        default: str | None = None,
+    ) -> str | None:
+        from fast_agent.ui.live.sheet_host import make_selection_sheet
+        from fast_agent.ui.live.standalone import run_standalone_sheet
+
+        if not options:
+            return await self.prompt_text(prompt, default=default, allow_empty=not allow_cancel)
+        return await run_standalone_sheet(
+            make_selection_sheet(prompt, options, allow_cancel=allow_cancel, default=default)
+        )
+
+    async def prompt_model_selection(
+        self,
+        *,
+        initial_provider: str | None = None,
+        default_model: str | None = None,
+        reference: ModelReferenceSelection | None = None,
+    ) -> str | None:
+        while True:
+            selection = await run_model_picker_async(
+                config_path=self.config_path,
+                config_payload=self.config_payload,
+                start_path=self.start_path,
+                initial_provider=initial_provider,
+                initial_model_spec=default_model,
+                reference=reference,
+            )
+            if selection is None:
+                return None
+            if action := selection.activation_action:
+                if not await activate_picker_selection(action, self.config_payload):
+                    if action.provider == Provider.COPILOT:
+                        initial_provider = action.provider.config_name
+                        continue
+                    return None
+            return selection.selected_model
+
+    async def pick_model_reference_token(
+        self, *, items: tuple[ModelReferenceSetupItem, ...]
+    ) -> str | None:
+        result = await run_model_reference_picker_async(tuple(map(_reference_picker_item, items)))
+        if result is None:
+            return None
+        if result.action == "custom":
+            return await _prompt_manual_reference_token(self)
+        return result.token
 
 
 async def run_model_setup(
@@ -438,8 +541,8 @@ def _build_common_setup_items(
                 priority="required",
                 status="missing",
                 current_value=None,
-                summary="Recommended starter reference for your main default model.",
-                references=("starter setup",),
+                summary="Choose a model for chats and cards that use $system.default.",
+                references=(),
             )
         )
     if "fast" not in system_references and "$system.fast" not in hidden_tokens:
@@ -449,8 +552,8 @@ def _build_common_setup_items(
                 priority="recommended",
                 status="missing",
                 current_value=None,
-                summary="Optional starter reference for a faster or cheaper model.",
-                references=("starter setup",),
+                summary="Choose a faster model for short tasks that use $system.fast.",
+                references=(),
             )
         )
     return tuple(items)
@@ -486,33 +589,13 @@ def _build_picker_items(
         items.append(item)
 
     for item in diagnostics.items:
-        _add_item(
-            ModelReferencePickerItem(
-                token=item.token,
-                priority=item.priority,
-                status=f"{item.priority}/{item.status}",
-                summary=item.summary,
-                current_value=item.current_value,
-                references=item.references,
-                removable=False,
-            )
-        )
+        _add_item(_reference_picker_item(item))
 
     for item in _build_common_setup_items(
         diagnostics.valid_references,
         suppressed_tokens=hidden_tokens,
     ):
-        _add_item(
-            ModelReferencePickerItem(
-                token=item.token,
-                priority=item.priority,
-                status=f"{item.priority}/{item.status}",
-                summary=item.summary,
-                current_value=item.current_value,
-                references=item.references,
-                removable=False,
-            )
-        )
+        _add_item(_reference_picker_item(item))
 
     for namespace, entries in sorted(diagnostics.valid_references.items()):
         for key, model_spec in sorted(entries.items()):
@@ -522,7 +605,7 @@ def _build_picker_items(
                     token=token,
                     priority="configured",
                     status="configured",
-                    summary="Existing reference mapping.",
+                    summary="Choose another model or remove this reference.",
                     current_value=model_spec,
                     references=(),
                     removable=True,
@@ -560,6 +643,7 @@ async def _run_model_reference_unset(
 
 async def _run_model_setup_command(
     *,
+    ctx: typer.Context,
     settings: Settings,
     token: str | None,
     target: WriteTarget,
@@ -567,6 +651,22 @@ async def _run_model_setup_command(
 ) -> None:
     start_path = resolve_model_reference_start_path(settings=settings)
     io = _model_reference_command_io(settings=settings, start_path=start_path)
+    configured_home = io.config_payload.get("home")
+    if settings.home is None and isinstance(configured_home, str) and configured_home.strip():
+        # Exact entry and Save As also resolve overlays outside the picker snapshot.
+        # Use the same home for those lookups and the reference mutation.
+        implicit_home = resolve_fast_agent_home(cwd=start_path)
+        home = resolve_home_option(ctx, Path(configured_home.strip()))
+        assert home is not None
+        settings = Settings(home=str(home))
+        settings._config_file = str(io.config_path) if io.config_path else None
+        if target == "env" and implicit_home is not None and home != implicit_home.path:
+            launch = join_commandline(["fast-agent", "--home", configured_home.strip(), "go"])
+            typer.echo(
+                f"To load references from this home, run {launch}. "
+                "Use --target project for the project config.",
+                err=True,
+            )
     if token is not None:
         outcome = await run_model_setup(
             io=io,
@@ -583,8 +683,10 @@ async def _run_model_setup_command(
     while True:
         picker_result = await _run_reference_picker(
             settings=settings,
+            target=target,
             start_path=start_path,
             suppressed_tokens=suppressed_tokens,
+            dry_run=dry_run,
         )
         if picker_result is None:
             return
@@ -610,23 +712,27 @@ async def _run_model_setup_command(
             return
 
 
-def _model_reference_command_io(*, settings: Settings, start_path: Path) -> TuiCommandIO:
-    return TuiCommandIO(
-        prompt_provider=StaticAgentProvider(),
-        agent_name="cli",
-        settings=settings,
-        config_payload=_load_tolerant_config_payload(
-            cwd=start_path,
-            home=settings.home,
-        ),
-    )
+def _model_reference_command_io(*, settings: Settings, start_path: Path) -> ModelCommandIO:
+    # Keep setup available for fixing invalid references without first validating them.
+    try:
+        payload, config_path = _load_cli_config(cwd=start_path, home=settings.home)
+    except Exception:
+        payload, config_path = {}, None
+    payload = payload or settings.model_dump()
+    if settings.home is not None:
+        # An explicit --home takes precedence over a different home in the file.
+        payload["home"] = settings.home
+        config_path = None
+    return ModelCommandIO(start_path=start_path, config_payload=payload, config_path=config_path)
 
 
 async def _run_reference_picker(
     *,
     settings: Settings,
+    target: WriteTarget,
     start_path: Path,
     suppressed_tokens: set[str],
+    dry_run: bool,
 ) -> ModelReferencePickerResult | None:
     diagnostics = collect_model_reference_setup_diagnostics(
         cwd=start_path,
@@ -636,7 +742,7 @@ async def _run_reference_picker(
         diagnostics,
         suppressed_tokens=suppressed_tokens,
     )
-    return await run_model_reference_picker_async(picker_items)
+    return await run_model_reference_picker_async(picker_items, dry_run=dry_run, target=target)
 
 
 async def _handle_model_setup_picker_result(
@@ -695,16 +801,7 @@ async def _emit_warning_and_error_messages(io: CommandIO, outcome: CommandOutcom
 
 async def _run_model_doctor_command(*, settings: Settings) -> None:
     start_path = resolve_model_reference_start_path(settings=settings)
-    provider = StaticAgentProvider()
-    io = TuiCommandIO(
-        prompt_provider=provider,
-        agent_name="cli",
-        settings=settings,
-        config_payload=_load_tolerant_config_payload(
-            cwd=start_path,
-            home=settings.home,
-        ),
-    )
+    io = _model_reference_command_io(settings=settings, start_path=start_path)
     outcome = await run_model_doctor(
         io=io,
         settings=settings,
@@ -741,35 +838,27 @@ def _run_vertex_doctor(*, settings: Settings, provider: Provider) -> None:
     typer.echo("  Hydrogen (public alternative): fast-agent go --model google-vertex.hydrogen")
 
 
+def _load_cli_config(
+    *,
+    cwd: Path,
+    home: str | Path | None,
+) -> tuple[dict[str, Any], Path | None]:
+    merged_settings, discovery = load_implicit_settings(start_path=cwd, home=home)
+    secrets_path = discovery.secrets_path
+    if secrets_path and secrets_path.exists():
+        merged_settings = deep_merge(merged_settings, load_yaml_mapping(secrets_path))
+    return merged_settings, discovery.config_path
+
+
 def _load_cli_settings(
     *,
     cwd: Path,
     home: str | Path | None,
 ) -> Settings:
-    merged_settings, discovery = load_implicit_settings(start_path=cwd, home=home)
-    config_file = discovery.config_path
-    secrets_path = discovery.secrets_path
-    if secrets_path and secrets_path.exists():
-        merged_settings = deep_merge(merged_settings, load_yaml_mapping(secrets_path))
-
+    merged_settings, config_file = _load_cli_config(cwd=cwd, home=home)
     settings = Settings(**merged_settings)
     settings._config_file = str(config_file) if config_file else None
     return settings
-
-
-def _load_tolerant_config_payload(
-    *,
-    cwd: Path,
-    home: str | Path | None,
-) -> dict[str, object] | None:
-    try:
-        merged_settings, discovery = load_implicit_settings(start_path=cwd, home=home)
-        secrets_path = discovery.secrets_path
-        if secrets_path and secrets_path.exists():
-            merged_settings = deep_merge(merged_settings, load_yaml_mapping(secrets_path))
-    except Exception:
-        return None
-    return merged_settings or None
 
 
 def _print_validation_error(exc: ValidationError) -> None:
@@ -828,13 +917,6 @@ class _LlamaCppPersistedAuth:
     api_key_env: str | None
     secret_ref: str | None
     default_headers: dict[str, str]
-
-
-@dataclass(frozen=True, slots=True)
-class _LlamaCppPickerImportDefaults:
-    url: str
-    auth: LlamaCppAuthMode | None
-    interrogation_api_key: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1071,23 +1153,17 @@ async def _select_llamacpp_model(
     if not interactive:
         return None
 
-    runtime_context_cache: dict[str, LlamaCppModelPickerContext] = {}
-
     async def _load_runtime_context(model_id: str) -> LlamaCppModelPickerContext:
-        if model_id in runtime_context_cache:
-            return runtime_context_cache[model_id]
         discovered_model = await interrogate_llamacpp_model(
             catalog=catalog,
             model_id=model_id,
             api_key=interrogation_api_key,
             autoload=False if catalog.router_mode else None,
         )
-        loaded_context = LlamaCppModelPickerContext(
+        return LlamaCppModelPickerContext(
             runtime_context_window=discovered_model.runtime_context_window,
             training_context_window=discovered_model.listing.training_context_window,
         )
-        runtime_context_cache[model_id] = loaded_context
-        return loaded_context
 
     picker_result = await run_llamacpp_model_picker_async(
         catalog.models,
@@ -1361,40 +1437,6 @@ def _emit_llamacpp_import_summary(
         typer.echo(result.overlay_yaml.rstrip())
 
 
-def _resolve_llamacpp_picker_import_defaults() -> _LlamaCppPickerImportDefaults:
-    return _LlamaCppPickerImportDefaults(
-        url=DEFAULT_LLAMA_CPP_URL,
-        auth="none",
-        interrogation_api_key=None,
-    )
-
-
-async def import_llamacpp_overlay_from_default_url(
-    *,
-    start_path: Path,
-    home: str | Path | None,
-) -> str | None:
-    picker_defaults = _resolve_llamacpp_picker_import_defaults()
-    result = await _run_llamacpp_import(
-        start_path=start_path,
-        home=home,
-        url=picker_defaults.url,
-        auth=picker_defaults.auth,
-        api_key_env=None,
-        secret_ref=None,
-        selected_model=None,
-        requested_name=None,
-        dry_run=False,
-        interactive=True,
-        interrogation_api_key=picker_defaults.interrogation_api_key,
-        preserve_existing_auth=True,
-        requested_action="generate_overlay",
-    )
-    if result is None:
-        return None
-    return result.overlay_name
-
-
 def _finalize_llamacpp_import(
     *,
     result: _LlamaCppImportResult | None,
@@ -1597,21 +1639,40 @@ def _resolve_model_export_provider(provider: str | None) -> Provider | None:
         raise typer.Exit(1) from exc
 
 
-async def _select_model_for_export(model: str | None) -> str:
+async def _select_model_for_export(
+    model: str | None, *, provider: Provider | None, dry_run: bool, json_output: bool
+) -> str:
     if model:
         return model
 
-    picker_result = await run_model_picker_async()
-    if picker_result is None:
-        typer.echo("No model selected.", err=True)
+    from fast_agent.llm.model_database import ModelDatabase
+    from fast_agent.llm.model_overlays import catalog_export_route
+    from fast_agent.ui.live.sheet_host import ListItem, ListSheet
+    from fast_agent.ui.live.standalone import run_standalone_sheet, standalone_sheet_available
+
+    if json_output or not standalone_sheet_available():
+        typer.echo("Pass a catalog name, for example fast-agent model export gpt-5.", err=True)
         raise typer.Exit(1)
 
-    selected_model = picker_result.resolved_model or picker_result.selected_model
-    if selected_model:
-        return selected_model
-
-    typer.echo("No model selected.", err=True)
-    raise typer.Exit(1)
+    # An export reads static model metadata. It never needs sign-in or endpoint discovery.
+    items = []
+    for name in sorted(ModelDatabase.list_models(), key=str.casefold):
+        route = catalog_export_route(name, provider=provider)
+        if route is None:
+            continue
+        owner, spec = route
+        items.append(ListItem(key=name, label=name, meta=owner.display_name, value=spec))
+    selected = await run_standalone_sheet(
+        ListSheet(
+            "Export a model from the catalog",
+            items,
+            enter_verb="preview" if dry_run else "export",
+        )
+    )
+    if selected is None:
+        typer.echo("No model selected.", err=True)
+        raise typer.Exit(1)
+    return selected
 
 
 def _build_model_export_manifest(
@@ -1689,7 +1750,9 @@ async def _run_model_export_command(
     json_output: bool,
 ) -> None:
     resolved_provider = _resolve_model_export_provider(provider)
-    selected_model = await _select_model_for_export(model)
+    selected_model = await _select_model_for_export(
+        model, provider=resolved_provider, dry_run=dry_run, json_output=json_output
+    )
     manifest = _build_model_export_manifest(
         selected_model=selected_model,
         provider=resolved_provider,
@@ -1902,7 +1965,7 @@ def model_setup(
     ),
 ) -> None:
     """Interactively create or update a model reference using the model selector."""
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
+    if not supports_interactive_live():
         typer.echo("fast-agent model setup requires an interactive terminal.", err=True)
         raise typer.Exit(1)
 
@@ -1916,6 +1979,7 @@ def model_setup(
     try:
         run_coroutine(
             _run_model_setup_command(
+                ctx=ctx,
                 settings=settings,
                 token=token,
                 target=resolved_target,
@@ -1998,7 +2062,7 @@ def model_llamacpp(
     )
     if ctx.invoked_subcommand is not None:
         return
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
+    if not supports_interactive_live():
         typer.echo("fast-agent model llamacpp requires an interactive terminal.", err=True)
         raise typer.Exit(1)
 

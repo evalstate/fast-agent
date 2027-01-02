@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import json
 import os
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid4
 
-from mcp_types import ContentBlock, TextContent
 from openai import APIError, AsyncOpenAI
 from pydantic import ValidationError
 
@@ -27,9 +25,7 @@ from fast_agent.llm.provider.openai.responses_websocket import (
     StatelessResponsesWsPlanner,
 )
 from fast_agent.llm.provider.openai.tool_event_helpers import (
-    first_nonempty_string,
     item_type_is_responses_function_tool_call,
-    responses_item_tool_use_id,
 )
 from fast_agent.llm.provider.openai.web_tools import (
     ResolvedOpenAIWebSearch,
@@ -139,8 +135,10 @@ class XAIResponsesLLM(ResponsesLLM):
     def set_x_search_enabled(self, value: bool | None) -> None:
         self._x_search_override = value
 
-    def _is_provider_managed_function_call(self, name: str) -> bool:
-        return self.x_search_enabled and name in XAI_X_SEARCH_INTERNAL_TOOL_NAMES
+    def _provider_managed_function_type(self, name: str) -> str | None:
+        if self.x_search_enabled and name in XAI_X_SEARCH_INTERNAL_TOOL_NAMES:
+            return "x_search_call"
+        return None
 
     def _tool_family_for_responses_item(
         self,
@@ -150,51 +148,9 @@ class XAIResponsesLLM(ResponsesLLM):
     ) -> "ToolActivityFamily":
         if item_type_is_responses_function_tool_call(
             item_type
-        ) and self._is_provider_managed_function_call(tool_name):
+        ) and self._provider_managed_function_type(tool_name):
             return "remote_tool"
         return super()._tool_family_for_responses_item(item_type=item_type, tool_name=tool_name)
-
-    def _extract_provider_mcp_metadata(
-        self,
-        response: Any,
-    ) -> list[ContentBlock]:
-        payloads = super()._extract_provider_mcp_metadata(response)
-        if not self.x_search_enabled:
-            return payloads
-
-        for output_item in getattr(response, "output", []) or []:
-            item_type = getattr(output_item, "type", None)
-            if not item_type_is_responses_function_tool_call(item_type):
-                continue
-            name = getattr(output_item, "name", None)
-            if not isinstance(name, str) or not self._is_provider_managed_function_call(name):
-                continue
-
-            payload: dict[str, Any] = {
-                "type": "server_tool_use",
-                "provider_tool_type": "x_search_call",
-                "name": name,
-            }
-            tool_use_id = responses_item_tool_use_id(output_item)
-            if tool_use_id is not None:
-                payload["id"] = tool_use_id
-            status = getattr(output_item, "status", None)
-            if isinstance(status, str) and status:
-                payload["status"] = status
-            raw_input = first_nonempty_string(
-                getattr(output_item, "input", None),
-                getattr(output_item, "arguments", None),
-            )
-            if raw_input is not None:
-                payload["arguments"] = raw_input
-                try:
-                    parsed_input = json.loads(raw_input)
-                except json.JSONDecodeError:
-                    parsed_input = None
-                if isinstance(parsed_input, dict):
-                    payload["input"] = parsed_input
-            payloads.append(TextContent(type="text", text=json.dumps(payload)))
-        return payloads
 
     def _replays_native_compaction(self) -> bool:
         return True

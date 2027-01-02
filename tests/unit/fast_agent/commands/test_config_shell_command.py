@@ -14,7 +14,7 @@ from fast_agent.constants import (
     MAX_FOREGROUND_AUTO_AWAIT_SECONDS,
     MAX_PROCESS_POLL_WAIT_SECONDS,
 )
-from fast_agent.human_input.form_fields import FormSchema, IntegerField, StringField
+from fast_agent.human_input.form_fields import EnumField, FormSchema, IntegerField
 
 
 def test_build_shell_form_uses_minus_one_sentinel_for_show_all_lines() -> None:
@@ -32,11 +32,11 @@ def test_build_shell_form_uses_minus_one_sentinel_for_show_all_lines() -> None:
 def test_build_shell_form_includes_write_text_file_mode_field() -> None:
     schema = _build_shell_form(ShellSettings(write_text_file_mode="off"))
     mode_field = schema.fields["write_text_file_mode"]
-    assert isinstance(mode_field, StringField)
+    assert isinstance(mode_field, EnumField)
     assert mode_field.title == "Write Text File Mode"
     assert mode_field.default == "off"
-    assert mode_field.description is not None
-    assert "auto|on|off|apply_patch" in mode_field.description
+    assert "apply_patch" in mode_field.choices
+    assert "edit_file" in mode_field.choices
 
 
 @pytest.mark.parametrize(
@@ -217,8 +217,9 @@ def test_shell_config_save_preserves_fields_omitted_from_form(
     config_path.write_text(
         """
 shell_execution:
-  tool_profile: native
+  tool_profile: native  # custom profile
   retained_output_temp_directory: /private/spools
+  running_output_byte_limit: 7001
   show_bash: false
 """.lstrip(),
         encoding="utf-8",
@@ -226,7 +227,11 @@ shell_execution:
 
     def submit_defaults(schema: FormSchema, **kwargs: object) -> dict[str, object]:
         del kwargs
-        return {name: field.default for name, field in schema.fields.items()}
+        return {
+            name: field.default
+            for name, field in schema.fields.items()
+            if field.default is not None
+        }
 
     monkeypatch.setattr(config_command, "form_sync", submit_defaults)
 
@@ -235,8 +240,33 @@ shell_execution:
     saved, _ = config_command._load_config(config_path)
     shell = saved["shell_execution"]
     assert shell["tool_profile"] == "native"
+    assert "# custom profile" in config_path.read_text(encoding="utf-8")
     assert shell["retained_output_temp_directory"] == "/private/spools"
+    assert "output_byte_limit" not in shell
+    assert shell["running_output_byte_limit"] == 7001
     assert shell["show_bash"] is False
+
+
+def test_shell_config_explicit_limit_matching_the_fallback_is_saved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FAST_AGENT_HOME", raising=False)
+
+    def set_limit(schema: FormSchema, **kwargs: object) -> dict[str, object]:
+        del kwargs
+        assert schema.fields["output_byte_limit"].default is None
+        return {name: field.default for name, field in schema.fields.items()} | {
+            "output_byte_limit": 16000
+        }
+
+    monkeypatch.setattr(config_command, "form_sync", set_limit)
+    config_command.config_shell()
+    saved, _ = config_command._load_config()
+    assert saved == {"shell_execution": {"output_byte_limit": 16000}}
+    settings = ShellSettings(**saved["shell_execution"])
+    assert settings.output_byte_limit_selection == "explicit"
 
 
 @pytest.mark.parametrize(

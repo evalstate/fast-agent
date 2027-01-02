@@ -10,7 +10,7 @@ from fast_agent.llm.provider.google.vertex_config import google_vertex_legacy_en
 from fast_agent.llm.provider.openai.openresponses import DEFAULT_OPENRESPONSES_BASE_URL
 from fast_agent.llm.provider_key_manager import API_KEY_HINT_TEXT, ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
-from fast_agent.utils.huggingface_hub import is_huggingface_hub_logged_in
+from fast_agent.utils.huggingface_hub import get_huggingface_profile, is_huggingface_hub_logged_in
 from fast_agent.utils.text import strip_str_to_none
 
 
@@ -92,7 +92,9 @@ def _resolve_huggingface_login_label(provider_name: str) -> str | None:
     if provider_name not in {Provider.HUGGINGFACE.config_name, "huggingface"}:
         return None
 
-    return "Hub login" if is_huggingface_hub_logged_in() else None
+    if not is_huggingface_hub_logged_in():
+        return None
+    return "HF profile" if get_huggingface_profile() else "Hub login"
 
 
 def _resolve_codex_oauth_label(provider_name: str) -> str | None:

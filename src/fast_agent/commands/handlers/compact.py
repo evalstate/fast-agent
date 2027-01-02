@@ -84,8 +84,11 @@ async def handle_compact(
             agent_name=agent_name,
         )
     kept = "Summary" if not result.is_native else "Provider checkpoint"
+    notice = f"{kept} kept in history (see /history)."
+    if result.archive_file:
+        notice += " Restore with /history load <archive> if needed."
     outcome.add_message(
-        f"{kept} kept in history (see /history). Restore with /history load <archive> if needed.",
+        notice,
         channel="system",
         agent_name=agent_name,
     )

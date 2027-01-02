@@ -22,6 +22,8 @@ from mcp_types import (
 )
 from openai import AsyncOpenAI
 from openai.types.responses import Response, ResponseFunctionToolCall, ResponseUsage
+from openai.types.responses.mcp_tool_call_error import HTTPError
+from openai.types.responses.response_output_item import McpCall, McpListTools
 from packaging.version import Version
 from pydantic import ValidationError
 
@@ -66,7 +68,7 @@ from fast_agent.llm.provider.openai.responses_output import ResponsesOutputMixin
 from fast_agent.llm.provider.openai.responses_raw_stream import RawResponsesStream
 from fast_agent.llm.provider.openai.responses_streaming import (
     ResponsesStreamingMixin,
-    _tool_search_arguments_chunk,
+    _preview_json_like,
 )
 from fast_agent.llm.provider.openai.responses_websocket import _AttrObjectView
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
@@ -230,18 +232,15 @@ def test_openresponses_tool_item_classifier_uses_known_responses_tool_types() ->
     assert harness._is_tool_item(SimpleNamespace(type="future_provider_call")) is False
 
 
-class _FakeAcloseResponse:
-    def __init__(self) -> None:
-        self.closed = False
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
 class _FakeRawResponsesSequence:
     def __init__(self, events: list[Any]) -> None:
         self._events = list(events)
-        self.response = _FakeAcloseResponse()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        self._events.clear()
 
     def __aiter__(self):
         return self
@@ -1611,6 +1610,20 @@ def test_tool_fallback_notifications(
     assert events[0][1]["tool_name"] == expected_name
 
 
+def test_fallback_distinguishes_local_and_provider_search_outcomes() -> None:
+    harness = _StreamingHarness()
+    items = [
+        SimpleNamespace(type="web_search_call", id="hosted", status="failed"),
+        SimpleNamespace(
+            type="function_call", name="web_search", call_id="local", status="completed"
+        ),
+    ]
+    harness._emit_tool_notification_fallback(items, set(), model="gpt-test")
+    hosted, local = [payload for event, payload in harness.events if event == "stop"]
+    assert hosted["presentation_family"] == "web_search" and hosted["status"] == "failed"
+    assert local["presentation_family"] == "tool" and "status" not in local
+
+
 def test_dedupes_duplicate_reasoning_ids():
     harness = _ContentHarness()
     payload = {
@@ -2764,7 +2777,7 @@ def test_extract_web_search_metadata_captures_tool_and_citations() -> None:
         ]
     )
 
-    web_tools, citations = harness._extract_web_search_metadata(response)
+    web_tools, citations = harness._extract_server_tool_metadata(response)
 
     assert len(web_tools) == 1
     tool_block = web_tools[0]
@@ -2811,7 +2824,7 @@ def test_extract_provider_mcp_metadata_captures_remote_activity() -> None:
         ]
     )
 
-    payloads = harness._extract_provider_mcp_metadata(response)
+    payloads, _ = harness._extract_server_tool_metadata(response)
 
     assert len(payloads) == 3
     assert isinstance(payloads[0], TextContent)
@@ -2857,7 +2870,7 @@ def test_extract_provider_mcp_metadata_uses_clean_tool_use_ids() -> None:
         ]
     )
 
-    payloads = harness._extract_provider_mcp_metadata(response)
+    payloads, _ = harness._extract_server_tool_metadata(response)
 
     assert len(payloads) == 2
     assert isinstance(payloads[0], TextContent)
@@ -2878,7 +2891,7 @@ def test_extract_provider_mcp_metadata_rejects_approval_requests() -> None:
     )
 
     with pytest.raises(RuntimeError, match="approval requests are not supported"):
-        harness._extract_provider_mcp_metadata(response)
+        harness._extract_server_tool_metadata(response)
 
 
 def test_extract_raw_mcp_list_tools_items_preserves_raw_payload() -> None:
@@ -2955,7 +2968,7 @@ def test_extract_tool_search_metadata_captures_server_side_deferred_loading() ->
         ]
     )
 
-    payloads = harness._extract_tool_search_metadata(response)
+    payloads, _ = harness._extract_server_tool_metadata(response)
 
     assert len(payloads) == 2
     assert isinstance(payloads[0], TextContent)
@@ -3176,9 +3189,121 @@ async def test_openresponses_mcp_call_status_waits_for_done_item() -> None:
     assert stop_payloads[0]["tool_name"] == "stripe/final_name"
 
 
-def test_tool_search_arguments_chunk_normalizes_attr_object_view() -> None:
-    assert _tool_search_arguments_chunk(_AttrObjectView({})) is None
-    assert _tool_search_arguments_chunk(_AttrObjectView({"paths": ["mcp_huggingface"]})) == (
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [_StreamingHarness, _OpenResponsesStreamingHarness])
+@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize("result", ["done", "final", "missing", "no_start"])
+async def test_mcp_lifecycle_status_reaches_acp(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: type[_StreamingHarness] | type[_OpenResponsesStreamingHarness],
+    status: str,
+    result: str,
+) -> None:
+    from fast_agent.acp.tool_progress import ACPToolProgressManager
+
+    item = SimpleNamespace(type="mcp_call", id="mcp_1", server_label="docs", name="find")
+    events = [
+        SimpleNamespace(type="response.output_item.added", output_index=0, item=item),
+        SimpleNamespace(type=f"response.mcp_call.{status}", output_index=0, item_id=item.id),
+    ]
+    # The terminal lifecycle event can be the only place the outcome is reported.
+    if result == "done":
+        events.append(SimpleNamespace(type="response.output_item.done", output_index=0, item=item))
+    elif result == "no_start":
+        events.pop(0)
+        item.status = status
+    response = SimpleNamespace(output=[] if result == "missing" else [item], usage=None)
+    connection = AsyncMock()
+    acp = ACPToolProgressManager(connection, "session")
+    harness = provider()
+    monkeypatch.setattr(harness, "_notify_tool_stream_listeners", acp.handle_tool_stream_event)
+    await harness._process_stream(
+        _completed_stream(response, *events), model="test", capture_filename=None
+    )
+
+    assert await acp.get_tool_call_id_for_tool_use(item.id) is None
+    start, finish = (call.kwargs["update"] for call in connection.session_update.await_args_list)
+    assert start.tool_call_id == finish.tool_call_id
+    assert (start.status, finish.status) == ("pending", status)
+    # Without output_item.added the synthesized start can only name the generic MCP action.
+    assert finish.title.startswith("docs/") and "find" in finish.title
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", [_StreamingHarness, _OpenResponsesStreamingHarness])
+@pytest.mark.parametrize("streamed", [True, False])
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [
+        (
+            McpListTools(type="mcp_list_tools", id="list", server_label="docs", tools=[]),
+            "completed",
+        ),
+        (
+            McpListTools(
+                type="mcp_list_tools",
+                id="list",
+                server_label="docs",
+                tools=[],
+                error="private details",
+            ),
+            "failed",
+        ),
+        (
+            McpCall(
+                type="mcp_call",
+                id="call",
+                name="find",
+                server_label="docs",
+                arguments="{}",
+                error=HTTPError(type="http_error", code=401, message="private details"),
+            ),
+            "failed",
+        ),
+    ],
+)
+async def test_sdk_mcp_outcomes_reach_acp_and_history_without_error_details(
+    provider: type[_StreamingHarness] | type[_OpenResponsesStreamingHarness],
+    streamed: bool,
+    item: McpListTools | McpCall,
+    expected: str,
+) -> None:
+    from fast_agent.acp.tool_progress import ACPToolProgressManager
+    from fast_agent.commands.history_summaries import history_tool_steps
+
+    events = []
+    if streamed:
+        added = item.model_copy(update={"error": None})
+        events = [
+            SimpleNamespace(type="response.output_item.added", output_index=0, item=added),
+            SimpleNamespace(type="response.output_item.done", output_index=0, item=item),
+        ]
+    harness = provider()
+    response = SimpleNamespace(output=[item], usage=None)
+    await harness._process_stream(_completed_stream(response, *events), "test", None)
+
+    connection = AsyncMock()
+    acp = ACPToolProgressManager(connection, "session")
+    for event, info in harness.events:
+        acp.handle_tool_stream_event(event, info)
+    assert await acp.get_tool_call_id_for_tool_use(item.id) is None
+    updates = [call.kwargs["update"] for call in connection.session_update.await_args_list]
+    assert [update.status for update in updates] == ["pending", expected]
+    assert all(update.title.startswith("docs/") for update in updates)
+
+    blocks, _ = _OutputHarness()._extract_server_tool_metadata(response)
+    message = PromptMessageExtended(
+        role="assistant", channels={ANTHROPIC_SERVER_TOOLS_CHANNEL: blocks}
+    )
+    (step,) = history_tool_steps([message])[0]
+    assert step.status == expected
+    assert "private details" not in message.model_dump_json()
+    assert "private details" not in repr(harness.events)
+
+
+def test_preview_json_like_normalizes_attr_object_view() -> None:
+    assert _preview_json_like(_AttrObjectView({})) is None
+    assert _preview_json_like(_AttrObjectView({"paths": ["mcp_huggingface"]})) == (
         '{"paths": ["mcp_huggingface"]}'
     )
 
@@ -3279,6 +3404,25 @@ async def test_stream_process_emits_tool_search_status_when_arguments_are_empty(
 
     start_payload = harness.events[0][1]
     assert start_payload["chunk"] == "searching deferred tools..."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["failed", "cancelled", "incomplete"])
+async def test_web_search_without_lifecycle_events_reports_final_status(status: str) -> None:
+    harness = _StreamingHarness()
+    added = SimpleNamespace(type="web_search_call", id="search")
+    done = SimpleNamespace(type="web_search_call", id="search", status=status)
+    stream = _completed_stream(
+        SimpleNamespace(output=[done], usage=None),
+        SimpleNamespace(type="response.output_item.added", output_index=0, item=added),
+        SimpleNamespace(type="response.output_item.done", output_index=0, item=done),
+    )
+    await harness._process_stream(stream, model="gpt-test", capture_filename=None)
+
+    start, stop = harness.events
+    assert start[0] == "start" and stop[0] == "stop"
+    assert start[1]["tool_use_id"] == stop[1]["tool_use_id"] == "search"
+    assert stop[1]["status"] == status
 
 
 @pytest.mark.asyncio

@@ -88,7 +88,7 @@ async def test_result_promotion_does_not_expand_stdout(target: str) -> None:
         assert "Enter expand" not in str(cell.query_one("#sbx-result-lbl").render())
         await pilot.press("space")
         assert not cell._is_card_open()
-        assert not cell.query_one("#sbx-result").display
+        assert not cell.query("#sbx-result")
 
 
 @pytest.mark.asyncio
@@ -133,6 +133,33 @@ async def test_stdout_preview_and_hard_cap_copy_the_original(
 
 
 @pytest.mark.asyncio
+async def test_stdout_on_budget_folded_cell_keeps_calls_and_result_bounded() -> None:
+    app = _app(result="row\n" * 60 + "last", stdout="printed\n" * 60)
+    turn = app.store.turns[0]
+    item = turn.items[0]
+    assert isinstance(item, SandboxCellItem)
+    item.calls = [
+        SandboxChildCall(str(i), "fetch", state="completed", full_result="ok") for i in range(60)
+    ]
+    turn.items.append(
+        SandboxCellItem(item_id="new", turn_id="turn", cell_number=2, state="completed", code="1")
+    )
+    app._dom_window_nodes = 30  # Only the latest cell gets an automatic preview.
+    async with app.run_test(size=(90, 26)) as pilot:
+        cell = app.query_one(SandboxCellWidget)
+        assert not cell.query("#sbx-stdout")
+        cell.focus()
+        await pilot.press("s")
+        assert str(cell.query_one("#sbx-stdout").render()).count("printed") == 60
+        assert 0 < str(cell.query_one("#sbx-result").render()).count("row") < 60
+        assert 0 < len(cell.query(SandboxChildWidget)) < len(item.calls)
+
+        await pilot.press("right")
+        assert str(cell.query_one("#sbx-result").render()) == item.return_text
+        assert len(cell.query(SandboxChildWidget)) == len(item.calls)
+
+
+@pytest.mark.asyncio
 async def test_s_from_folded_minimal_cell_reveals_stdout() -> None:
     value = "x" * 2400 + "last"
     app = _app(stdout=value)
@@ -161,7 +188,7 @@ async def test_exact_caps_fold_without_promoting() -> None:
         await pilot.press("s")
         assert not cell.query_one("#sbx-stdout").display
         await pilot.press("enter")
-        assert not cell.query_one("#sbx-result").display
+        assert not cell.query("#sbx-result")
 
 
 @pytest.mark.asyncio

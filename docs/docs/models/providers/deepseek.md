@@ -14,7 +14,7 @@ It uses a stateless Responses API over SSE and supports `deepseek-flash`
 (DeepSeek V4.1 Flash) and `deepseek-v4-pro`. Flash supports vision, a 1M-token
 context window, and up to 384K output tokens.
 
-Programmatic tool calling (PTC) is on by default for Flash and opt-in for Pro.
+Programmatic tool calling (PTC) is on by default for Flash and Pro on supported local POSIX systems.
 Use `deepseek?ptc=off` or `--no-ptc` to disable it.
 
 The retired API IDs `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp`
@@ -187,8 +187,8 @@ required history on each stateless request.
 
 Aliases such as `deepseek-hf`, `deepseek41-hf` and `deepseek-v41-hf` use
 [Hugging Face Inference Providers](huggingface.md), not the native DeepSeek API.
-They use `HF_TOKEN`, provider-specific routing, and their own capability
-metadata.
+They use the [selected Hub identity](huggingface.md#choosing-a-hub-identity)
+and the capabilities of the selected inference provider.
 
 Since December 14, 2026, DeepSeek serves the `DeepSeek-V4.1-Flash-1214`
 checkpoint as `deepseek-flash`. `deepseek-hf` runs the same checkpoint

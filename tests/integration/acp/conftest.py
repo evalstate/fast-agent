@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,6 +14,8 @@ from acp.schema import (
 )
 from acp.stdio import spawn_agent_process
 
+from tests.support.acp_helpers import initialize_agent
+
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
     sys.path.append(str(TEST_DIR))
@@ -24,6 +25,7 @@ from test_client import TestClient  # noqa: E402
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
 
+    import pytest
     from acp.client.connection import ClientSideConnection
 
 CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
@@ -77,7 +79,7 @@ async def _spawn_initialized_agent(
 ) -> AsyncGenerator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
     client = TestClient()
     async with spawn_agent_process(lambda _: client, *cmd) as (connection, _process):
-        init_response = await _initialize_agent(
+        init_response = await initialize_agent(
             connection,
             _process,
             protocol_version=1,
@@ -88,56 +90,6 @@ async def _spawn_initialized_agent(
             client_info=Implementation(name=client_name, version=client_version),
         )
         yield connection, client, init_response
-
-
-async def _read_stream(stream: asyncio.StreamReader | None, *, limit: int = 2000) -> str:
-    if stream is None:
-        return ""
-    try:
-        data = await asyncio.wait_for(stream.read(), timeout=0.2)
-    except Exception:
-        return ""
-    return data.decode("utf-8", errors="replace")[:limit]
-
-
-async def _initialize_agent(
-    connection: ClientSideConnection,
-    process: asyncio.subprocess.Process,
-    *,
-    protocol_version: int,
-    client_capabilities: ClientCapabilities,
-    client_info: Implementation,
-    timeout: float = 10.0,
-) -> InitializeResponse:
-    try:
-        return await asyncio.wait_for(
-            connection.initialize(
-                protocol_version=protocol_version,
-                client_capabilities=client_capabilities,
-                client_info=client_info,
-            ),
-            timeout=timeout,
-        )
-    except Exception as exc:
-        process_exited = process.returncode is not None
-        if not process_exited:
-            try:
-                await asyncio.wait_for(process.wait(), timeout=0.1)
-            except asyncio.TimeoutError:
-                process_exited = False
-            else:
-                process_exited = True
-
-        stdout = await _read_stream(process.stdout)
-        stderr = await _read_stream(process.stderr)
-        if process_exited:
-            raise AssertionError(
-                "ACP agent process exited before initialization completed. "
-                f"returncode={process.returncode} stdout={stdout!r} stderr={stderr!r}"
-            ) from exc
-        raise AssertionError(
-            f"Timed out waiting for ACP agent initialization. stdout={stdout!r} stderr={stderr!r}"
-        ) from exc
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -213,6 +165,17 @@ async def acp_permissions(
         yield connection, client, response, home
 
 
+@pytest_asyncio.fixture(loop_scope="module")
+async def acp_session_mcp_isolation(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
+    cmd = _fast_agent_cmd(
+        "fast-agent-acp-mcp-isolation", home=tmp_path / "home", no_permissions=True
+    )
+    async with _spawn_initialized_agent(cmd, terminal=False) as harness:
+        yield harness
+
+
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def acp_permissions_no_perms_process() -> AsyncIterator[
     tuple[ClientSideConnection, TestClient, InitializeResponse]
@@ -236,12 +199,12 @@ async def acp_permissions_no_perms(
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def acp_runtime_telemetry_shell_process() -> AsyncIterator[
-    tuple[ClientSideConnection, TestClient, InitializeResponse]
-]:
+async def acp_runtime_telemetry_shell_process(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
     cmd = _fast_agent_cmd(
         "fast-agent-acp-runtime-telemetry-test",
-        no_permissions=True,
+        home=tmp_path_factory.mktemp("acp-telemetry-home"),
         shell=True,
         acp_client_tools=True,
     )
@@ -265,12 +228,12 @@ async def acp_runtime_telemetry_shell(
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
-async def acp_runtime_telemetry_process() -> AsyncIterator[
-    tuple[ClientSideConnection, TestClient, InitializeResponse]
-]:
+async def acp_runtime_telemetry_process(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
     cmd = _fast_agent_cmd(
         "fast-agent-acp-runtime-telemetry-test",
-        no_permissions=True,
+        home=tmp_path_factory.mktemp("acp-telemetry-home"),
         acp_client_tools=True,
     )
     async with _spawn_initialized_agent(
@@ -288,6 +251,38 @@ async def acp_runtime_telemetry(
     connection, client, init_response = acp_runtime_telemetry_process
     client.reset()
     yield connection, client, init_response
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def acp_streaming_native_shell(
+    tmp_path: Path,
+) -> AsyncIterator[tuple[ClientSideConnection, TestClient, InitializeResponse]]:
+    # Exercise the provider listener and real tool dispatch without a model API.
+    passthrough_with_tool_stream = """
+import runpy
+from fast_agent.llm.internal.passthrough import PassthroughLLM
+
+generate = PassthroughLLM._apply_prompt_provider_specific
+
+async def stream_tool_call(self, *args, **kwargs):
+    response = await generate(self, *args, **kwargs)
+    for tool_use_id, request in (response.tool_calls or {}).items():
+        event = {"tool_name": request.params.name, "tool_use_id": tool_use_id}
+        self._notify_tool_stream_listeners("start", event)
+        self._notify_tool_stream_listeners("stop", event)
+    return response
+
+PassthroughLLM._apply_prompt_provider_specific = stream_tool_call
+runpy.run_module("fast_agent.cli", run_name="__main__")
+"""
+    cmd = _fast_agent_cmd("fast-agent-native-stream-test", home=tmp_path / "home", shell=True)
+    async with _spawn_initialized_agent(
+        (cmd[0], "-c", passthrough_with_tool_stream, *cmd[3:]),
+        terminal=False,
+        fs_read=False,
+        fs_write=False,
+    ) as harness:
+        yield harness
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")

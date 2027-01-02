@@ -20,6 +20,7 @@ from typing import (
     ClassVar,
     Generic,
     Literal,
+    Protocol,
     TypeVar,
     cast,
 )
@@ -29,7 +30,6 @@ from pydantic_core import from_json
 from rich.text import Text
 
 import fast_agent.trace as trace
-from fast_agent.constants import CONTROL_MESSAGE_SAVE_HISTORY
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import (
     AgentConfigError,
@@ -39,6 +39,8 @@ from fast_agent.core.exceptions import (
 )
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
+from fast_agent.history.history_exporter import history_export_target
+from fast_agent.history.tool_activities import message_tool_call_count
 from fast_agent.interfaces import (
     FastAgentLLMProtocol,
     ModelT,
@@ -56,6 +58,7 @@ from fast_agent.llm.prompt_cache import CACHE_KEEP_WARM_MESSAGE, PromptCacheWarm
 from fast_agent.llm.provider.error_utils import (
     EmptyCompletionDiagnostics,
     EmptyCompletionError,
+    protect_provider_error_details,
     provider_policy_code,
 )
 from fast_agent.llm.provider.streaming_timeouts import (
@@ -70,6 +73,7 @@ from fast_agent.llm.provider.tls_errors import (
 )
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
+    PERSISTENT_REQUIREMENT,
     ReasoningEffortSetting,
     ReasoningEffortSpec,
     reasoning_setting_telemetry_value,
@@ -143,6 +147,25 @@ if TYPE_CHECKING:
     from fast_agent.llm.provider.request_images import ImageFitReport, WireImageFormat, _ImageSlot
     from fast_agent.llm.resolved_model import ResolvedModelSpec
     from fast_agent.llm.usage_tracking import RequestUsage
+
+
+class AttemptObserver(Protocol):
+    """Optional owner of dispatch admission and per-attempt receipts, independent of tracing."""
+
+    async def before_attempt(self, source: UsageAccumulator) -> None: ...
+
+    def after_attempt(
+        self, source: UsageAccumulator, response_id: str, turns: list[TurnUsage]
+    ) -> None: ...
+
+
+attempt_observer: ContextVar[AttemptObserver | None] = ContextVar("attempt_observer", default=None)
+
+# Per-step provenance, not part of history. A supplied assistant tail or
+# PlaybackLLM can return tool calls without an actual generation.
+generated_tool_replies: ContextVar[list[tuple[PromptMessageExtended, list[Tool]]] | None] = (
+    ContextVar("generated_tool_replies", default=None)
+)
 
 
 # Context variable for storing MCP metadata
@@ -584,6 +607,15 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return bool(params.anthropic_thinking_disable_supported) if params is not None else False
 
     def set_reasoning_effort(self, setting: ReasoningEffortSetting | None) -> None:
+        if (
+            setting
+            and setting.value == "persistent"
+            and (
+                self.provider not in {Provider.RESPONSES, Provider.CODEX_RESPONSES}
+                or not self._reasoning_effort_spec
+            )
+        ):
+            raise ValueError(PERSISTENT_REQUIREMENT)
         if setting is None:
             self._reasoning_effort = None
             return
@@ -793,6 +825,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         return initialize_base_default_params(
             instruction=self.instruction,
             kwargs=kwargs,
+            provider=self._provider,
             resolved_model_spec=self._resolved_model_spec,
         )
 
@@ -869,6 +902,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     provider=getattr(self, "provider", None),
                     stream_events_received=self._stream_failure_events_received,
                 ):
+                    # The caller can retry an overflow after compaction. Other fatal
+                    # errors should leave any useful partial output visible.
+                    if is_context_length_overflow_error(e):
+                        self._notify_stream_listeners(StreamChunk(event="rollback"))
                     raise
 
                 last_error = e
@@ -896,6 +933,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                         e, attempt=attempt, retries=retries, wait_time=wait_seconds
                     )
                     if request:
+                        # Admission is not provider work. Never classify or retry its errors.
+                        if observer := attempt_observer.get():
+                            await observer.before_attempt(request.source)
                         request.begin_attempt(cause="transport_retry")
             else:
                 self._notify_stream_listeners(StreamChunk(event="commit"))
@@ -903,10 +943,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 return result
 
         if last_error:
+            self._notify_stream_listeners(StreamChunk(event="rollback"))
             if request := self.usage_accumulator.current_request():
                 request.failure = last_error
             result = await self._handle_exhausted_retries(last_error, on_final_error)
-            self._notify_stream_listeners(StreamChunk(event="rollback"))
             self._append_retry_telemetry(result, retry_records)
             return result
 
@@ -1137,10 +1177,12 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
     ) -> None:
         if wait_time is None:
             wait_time = self._retry_wait_seconds(attempt)
-        self._log_retry_webdebug(error, attempt=attempt, retries=retries)
-
+        is_protected = protect_provider_error_details.get()
+        if not is_protected:
+            self._log_retry_webdebug(error, attempt=attempt, retries=retries)
+        detail = type(error).__name__ if is_protected else str(error)
         if getattr(self.display, "manages_terminal_viewport", False):
-            err_preview = " ".join(str(error).split())[:240]
+            err_preview = " ".join(detail.split())[:240]
             self.display.show_status_message(
                 Text(
                     f"▲ Provider error: {err_preview} — retrying in {wait_time:g}s (attempt {attempt + 1}/{retries + 1})",
@@ -1149,7 +1191,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             )
         else:
             with self._paused_progress_display():
-                error_console.print(f"\n[yellow]▲ Provider Error: {str(error)[:300]}...[/yellow]")
+                error_console.print(f"\n[yellow]▲ Provider Error: {detail[:300]}...[/yellow]")
                 error_console.print(
                     f"[dim]⟳ Retrying in {wait_time:g}s... (Attempt {attempt + 1}/{retries + 1})[/dim]"
                 )
@@ -1189,6 +1231,13 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         last_error: Exception,
         on_final_error: Callable[[Exception], Awaitable[Any] | Any] | None,
     ) -> Any:
+        if (
+            protect_provider_error_details.get()
+            and getattr(last_error, "status_code", None) is not None
+            and not provider_policy_code(last_error)
+        ):
+            # Let the remote transport issue a sanitized, actionable request error.
+            raise last_error
         handler = on_final_error or self._handle_retry_failure
         handled = handler(last_error)
         if inspect.isawaitable(handled):
@@ -1251,22 +1300,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         Raises:
             asyncio.CancelledError: If the operation is cancelled via task.cancel()
         """
-        # TODO -- create a "fast-agent" control role rather than magic strings
-
         if not messages:
             raise ValueError("generate requires at least one message")
-
-        if messages[-1].first_text().startswith(CONTROL_MESSAGE_SAVE_HISTORY):
-            parts: list[str] = messages[-1].first_text().split(" ", 1)
-            if len(parts) > 1:
-                filename: str = parts[1].strip()
-            else:
-                from datetime import datetime
-
-                timestamp = datetime.now().strftime("%y_%m_%d_%H_%M")
-                filename = f"{timestamp}-conversation.json"
-            await self._save_history(filename, messages)
-            return Prompt.assistant(f"History saved to {filename}")
+        if history_export_target(messages[-1]) is not None:
+            raise ValueError("Send the history export command through the agent's send() method.")
 
         final_request_params = self.get_request_params(request_params)
         prepared_messages, prepared_request_params = self._prepare_structured_request(
@@ -1313,6 +1350,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 },
             )
 
+        if observer := attempt_observer.get():
+            await observer.before_attempt(self.usage_accumulator)
         with self._model_request(
             prepared_request_params,
             prepared_messages,
@@ -1384,9 +1423,15 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     # Providers may simply return a supplied assistant message.
                     trace.note("model.replay")
                     return None
+                if (
+                    tools
+                    and response.tool_calls
+                    and (replies := generated_tool_replies.get()) is not None
+                ):
+                    replies.append((response, tools))
                 turn = request.current_turn
                 if turn is not None:
-                    turn.tool_calls = len(response.tool_calls or {})
+                    turn.tool_calls = message_tool_call_count(response)
                 append_usage_channel(response, request.usage, start_index=0)
                 self._record_inference(request, response, request_duration_ms=elapsed)
                 if response.stop_reason == LlmStopReason.CANCELLED:
@@ -1572,7 +1617,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         request.attempt_start = len(turns)
         response_id, request.response_id = request.response_id, None
         clock, request.attempt_clock = request.attempt_clock, None
-        if response_id is None or not trace.enabled():
+        if response_id is None:
             return
         if (
             request.guard
@@ -1580,6 +1625,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             and isinstance(request.failure, RepetitionError)
         ):
             # Preflight veto before the first byte of a replacement went out.
+            return
+        if observer := attempt_observer.get():
+            observer.after_attempt(request.source, response_id, turns[start:])
+        if not trace.enabled():
             return
         # One native step per attempt. History still holds all turns; never
         # attribute an earlier receipt to a later (possibly unmetered) response.
@@ -2359,25 +2408,6 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             finish(result)
         return result.first_text()
 
-    async def _save_history(self, filename: str, messages: list[PromptMessageExtended]) -> None:
-        """
-        Save the Message History to a file in a format determined by the file extension.
-
-        Uses JSON format for .json files (MCP SDK compatible format) and
-        delimited text format for other extensions.
-        """
-        from fast_agent.mcp.prompt_serialization import save_messages
-
-        # Drop control messages like ***SAVE_HISTORY before persisting
-        filtered = [
-            msg.model_copy(deep=True)
-            for msg in messages
-            if not msg.first_text().startswith(CONTROL_MESSAGE_SAVE_HISTORY)
-        ]
-
-        # Save messages using the unified save function that auto-detects format
-        save_messages(filtered, filename)
-
     @property
     def message_history(self) -> list[PromptMessageExtended]:
         """
@@ -2416,6 +2446,11 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             return self._init_api_key
 
         return self._provider_api_key()
+
+    @property
+    def has_api_key_override(self) -> bool:
+        """Whether the model route has an explicitly supplied key."""
+        return bool(self._init_api_key)
 
     def validate_provider_credentials(self) -> None:
         """Validate that this provider has a locally configured credential source."""

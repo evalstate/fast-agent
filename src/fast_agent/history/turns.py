@@ -2,7 +2,7 @@
 
 A turn is one user prompt and everything the agent did in reply. User-role
 messages that fast-agent adds itself are not prompts: tool results, tool-media
-continuations, tool-loop messages (hook additions, structured-output finalizers) and
+continuations, tool-loop messages (steering, hook additions, structured-output finalizers) and
 compaction checkpoints all belong to (or summarise) other turns.
 """
 
@@ -19,22 +19,77 @@ from fast_agent.constants import (
     FAST_AGENT_TOOL_MEDIA_MESSAGE,
 )
 from fast_agent.integrations.hc_children import is_hc_message
+from fast_agent.types.llm_stop_reason import LlmStopReason
 
 if TYPE_CHECKING:
+    from mcp_types import ContentBlock
+
     from fast_agent.types import PromptMessageExtended
 
-_NON_PROMPT_CHANNELS = frozenset(
-    {FAST_AGENT_COMPACTION_CHANNEL, FAST_AGENT_TOOL_LOOP_MESSAGE, FAST_AGENT_TOOL_MEDIA_MESSAGE}
-)
+_CONTINUATION_CHANNELS = frozenset({FAST_AGENT_TOOL_LOOP_MESSAGE, FAST_AGENT_TOOL_MEDIA_MESSAGE})
+_MERGED_PROMPT = "fast-agent-merged-user-prompt"
+
+
+def tool_loop_message(message: PromptMessageExtended) -> PromptMessageExtended:
+    """Keep in-turn input with its original prompt in history, replay and rewind."""
+    marker = [TextContent(type="text", text="Tool loop message")]
+    return message.model_copy(
+        update={"channels": {**(message.channels or {}), FAST_AGENT_TOOL_LOOP_MESSAGE: marker}}
+    )
+
+
+def is_turn_continuation(message: PromptMessageExtended) -> bool:
+    """True for an individual in-turn message, not necessarily the whole request."""
+    if message.role == "assistant":
+        return message.stop_reason == LlmStopReason.CONTINUE
+    channels = message.channels or {}
+    return (
+        message.role == "user"
+        and _MERGED_PROMPT not in channels
+        and (bool(message.tool_results) or not _CONTINUATION_CHANNELS.isdisjoint(channels))
+    )
 
 
 def is_user_prompt(message: PromptMessageExtended) -> bool:
     """True for user input, as opposed to user-role messages fast-agent adds itself."""
     return (
         message.role == "user"
-        and not message.tool_results
-        and _NON_PROMPT_CHANNELS.isdisjoint(message.channels or {})
+        and not is_turn_continuation(message)
+        and FAST_AGENT_COMPACTION_CHANNEL not in (message.channels or {})
     )
+
+
+def merged_tool_result_channels(
+    result: PromptMessageExtended, following: PromptMessageExtended
+) -> dict[str, list[ContentBlock]] | None:
+    """Preserve the prompt boundary when folding input into a tool result for inference.
+
+    Stored history keeps the two messages separate. Only the inference copy
+    needs to distinguish a new prompt from in-turn steering or staged media.
+    """
+    channels: dict[str, list[ContentBlock]] = {}
+    for message in (result, following):
+        for name, blocks in (message.channels or {}).items():
+            channels.setdefault(name, []).extend(blocks)
+    if is_user_prompt(following):
+        channels[_MERGED_PROMPT] = [TextContent(type="text", text="User prompt after tool result")]
+    return channels or None
+
+
+def is_request_continuation(messages: list[PromptMessageExtended]) -> bool:
+    """Can this inference reuse the preceding turn's routing and deadline?
+
+    A hook or background wake can append in-turn input even on the first
+    request for a new prompt. Inspect the whole input since the last reply.
+    """
+    if not messages or not is_turn_continuation(messages[-1]):
+        return False
+    for message in reversed(messages):
+        if message.role == "assistant":
+            break
+        if is_user_prompt(message):
+            return False
+    return True
 
 
 def user_turn_starts(messages: list[PromptMessageExtended]) -> list[int]:

@@ -2,25 +2,33 @@
 
 from __future__ import annotations
 
-import json
+import asyncio
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 import fast_agent.trace as trace
-from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
+from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL
 from fast_agent.llm.pricing import aggregate_priced_attempts
-from fast_agent.llm.usage_tracking import TurnUsage, UsageLedger, UsageReport, UserTurnUsage
+from fast_agent.llm.usage_tracking import (
+    TurnUsage,
+    UsageAccumulator,
+    UsageLedger,
+    UserTurnUsage,
+)
 from fast_agent.session.locking import SessionLockStore
 from fast_agent.session.snapshot import StoredSession
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Mapping
     from datetime import datetime
     from pathlib import Path
 
+    from fast_agent.interfaces import AgentProtocol
     from fast_agent.session.session_manager import Session, SessionManager
     from fast_agent.session.snapshot import (
         SessionChildLinkSnapshot,
@@ -79,6 +87,7 @@ class HcChildLedgerSnapshot:
     display_name: str
     running: bool
     attempts: tuple[TurnUsage, ...]
+    harness: str | None = None
 
 
 def subagent_alias_slug(*, label: str | None, task: str) -> str:
@@ -294,7 +303,7 @@ def collect_hc_child_usage_rollups(
             child_cost = usage.cost_usd
             if child_cost is None:
                 # Providers that do not report cost are priced from the catalog.
-                child_cost = aggregate_priced_attempts(_hc_child_attempts(child)).cost_usd
+                child_cost = aggregate_priced_attempts(_child_attempts(child)).cost_usd
             if child_cost is None:
                 cost_complete = False
             else:
@@ -329,112 +338,90 @@ def collect_hc_child_usage_rollups(
     return tuple(rollups)
 
 
-_USAGE_SCHEMA_V2 = "fast-agent.usage/v2"
+def _journal_child_attempts(path: Path) -> tuple[TurnUsage, ...]:
+    from fast_agent.mcp.prompts.prompt_load import usage_reports_from_message
+    from fast_agent.session.journal import application, retention
+    from fast_agent.session.journal.catalog import Pinned
+    from fast_agent.session.journal.conversation import read_spend
+
+    with retention.reading(path):
+        snapshot = application.read_snapshot(path)
+        if snapshot.view.attempts:
+            # Incurred spend includes displaced branches and supersedes the
+            # visible history, even when some receipts have unknown usage.
+            return tuple(read_spend(snapshot).turns)
+        # A direct save may have only the reports on its selected messages.
+        return tuple(
+            attempt
+            for name in snapshot.view.agents
+            for message in Pinned(snapshot, name).messages()
+            if message.role == "assistant"
+            and FAST_AGENT_SYNTHETIC_FINAL_CHANNEL not in (message.channels or {})
+            for report in usage_reports_from_message(message)
+            for attempt in report.provider_attempts
+        )
 
 
-_HISTORY_USAGE_CACHE_MAX = 512
-_history_usage_cache: dict[str, tuple[tuple[int, int], tuple[TurnUsage, ...]]] = {}
+def _child_attempts(child: SessionLike) -> tuple[TurnUsage, ...]:
+    """Provider attempts across all agents of one child session."""
+    try:
+        return _journal_child_attempts(child.directory)
+    except (OSError, ValueError):
+        # Usage display is best-effort, but only a verified journal can report it.
+        return ()
 
 
-def _load_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]:
-    """Provider attempts from one persisted history file, cached by ``(mtime_ns, size)``.
+def collect_subagent_attempts(
+    parent: Session, parent_agent_names: Collection[str]
+) -> dict[str, list[TurnUsage]]:
+    """Read direct built-in subagents once, grouped by their invoking agent.
 
-    Sealing a turn re-reads every ``hc`` child; only files that changed are re-parsed.
-    The returned attempts are shared with the cache and must not be mutated.
+    HC workers have independent ledgers.
     """
-    try:
-        stat = history_path.stat()
-    except OSError:
-        return ()
-    key = str(history_path)
-    identity = (stat.st_mtime_ns, stat.st_size)
-    cached = _history_usage_cache.get(key)
-    if cached is not None and cached[0] == identity:
-        return cached[1]
-    attempts = _parse_history_usage_attempts(history_path)
-    _history_usage_cache.pop(key, None)
-    while len(_history_usage_cache) >= _HISTORY_USAGE_CACHE_MAX:
-        del _history_usage_cache[next(iter(_history_usage_cache))]
-    _history_usage_cache[key] = (identity, attempts)
-    return attempts
+    # Mirrored attempts were installed with the parent ledger. Only exclude
+    # those children; other built-in runs still have independent receipts.
+    mirrored = {
+        item.child.session_id
+        for item in parent.journal.view.attempts.values()
+        if item.child is not None
+    }
+    by_agent: dict[str, list[TurnUsage]] = {}
+    for child in parent.manager.list_child_sessions(parent):
+        if child.session_id in mirrored:
+            continue
+        link = child.snapshot.execution.child_link
+        if (
+            link is not None
+            and link.tool_name == "subagent"
+            and link.parent_session_id == parent.session_id
+            and link.parent_agent_name in parent_agent_names
+        ):
+            by_agent.setdefault(link.parent_agent_name, []).extend(_child_attempts(child))
+    return by_agent
 
 
-def _parse_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]:
-    """Extract validated ``TurnUsage`` provider attempts from one persisted history file."""
-    try:
-        raw = json.loads(history_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return ()
-    if not isinstance(raw, dict):
-        return ()
-    messages = raw.get("messages")
-    if not isinstance(messages, list):
-        return ()
+async def restore_subagent_usage(session: Session, agents: Mapping[str, AgentProtocol]) -> None:
+    """Merge independent built-in child receipts after replacing the parent ledger."""
+    ledgers: dict[str, tuple[UsageAccumulator, UsageAccumulator]] = {}
+    for name, agent in agents.items():
+        total = agent.usage_accumulator
+        subtotal = getattr(agent, "subagent_usage_accumulator", None)
+        if isinstance(total, UsageAccumulator) and isinstance(subtotal, UsageAccumulator):
+            ledgers[name] = (total, subtotal)
+    if not ledgers:
+        return
 
-    attempts: list[TurnUsage] = []
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        channels = message.get("channels")
-        if not isinstance(channels, dict):
-            continue
-        if FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in channels:
-            continue
-        blocks = channels.get(FAST_AGENT_USAGE)
-        if not isinstance(blocks, list):
-            continue
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            text = block.get("text")
-            if not isinstance(text, str):
-                continue
-            try:
-                payload = json.loads(text)
-            except ValueError:
-                continue
-            if not isinstance(payload, dict) or payload.get("schema") != _USAGE_SCHEMA_V2:
-                continue
-            try:
-                report = UsageReport.model_validate(payload)
-            except (ValidationError, TypeError, ValueError):
-                continue
-            attempts.extend(report.provider_attempts)
-    return tuple(attempts)
-
-
-def _hc_child_attempts(
-    child: SessionLike, snapshot: "SessionSnapshot | None" = None
-) -> tuple[TurnUsage, ...]:
-    """Provider attempts across every agent history file of one ``hc`` child."""
-    if snapshot is None:
-        snapshot = _snapshot_of(child)
-    try:
-        child_root = child.directory.resolve()
-    except OSError:
-        return ()
-
-    attempts: list[TurnUsage] = []
-    seen_files: set[str] = set()
-    for agent_snapshot in snapshot.continuation.agents.values():
-        history_file = agent_snapshot.history_file
-        if not history_file or history_file in seen_files:
-            continue
-        seen_files.add(history_file)
-        try:
-            candidate = (child.directory / history_file).resolve()
-        except OSError:
-            continue
-        if not candidate.is_relative_to(child_root) or not candidate.is_file():
-            continue
-        attempts.extend(_load_history_usage_attempts(candidate))
-    return tuple(attempts)
+    attempts = await asyncio.to_thread(collect_subagent_attempts, session, ledgers.keys())
+    for name, turns in attempts.items():
+        total, subtotal = ledgers[name]
+        for turn in turns:
+            total.add_subagent_turn(turn, subtotal)
 
 
 def _hc_child_usage_ledger(child: SessionLike) -> UsageLedger | None:
     snapshot = _snapshot_of(child)
     link = snapshot.execution.child_link
-    attempts = _hc_child_attempts(child, snapshot)
+    attempts = _child_attempts(child)
     if not attempts:
         return None
 
@@ -446,6 +433,60 @@ def _hc_child_usage_ledger(child: SessionLike) -> UsageLedger | None:
         or child.session_id
     )
     return UsageLedger(label=f"hc:{name}", attempts=attempts)
+
+
+class NativeWorkerLedger(BaseModel):
+    """Only metering data belongs in the parent session, never CLI conversations."""
+
+    harness: str  # Stable registry key, independent of the installed readers.
+    agent: str
+    name: str
+    attempts: list[TurnUsage] = []
+
+    def save(self, directory: Path, key: str) -> None:
+        from fast_agent.session.atomic_io import atomic_write_bytes
+
+        if not directory.is_dir() or (directory / "hc-usage").is_symlink():
+            return
+        atomic_write_bytes(
+            directory / "hc-usage" / f"{key}.json",
+            self.model_dump_json(exclude_computed_fields=True, exclude_defaults=True).encode(),
+        )
+
+
+@lru_cache(maxsize=128)
+def _native_ledger(path: Path, _mtime_ns: int, _size: int) -> NativeWorkerLedger:
+    """Use file metadata in the cache key so rewritten ledgers are reloaded."""
+    return NativeWorkerLedger.model_validate_json(path.read_bytes())
+
+
+def _native_workers(
+    directory: Path, agent: str | None, running: set[str]
+) -> list[HcChildLedgerSnapshot]:
+    workers = []
+    folder = directory / "hc-usage"
+    if folder.is_symlink():
+        return []
+    for path in folder.glob("*.json"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            stat = path.stat()
+            ledger = _native_ledger(path, stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValidationError):
+            continue
+        if agent is not None and ledger.agent != agent:
+            continue
+        workers.append(
+            HcChildLedgerSnapshot(
+                child_session_id=f"native:{path.stem}",
+                display_name=ledger.name,
+                running=path.stem in running,
+                attempts=tuple(ledger.attempts),
+                harness=ledger.harness,
+            )
+        )
+    return workers
 
 
 def collect_hc_child_ledger_snapshots(
@@ -474,8 +515,10 @@ def collect_hc_child_ledger_snapshots(
         ),
         key=lambda child: (child.snapshot.created_at, child.session_id),
     )
-    ledgers: list[HcChildLedgerSnapshot] = []
+    running_native = manager.running_native_workers
+    ledgers = _native_workers(target_parent.directory, parent_agent_name, running_native)
     for child in children:
+        ledgers.extend(_native_workers(child.directory, None, running_native))
         snapshot = child.snapshot
         link = snapshot.execution.child_link
         extras = snapshot.metadata.extras
@@ -502,7 +545,8 @@ def collect_hc_child_ledger_snapshots(
                 child_session_id=child.session_id,
                 display_name=display_name,
                 running=running,
-                attempts=_hc_child_attempts(child, snapshot),
+                attempts=_child_attempts(child),
+                harness="fast-agent",
             )
         )
     return tuple(ledgers)

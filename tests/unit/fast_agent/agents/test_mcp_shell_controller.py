@@ -15,7 +15,6 @@ from fast_agent.agents.mcp_shell_controller import (
     McpShellController,
     ShellEditToolFlags,
     ShellEditToolMode,
-    WarningSurface,
 )
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.constants import DEFAULT_TERMINAL_OUTPUT_BYTE_LIMIT
@@ -88,10 +87,10 @@ def test_controller_has_no_mcp_agent_dependency_or_private_reach_ins() -> None:
 
 @pytest.mark.asyncio
 async def test_controller_operates_standalone_and_owns_runtime_lifecycle(tmp_path: Path) -> None:
-    warnings_recorded: list[tuple[str, WarningSurface]] = []
+    warnings_recorded: list[str] = []
 
-    def record_warning(message: str, *, surface: WarningSurface = "runtime_toolbar") -> None:
-        warnings_recorded.append((message, surface))
+    def record_warning(message: str) -> None:
+        warnings_recorded.append(message)
 
     missing_cwd = tmp_path / "missing-cwd"
     context = Context(
@@ -122,7 +121,7 @@ async def test_controller_operates_standalone_and_owns_runtime_lifecycle(tmp_pat
     assert controller.notice_emitted is True
     mock_print.assert_called_once()
     assert len(warnings_recorded) == 1
-    assert warnings_recorded[0][1] == "startup_once"
+    assert "shell cwd" in warnings_recorded[0]
     assert controller.has_filesystem_read_text_file_tool is True
 
     llm = ModelFactory.create_factory("gpt-5.2")(agent=None)

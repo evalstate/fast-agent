@@ -17,7 +17,7 @@ from fast_agent.history.tool_activities import (
     tool_activities_for_message,
 )
 from fast_agent.history.turns import user_turn_starts
-from fast_agent.mcp.helpers.content_helpers import get_text
+from fast_agent.mcp.helpers.content_blocks import get_text
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 

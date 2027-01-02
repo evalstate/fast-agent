@@ -229,16 +229,18 @@ async def test_dynamic_register_source_wakes_parked_wait_for_wake() -> None:
     assert ready_source.started == 1
 
 
-def test_event_count_store_visible_regardless_of_import_order() -> None:
-    from fast_agent.mcp.background_wake import clear_mcp_event_counts, record_mcp_event_count
-    from fast_agent.ui import notification_tracker
+def test_pending_counts_are_scoped_by_owner_and_server() -> None:
+    from fast_agent.mcp.background_wake import (
+        clear_mcp_event_counts,
+        get_mcp_event_count_total,
+        record_mcp_event_count,
+    )
 
-    clear_mcp_event_counts()
-    notification_tracker.clear()
-    try:
-        record_mcp_event_count(4, owner="pre-import-owner")
-        assert notification_tracker.get_count() == 4
-        assert notification_tracker.get_counts_by_type() == {"mcp_event": 4}
-    finally:
-        clear_mcp_event_counts()
-        notification_tracker.clear()
+    record_mcp_event_count(4, owner="one", server_name="tasks")
+    record_mcp_event_count(2, owner="two", server_name="tasks")
+    record_mcp_event_count(1, owner="one", server_name="jobs")
+    assert get_mcp_event_count_total() == 7
+    assert clear_mcp_event_counts(owner="one", server_name="tasks") == 4
+    assert get_mcp_event_count_total() == 3
+    assert clear_mcp_event_counts(server_name="tasks") == 2
+    assert get_mcp_event_count_total() == 1

@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING
 import typer
 
 from fast_agent.cli.home_helpers import resolve_workspace_and_home_options
+from fast_agent.cli.routing import ServeCommand, ServeGroup
 from fast_agent.cli.runtime.request_builders import build_command_run_request
 from fast_agent.cli.runtime.runner import run_request
 from fast_agent.cli.shared_options import (
     CommonAgentOptions,
     McpProtocolOption,
+    apply_agent_profile,
     fold_model_profile_into_spec,
     validate_model_profile_option,
 )
@@ -230,7 +232,8 @@ app = typer.Typer(
         "Expose fast-agent to clients over MCP (http or stdio), ACP, or A2A, "
         "without writing an agent.py file"
     ),
-    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+    cls=ServeGroup,
+    subcommand_metavar="[COMMAND [ARGS]...]",
     add_completion=False,
 )
 
@@ -238,6 +241,7 @@ app = typer.Typer(
 @app.callback(invoke_without_command=True, no_args_is_help=False)
 def serve(
     ctx: typer.Context,
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
     name: str = typer.Option("fast-agent", "--name", help="Name for the MCP server"),
     instruction: str | None = CommonAgentOptions.instruction(),
@@ -299,11 +303,7 @@ def serve(
         "--instance-scope",
         help="Control how clients receive isolated agent instances. ACP is always connection-scoped.",
     ),
-    no_permissions: bool = typer.Option(
-        False,
-        "--no-permissions",
-        help="Disable tool permission requests (allow all tool executions without asking) - ACP only",
-    ),
+    no_permissions: bool = CommonAgentOptions.no_permissions(),
     missing_shell_cwd: MissingShellCwdPolicy | None = typer.Option(
         None,
         "--missing-shell-cwd",
@@ -313,6 +313,7 @@ def serve(
     watch: bool = CommonAgentOptions.watch(),
 ) -> None:
     """Expose fast-agent to clients over MCP (http/stdio), ACP, or A2A."""
+    apply_agent_profile(ctx, agent_profile)
     if ctx.invoked_subcommand is not None:
         return
     request = _build_run_request(
@@ -361,7 +362,7 @@ def serve(
     run_request(request)
 
 
-@app.command("a2a")
+@app.command("a2a", cls=ServeCommand)
 def serve_a2a(
     ctx: typer.Context,
     name: str = typer.Option("fast-agent-a2a", "--name", help="Name for the A2A server"),
@@ -404,9 +405,11 @@ def serve_a2a(
     ),
     reload: bool = CommonAgentOptions.reload(),
     watch: bool = CommonAgentOptions.watch(),
+    agent_profile: str | None = CommonAgentOptions.agent_profile(),
     model_profile: str | None = CommonAgentOptions.model_profile(),
 ) -> None:
     """Expose fast-agent over A2A HTTP transports."""
+    apply_agent_profile(ctx, agent_profile)
     request = _build_run_request(
         ctx=ctx,
         name=name,

@@ -2,11 +2,6 @@ from fast_agent.mcp import mime_utils
 
 
 class TestMimeUtils:
-    def test_additional_mime_types_are_registered(self):
-        """Project-specific MIME registrations should remain active."""
-        for mime_type, extension in mime_utils.ADDITIONAL_MIME_TYPES:
-            assert mime_utils.guess_mime_type(f"file{extension}") == mime_type
-
     def test_guess_mime_type(self):
         """Test guessing MIME types from file extensions."""
         assert mime_utils.guess_mime_type("file.txt") == "text/plain"
@@ -21,6 +16,10 @@ class TestMimeUtils:
         assert mime_utils.guess_mime_type("file.png") == "image/png"
         assert mime_utils.guess_mime_type("file.jpg") == "image/jpeg"
         assert mime_utils.guess_mime_type("file.jpeg") == "image/jpeg"
+        assert mime_utils.guess_mime_type("file.webp") == "image/webp"
+        assert mime_utils.guess_mime_type("file.doc") == "application/msword"
+        assert mime_utils.guess_mime_type("file.xls") == "application/vnd.ms-excel"
+        assert mime_utils.guess_mime_type("file.ppt") == "application/vnd.ms-powerpoint"
         assert (
             mime_utils.guess_mime_type("file.docx")
             == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

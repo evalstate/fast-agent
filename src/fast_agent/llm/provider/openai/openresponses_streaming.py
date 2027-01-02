@@ -19,13 +19,14 @@ from fast_agent.llm.provider.openai.tool_event_helpers import (
     responses_event_item_id,
     responses_item_type,
     responses_lifecycle_event_info,
-    tool_event_payload,
+    responses_tool_status,
     tool_family_for_item_type,
 )
 from fast_agent.llm.provider.openai.tool_stream_state import (  # noqa: TC001
     OpenAIToolStreamEntry,
     OpenAIToolStreamState,  # noqa: F401 - runtime inherited dataclass field resolution
 )
+from fast_agent.tool_activity_presentation import tool_event_payload
 from fast_agent.utils.reasoning_chunk_join import (  # noqa: F401
     ReasoningTextAccumulator,
 )
@@ -53,13 +54,11 @@ class OpenResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         payload = tool_event_payload(
             tool_name=info.tool_name,
             tool_use_id=info.tool_use_id,
-            index=info.index if info.index is not None else -1,
+            index=info.index,
             family=tool_family_for_item_type(info.item_type),
             phase="result" if phase == "result" else "call",
             status=status,
         )
-        if info.index is None:
-            payload["index"] = None
         if info.item_id:
             payload["item_id"] = info.item_id
         if info.item_type:
@@ -246,12 +245,14 @@ class OpenResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         if resolved_index is None:
             resolved_index = -1
         resolved_tool_use_id = tool_use_id or tool_info.tool_use_id
+        family = tool_family_for_item_type(responses_item_type(item))
         payload = tool_event_payload(
             tool_name=self._tool_name_from_item(item),
             tool_use_id=resolved_tool_use_id,
             index=resolved_index,
-            family=tool_family_for_item_type(responses_item_type(item)),
+            family=family,
             phase="result",
+            status=responses_tool_status(item, family, deferred=tool_info.deferred_status),
         )
         if not tool_info.stop_notified:
             self._emit_tool_lifecycle_notification(
@@ -299,7 +300,7 @@ class OpenResponsesStreamingMixin(ResponsesStreamingBaseMixin):
                 index=tool_info.index,
             )
         if event_info.lifecycle == "stop" and tool_info.item_type in _DONE_RESULT_TOOL_TYPES:
-            tool_info.awaiting_output_item_done = True
+            tool_info.deferred_status = status
             return True
         if event_info.lifecycle == "stop":
             self._emit_tool_lifecycle_notification(
@@ -323,19 +324,17 @@ class OpenResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         *,
         model: str,
     ) -> None:
-        for tool_info in state.tool_state.incomplete():
-            if not tool_info.awaiting_output_item_done:
-                continue
-            if not tool_info.stop_notified:
-                payload = self._tool_payload(tool_info, phase="result")
-                self._emit_tool_lifecycle_notification(
-                    event_type="stop",
-                    payload=payload,
-                    tool_info=tool_info,
-                    model=model,
-                    state=state,
-                    index=tool_info.index,
-                )
+        for tool_info in state.tool_state.deferred_results():
+            self._emit_tool_lifecycle_notification(
+                event_type="stop",
+                payload=self._tool_payload(
+                    tool_info, phase="result", status=tool_info.deferred_status
+                ),
+                tool_info=tool_info,
+                model=model,
+                state=state,
+                index=tool_info.index,
+            )
             state.tool_state.close(
                 index=tool_info.index,
                 tool_use_id=tool_info.tool_use_id,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from fast_agent.llm.tool_tracking import ToolCallState, ToolCallTracker, ToolKind
+from fast_agent.llm.tool_tracking import ToolCallState, ToolCallTracker
 from fast_agent.utils.text import strip_str_to_none
 
 
@@ -12,7 +12,7 @@ class OpenAIToolStreamEntry:
     item_id: str | None = None
     item_type: str | None = None
     stop_notified: bool = False
-    awaiting_output_item_done: bool = False
+    deferred_status: str | None = None
     argument_delta_received: bool = False
     argument_snapshot_present: bool = False
 
@@ -53,7 +53,6 @@ class OpenAIToolStreamState:
         index: int | None = None,
         item_id: str | None = None,
         item_type: str | None = None,
-        kind: ToolKind = "tool",
     ) -> OpenAIToolStreamEntry:
         item_id = self._clean_optional_string(item_id)
         item_type = self._clean_optional_string(item_type)
@@ -73,7 +72,6 @@ class OpenAIToolStreamState:
             tool_use_id=tool_use_id,
             name=name,
             index=index,
-            kind=kind,
         )
 
         entry: OpenAIToolStreamEntry | None = None
@@ -167,6 +165,14 @@ class OpenAIToolStreamState:
 
     def incomplete(self) -> list[OpenAIToolStreamEntry]:
         return [self._entry_for_state(state) for state in self._tracker.incomplete()]
+
+    def deferred_results(self) -> list[OpenAIToolStreamEntry]:
+        """MCP calls with a terminal status that still await their output preview."""
+        return [
+            entry
+            for entry in self._entries.values()
+            if entry.deferred_status is not None and not entry.stop_notified
+        ]
 
     def _entry_for_state(self, state: ToolCallState) -> OpenAIToolStreamEntry:
         entry = self._entries.get(state.tool_use_id)

@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="description" content="Current J6.1 storage guidance and historical J6 measurements and reservation arithmetic for the fast-agent v9 session journal.">
+<title>Fast-agent · J6 journal performance and J6.1 storage</title>
+<style>
+:root{--ink:#12283b;--muted:#496074;--sea:#007364;--pale:#e0f4eb;--line:#d6dfe3;--bg:#f3f5f5;--paper:white;--gold:#ebb851;--navy:#102a40;--soft:#94aab9;--warn:#89430c;--mono:ui-monospace,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);font-variant-numeric:tabular-nums}
+main,header>div,footer{width:min(1080px,92%);margin:auto}
+header{background:var(--navy);color:white;border-top:5px solid #59d5bb;padding:20px 0 38px}
+nav,.between,.legend,.tools{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+nav{color:#cee2eb;font:600 .78rem var(--mono);letter-spacing:.04em}
+nav a{color:inherit;margin-left:1em}
+nav a:first-child{margin-left:0}
+a{color:var(--sea);text-underline-offset:4px}
+h1,h2,h3,p{margin:0 0 .65em}
+h1{font-size:clamp(2rem,5.6vw,4rem);line-height:1.05;letter-spacing:-.05em;margin:44px 0 18px;max-width:870px}
+header p{max-width:780px;color:#d5e3ed;font-size:1.1rem}
+h2{font-size:clamp(1.5rem,3.6vw,2.15rem);line-height:1.16;letter-spacing:-.035em}
+h3{font-size:1.1rem;line-height:1.35}
+.kicker{font:700 .79rem var(--mono);color:var(--sea);text-transform:uppercase;letter-spacing:.1em;margin:0 0 13px}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:30px}
+.metrics>div{border-top:1px solid #527184;padding-top:12px}
+.metrics strong{display:block;font-size:clamp(1.85rem,4.3vw,3rem);letter-spacing:-.05em;line-height:1.2;color:#91edd1}
+.metrics span{font-size:.88rem;color:#d9e7ed}
+section{margin:44px 0;scroll-margin-top:16px}
+.card{border:1px solid var(--line);background:var(--paper);border-radius:16px;padding:clamp(16px,3.3vw,30px);margin-top:18px;min-width:0}
+p{max-width:84ch}
+.small,small,footer{font-size:.87rem;color:var(--muted)}
+.split{display:grid;grid-template-columns:1.15fr 1fr;gap:18px}
+.tip{padding:17px 20px;border-left:4px solid var(--sea);background:var(--pale);border-radius:0 10px 10px 0;margin-top:20px}
+.tip p:last-child,.card p:last-child{margin-bottom:0}
+.calc{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:24px}
+.inputs{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+label{font-size:.86rem;font-weight:600;display:block}
+.inputs>*{min-width:0}
+.wide{grid-column:1/-1}
+input,select,button{font:inherit;color:var(--ink);padding:10px;background:white;border:1px solid #94a9b5;border-radius:7px}
+input:not([type=checkbox]),select{display:block;width:100%;font-size:1rem;margin-top:5px}
+input:invalid{border:2px solid #a43822}input[type=checkbox]{accent-color:var(--sea);width:18px;height:18px;margin:0}
+.check{display:flex;align-items:center;gap:9px}
+button{color:var(--sea);font-weight:650;font-size:.85rem;cursor:pointer}
+button:hover{background:var(--pale)}
+:focus-visible{outline:3px solid #1179cd;outline-offset:3px}
+.result{background:#edf3f5;padding:20px;border-radius:12px;display:flex;flex-direction:column;justify-content:center}
+#gap{font-size:clamp(1.9rem,4.5vw,2.8rem);letter-spacing:-.05em;line-height:1.1;display:block;margin:10px 0;font-weight:750}
+#status{font-weight:700;color:var(--sea)}
+#status.blocked{color:#9e371f}
+#status.close{color:var(--warn)}
+.track{display:flex;height:26px;background:#b1e6d6;overflow:hidden;border-radius:5px;margin:18px 0 10px}
+#usedBar{background:var(--navy);width:51.63%}
+#heldBar{background:repeating-linear-gradient(120deg,#edbc5c 0 6px,#f6d393 6px 11px);width:46.89%}
+.key{display:inline-block;width:.82em;height:.82em;border-radius:2px;margin-right:7px;background:var(--navy)}
+.amber{background:var(--gold)}
+.free{background:#8ad8bf}
+dl{margin:0 0 12px}
+dl>div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #cddce1;padding:6px 0;font-size:.9rem}
+dd{font-weight:650;margin:0}
+.legend{justify-content:flex-start;font-size:.85rem;gap:22px;color:var(--muted)}
+.legend .key{background:var(--soft)}
+.legend .after{background:var(--sea)}
+.pair{margin-top:19px;break-inside:avoid;font-size:.93rem}
+.gain{color:var(--sea);font-weight:700}
+.bar{display:grid;grid-template-columns:minmax(0,1fr) 4.7em;gap:6px;align-items:center;margin:4px 0;font: .87rem var(--mono);text-align:right}
+.bar i{height:11px;background:var(--soft);border-radius:0 3px 3px 0}
+.bar.new i{background:var(--sea)}
+.scroll{overflow:auto;margin:8px 0 12px}
+table{border-collapse:collapse;width:100%;font-size:.92rem;text-align:right}
+th,td{padding:11px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th:first-child,td:first-child{text-align:left;padding-left:0}
+td:last-child,th:last-child{padding-right:0}
+td{white-space:nowrap}
+thead th{font-size:.82rem;color:var(--muted);font-weight:600}
+tbody th{font-weight:540}
+tbody tr:last-child>*{border:0}
+.highlight{background:#fff4df}
+code,pre{font-family:var(--mono);font-size:.88em}
+code{overflow-wrap:anywhere}
+pre{background:#112b40;color:#e0faf4;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;border-radius:10px}
+details{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
+summary{cursor:pointer;color:var(--sea);font-weight:660}
+details p{margin-top:10px}
+li{margin:.55em 0}
+ol,ul{padding-left:1.3em;margin:0}
+footer{padding:22px 0 40px;border-top:1px solid var(--line)}
+@media(max-width:760px){.split,.calc{grid-template-columns:1fr}.split{gap:0}header{padding-bottom:26px}.metrics{gap:9px}.metrics span{font-size:.77rem}.metrics strong{font-size:1.65rem}th,td{padding:9px 6px;font-size:.84rem}section{margin:32px 0}.card{border-radius:12px}nav{font-size:.72rem}.result{padding:15px}}
+@media(max-width:390px){.inputs{grid-template-columns:1fr}.metrics span{font-size:.72rem}.metrics strong{font-size:1.38rem}.pair{font-size:.83rem}}
+@media print{@page{margin:14mm}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}body{background:white;font-size:10pt}header{padding:12px 0 18px}header>div,main,footer{width:100%}h1{font-size:27pt;margin:16px 0}h2{font-size:18pt}nav a,button,.tools{display:none}section{margin:20px 0}.card{break-inside:avoid;padding:14px}.calc,.split{grid-template-columns:1fr 1fr}.scroll{overflow:visible}.inputs{gap:7px}input,select{padding:4px}.result{padding:12px}details>p{display:block}h2,h3{break-after:avoid}#performance{break-before:page}tr{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><div>
+<nav aria-label="Report sections"><span>fast-agent / ENGINEERING REPORT 06</span><span><a href="#limits">Storage</a><a href="#performance">J6 benchmark</a><a href="#operations">Maintenance</a></span><span><a href="session-journal-v9.html">Journal guide →</a></span></nav>
+<h1>A faster journal, without a fixed session ceiling.</h1>
+<p>J6.1 removes both aggregate limits and the speculative storage reservations. J6’s earlier performance results and reservation calculator remain below for comparison; neither measures the current implementation.</p>
+<div class="metrics">
+<div><strong>39.36 ms</strong><span>Median send · was 82.09 ms</span></div>
+<div><strong>403</strong><span>Commits · was 802 for 200 turns</span></div>
+<div><strong>64 commits</strong><span>J6.1 index page cadence · no rewind deletion</span></div>
+</div>
+</div></header>
+<main>
+<section id="limits">
+<div class="kicker">01 / Current storage and historical capacity</div>
+<h2>What limits a session now?</h2>
+<p><b>No aggregate size or commit cap.</b> V9 no longer refuses to dispatch on a worst-case journal budget. Individual records, files and the 64 MiB sandbox store still have their own limits. Available filesystem space and quota matter; a low-space warning is advisory.</p>
+<p>The writer adds disposable index pages during long runs. Recovery verifies the authoritative chain and objects, even with an index. Indexing neither rebases the journal nor deletes rewind points.</p>
+<details><summary>Historical: the pre-J6.1 reservation calculator and ceilings</summary>
+<p>The old implementation admitted work only when <b>256 MiB of logical data</b> and <b>4,096 commits</b> were enough for the retained journal plus outstanding reservations. This calculator reproduces that policy; it cannot tell whether an actual write will fit now.</p>
+<div class="tip"><p><b>Snapshot · 2 January 2027.</b> The inspected session had <b>132.17 MiB</b> retained, 550 commits and 4,029 referenced objects. The model below leaves about <b>3.80 MiB</b> for further growth before a fresh sandbox dispatch may be refused. This is a point-in-time estimate, not a live counter or a guarantee that the next turn fits.</p></div>
+<div class="card">
+<div class="between"><h3>Historical reservation calculator</h3><span class="small">Local only · no session access</span></div>
+<div class="calc">
+<form id="calc" autocomplete="off">
+<div class="inputs">
+<label class="wide">Next operation
+<select id="op"><option value="ptc">Sandbox tool batch (PTC)</option><option value="prompt">Start a managed inference</option><option value="tool">Tool batch without sandbox writes</option><option value="post">Summary after completion</option><option value="mid">Mid-turn summary after tools</option></select></label>
+<label>Retained MiB<input id="retained" type="number" value="132.166178" min="0" max="256" step="any" required></label>
+<label>Retained commits<input id="depth" type="number" value="550" min="0" max="4096" required></label>
+<label>Profile bytes<input id="profile" type="number" value="11027" min="0" max="268435456" required></label>
+<label>Other MiB to reserve<input id="extra" type="number" value="0" min="0" max="1024" step="any" required></label>
+<label class="check wide"><input id="close" type="checkbox" checked>Reserve terminal or child closure</label>
+<div class="tools wide"><button type="reset">Restore snapshot</button><button type="button" id="fresh">Try an empty journal</button></div>
+</div>
+</form>
+<div class="result" aria-live="polite">
+<div id="status" class="close">Fits with limited margin</div>
+<output id="gap" for="op retained depth profile extra close">3.80 MiB left</output>
+<div id="why" class="small">Growth margin after reserving the next operation.</div>
+<div class="track" aria-hidden="true"><div id="usedBar"></div><div id="heldBar"></div></div>
+<dl>
+<div><dt><i class="key"></i>Retained</dt><dd id="used">132.17 MiB</dd></div>
+<div><dt><i class="key amber"></i>Reserved</dt><dd id="held">120.03 MiB</dd></div>
+<div><dt><i class="key free"></i>Growth margin</dt><dd id="free">3.80 MiB</dd></div>
+<div><dt>Max retained before operation</dt><dd id="limit">135.97 MiB</dd></div>
+<div><dt>Commits including reserve</dt><dd id="slots">553 / 4,096</dd></div>
+</dl>
+<div class="small" id="breakdown">2 ordinary slots + 64 MiB for the sandbox store + 1 closure slot.</div>
+</div>
+</div>
+<noscript><p class="tip">The snapshot is shown above. Enable JavaScript to change the inputs.</p></noscript>
+<p class="small" style="margin-top:16px">Estimate for one managed agent. For a summary, include the actual captured store allowance, archive and new staged payloads under “Other MiB to reserve” as applicable. With zero extras, summary ceilings are optimistic. Other agents, pending repairs, store growth and new writes can reduce the margin. The calculator does not simulate these or later steps in a turn. “Limited margin” flags less than 8 MiB or five slots left; this is a visual guide, not a journal limit.</p>
+<details><summary>How the estimate works</summary>
+<p>One ordinary slot reserves an 8 MiB segment, a 16 MiB step and one copy of the current profile. Closure adds 8 MiB, one profile and 1 KiB. Sandbox dispatch can add a separate 64 MiB allowance for a full replacement store. The program checks bytes before rounding.</p>
+<pre>reserved = slots × (24 MiB + profile) + store + extras
+         + (if closing: 8 MiB + profile + 1 KiB)
+margin   = 256 MiB − retained − reserved
+depth    = retained commits + slots + closure slot</pre>
+<p>Admission requires a nonnegative margin and depth ≤ 4,096. The real check also includes other reservations, at least the necessary repair slots per agent, and any publication already being prepared. A MiB is 1,048,576 bytes.</p>
+</details>
+</div>
+<div class="card">
+<h3>Former admission thresholds by operation</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="Typical limits by operation">
+<table><thead><tr><th scope="col">Admission check</th><th scope="col">Ordinary slots</th><th scope="col">Reserved</th><th scope="col">Retained ceiling</th></tr></thead>
+<tbody>
+<tr><th scope="row">Start a managed inference</th><td>4</td><td>≈104 MiB</td><td>≈152 MiB</td></tr>
+<tr><th scope="row">Non-sandbox tool batch</th><td>2</td><td>≈56 MiB</td><td>≈200 MiB</td></tr>
+<tr class="highlight"><th scope="row">Sandbox tool batch</th><td>2</td><td>≈120 MiB</td><td>≈136 MiB</td></tr>
+<tr><th scope="row">Mid-turn summary after tools</th><td>2 + 3</td><td>≥128 MiB</td><td>≤128 MiB</td></tr>
+<tr><th scope="row">Post-turn summary</th><td>3</td><td>≥80 MiB</td><td>≤176 MiB</td></tr>
+</tbody></table></div>
+<p class="small">Illustrative, rounded figures with one closure slot and a small profile, before extra payloads. Without closure, the sandbox threshold is about 144 MiB. The rows describe individual checks, not independent permissions: reaching tool dispatch normally requires passing inference admission first.</p>
+</div>
+</details>
+</section>
+<section id="performance">
+<div class="kicker">02 / Historical measurements · pre-J6.1</div>
+<h2>Where J6 saved time</h2>
+<p>In 200 offline chat turns, the journal made 399 fewer commits while retaining all 200 recorded attempts. The largest gains were in saving and dispatch. Resuming an already indexed session improved less.</p>
+<div class="split">
+<div class="card">
+<h3>Managed chat · milliseconds</h3>
+<div class="legend"><span><i class="key"></i>Before J6</span><span><i class="key after"></i>After J6</span><span>Lower is better</span></div>
+<div class="pair"><div class="between"><b>Managed send · median</b><span class="gain">−52.1%</span></div><div class="bar"><i style="width:68.408%"></i><span>82.09</span></div><div class="bar new"><i style="width:32.800%"></i><span>39.36</span></div></div>
+<div class="pair"><div class="between"><b>Managed send · p95</b><span class="gain">−55.0%</span></div><div class="bar"><i style="width:99.517%"></i><span>119.42</span></div><div class="bar new"><i style="width:44.783%"></i><span>53.74</span></div></div>
+<div class="pair"><div class="between"><b>Lease + hydrate · median</b><span class="gain">−13.4%</span></div><div class="bar"><i style="width:49.808%"></i><span>59.77</span></div><div class="bar new"><i style="width:43.150%"></i><span>51.78</span></div></div>
+<div class="pair"><div class="between"><b>Lease + hydrate · p95</b><span class="gain">−17.7%</span></div><div class="bar"><i style="width:55.325%"></i><span>66.39</span></div><div class="bar new"><i style="width:45.550%"></i><span>54.66</span></div></div>
+<p class="small" style="margin-top:14px">Common scale: 0–120 ms. The p95 is the time at or below which 95% of observations fell.</p>
+</div>
+<div class="card">
+<h3>What changed</h3>
+<ul>
+<li>Managed saves skip timestamp-only profile writes. Changes to real settings still commit.</li>
+<li>Each provider attempt receives one isolated copy. Immutable captures and bounded comparisons avoid repeated decoding while still detecting in-place edits.</li>
+<li>Up to four independent staged files sync together. Publication still waits for all writes, links, directory syncs and the final manifest sync.</li>
+<li>Exact IDs avoid catalog scans. Multi-agent previews share one verified snapshot. Idle release can write a disposable checkpoint.</li>
+</ul>
+<p class="small" style="margin-top:15px">The managed trial used 1,209 files instead of 2,007. v8 remained faster at 14.64 ms median per send, without the same journal guarantees.</p>
+</div>
+</div>
+<div class="card">
+<h3>Explicit saves and reads · p50 / p95 in ms</h3>
+<div class="scroll" tabindex="0" role="region" aria-label="Paired benchmark timings">
+<table><thead><tr><th scope="col">Workload</th><th scope="col">Before J6</th><th scope="col">After J6</th><th scope="col">Median change</th></tr></thead><tbody>
+<tr><th scope="row">Chat · save every turn</th><td>17.53 / 24.09</td><td>12.39 / 15.26</td><td>-29.3%</td></tr>
+<tr><th scope="row">Mixed · save every turn</th><td>25.90 / 32.04</td><td>17.01 / 20.57</td><td>-34.3%</td></tr>
+<tr><th scope="row">Mixed · save every fourth turn</th><td>22.09 / 31.26</td><td>16.48 / 20.15</td><td>-25.4%</td></tr>
+<tr><th scope="row">Mixed · live replay + hydrate</th><td>74.31 / 79.90</td><td>57.87 / 61.95</td><td>-22.1%</td></tr>
+<tr><th scope="row">Mixed · post-close read + hydrate</th><td>28.44 / 31.31</td><td>28.62 / 29.86</td><td>+0.6%</td></tr>
+<tr><th scope="row">Mixed · post-close lease + hydrate</th><td>34.18 / 36.78</td><td>33.33 / 35.35</td><td>-2.5%</td></tr>
+</tbody></table></div>
+<p class="small">The mixed workload included synthetic tool calls, 8–16 KiB results and changing sandbox values. Post-close mixed read time was essentially flat. These are local observations, not guarantees for a large provider or tool workload.</p>
+</div>
+<div class="card">
+<h3>Replay on a private copy of a real journal</h3>
+<p>The earlier 115 MiB copy contained 413 commits, 3,634 objects and 1,648 attempts. Median uncached recovery fell from <b>1,902 to 1,670 ms</b>. Checkpointed recovery was nearly unchanged at <b>313 versus 309 ms</b>. Both paths verified retained data and produced matching projections.</p>
+<p class="small">Five measured reads per mode with a warm filesystem. This earlier, fixed benchmark copy is distinct from the later capacity snapshot above. No model calls, tool execution or helper activation were needed to replay it.</p>
+</div>
+</section>
+<section id="operations">
+<div class="kicker">03 / Operations</div>
+<h2>Compaction is not storage cleanup</h2>
+<p>Context compaction reduces the history sent to the model. It can <em>add</em> retained bytes because earlier messages are archived for rewind. A checkpoint speeds up reading; it does not reclaim history.</p>
+<div class="split">
+<div class="card">
+<h3>If the journal cannot write</h3>
+<p>J6.1 no longer reserves room for summaries or retries them based on hypothetical capacity. If a required write hits ENOSPC or a quota, free space or quota on the journal filesystem. Use <code>/history fix</code> on the live session to retry pending bytes or repair the interrupted turn. Acknowledged history survives; uncertain effects are never replayed to recover a missing result.</p>
+</div>
+<div class="card">
+<h3>Inspect and maintain safely</h3>
+<ol>
+<li>Inspect the exact session ID with the read-only stats command below.</li>
+<li>Consider a fresh session for a separate task, not to bypass a full filesystem. The original remains available.</li>
+<li>For maintenance, close the writer and finish active reads first. Preview garbage collection; it can shorten the chain and remove unreachable data, but cannot remove data still needed by retained history.</li>
+</ol>
+</div>
+</div>
+<pre aria-label="Inspection and dry-run commands"># Replace SESSION_ID with the exact journal ID.
+fast-agent session journal stats SESSION_ID --json
+# Offline preview only, after closing the writer:
+fast-agent session journal gc SESSION_ID --dry-run</pre>
+<p class="small">Do not remove journal files by hand. Purging history is a separate, potentially destructive decision. Physical disk usage, the provider context window and logical bytes reported by journal stats are different measures. Leave room for staging and cleanup.</p>
+</section>
+<section class="card" id="evidence">
+<div class="kicker">04 / Evidence</div>
+<h2>Validation and reproduction</h2>
+<p><b>1,356</b> focused unit tests, <b>348</b> integration tests and <b>798</b> v8 compatibility tests passed. Suites overlap. Three wider-suite failures reproduced before J6: two MCP callback configuration assertions and an unresolved <code>McpEnvBinding</code> type. Three terminal tests passed on isolated rerun.</p>
+<p>CPython 3.15.1 on WSL2 ext4. Separate warmup, alternating format trials, 200 turns; 12 paired managed reads and 24 paired explicit post-close reads. Managed sends used an offline 1 KiB passthrough echo with the stock save hook, no sandbox and no outer harness save. The managed smoke check verified cold replay and a subsequent send.</p>
+<pre>uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py
+uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py --managed --reads 12</pre>
+<p class="small">Source notes in the repository: <code>docs/design/session-journal-v9.md</code> (J6), <code>docs/docs/guides/sessions.md</code> (maintenance), and <code>src/fast_agent/session/journal/</code> (<code>capacity.py</code>, <code>local.py</code>, <code>managed_turn.py</code>, <code>managed_compaction.py</code>). Design, testing and review included Claude Code, GPT-6.2 Sol and Gemini 4 Neon.</p>
+</section>
+</main>
+<footer><div class="between"><span>fast-agent · Session journal v9 · J6 · 02 Jan 2027</span><span>Self-contained · Offline · Print to PDF</span></div></footer>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const MiB=1048576;
+const modes={ptc:[2,64],prompt:[4,0],tool:[2,0],post:[3,0],mid:[5,0]};
+const fmt = bytes => (bytes / MiB).toFixed(2) + " MiB";
+function render(){
+  const valid=$("calc").checkValidity();
+  const status=$("status");
+  if(!valid){
+    status.textContent="Check the highlighted inputs";
+    status.className="blocked";
+    for(const id of ["gap","used","held","free","limit","slots","why","breakdown"]) $(id).textContent="—";
+    $("usedBar").style.width=$("heldBar").style.width="0%";
+    return;
+  }
+  const [count,store]=modes[$("op").value];
+  const profile=$("profile").valueAsNumber,close=Number($("close").checked);
+  const bytes=Math.round($("retained").valueAsNumber*MiB);
+  const extra=Math.round($("extra").valueAsNumber*MiB);
+  const reserved=count*(24*MiB+profile) + store*MiB + extra + close*(8*MiB+profile+1024);
+  const depth=$("depth").valueAsNumber+count+close;
+  const max=256*MiB, margin=max-bytes-reserved;
+  const blocked=depth>4096||margin<0;
+  status.textContent=blocked ? "Does not fit" : margin<8*MiB||4096-depth<5 ? "Fits with limited margin" : "Fits this check";
+  status.className=blocked?"blocked":status.textContent.startsWith("Fits with")?"close":"";
+  $("gap").textContent=margin<0?fmt(-margin)+" short":fmt(margin)+" left";
+  $("why").textContent=depth>4096 ? "Commit limit exceeded by "+(depth-4096)+". Byte margin alone is not enough." : "Growth margin after reserving the next operation.";
+  $("used").textContent=fmt(bytes); $("held").textContent=fmt(reserved);
+  $("free").textContent=fmt(margin); $("limit").textContent=reserved>max?"No room even if empty":fmt(max-reserved);
+  $("slots").textContent=depth.toLocaleString("en-US")+" / 4,096";
+  $("usedBar").style.width=(100*bytes/max)+"%";
+  $("heldBar").style.width=(100*Math.min(max-bytes,reserved)/max)+"%";
+  $("breakdown").textContent=count+" ordinary slots"+(store?" + 64 MiB sandbox allowance":"")+(close?" + 1 closure slot":"")+(extra?" + "+fmt(extra)+" extra":"")+".";
+}
+$("calc").addEventListener("input",render);
+$("calc").addEventListener("reset",()=>setTimeout(render,0));
+$("calc").addEventListener("submit",event=>event.preventDefault());
+$("fresh").addEventListener("click",()=>{for(const id of ["retained","depth","profile","extra"]) $(id).value="0";render()});
+render();
+</script>
+</body>
+</html>

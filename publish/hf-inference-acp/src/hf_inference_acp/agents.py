@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shutil
 import uuid
 from importlib.metadata import version as package_version
@@ -23,9 +22,7 @@ from fast_agent.acp.acp_aware_mixin import ACPModeInfo
 from fast_agent.agents import McpAgent
 from fast_agent.core.direct_factory import get_model_factory
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.request_params import RequestParams
-from fast_agent.mcp.hf_auth import add_hf_auth_header
 
 if TYPE_CHECKING:
     from fast_agent.agents.agent_types import AgentConfig
@@ -34,10 +31,10 @@ if TYPE_CHECKING:
 
 from hf_inference_acp.hf_config import (
     CONFIG_FILE,
+    configure_hf_mcp_auth,
     copy_toad_cards_from_resources,
+    discover_hf_token,
     get_default_model,
-    get_hf_token_source,
-    has_hf_token,
     update_model_in_config,
 )
 from hf_inference_acp.wizard.model_catalog import format_model_list_help
@@ -77,11 +74,13 @@ def _render_setup_check_markdown(
 
     lines.append("")
     lines.append("## Authentication")
-    if hf_token_source:
+    if hf_token_source == "profile":
+        lines.append("- **Hugging Face credential**: selected Hub profile")
+    elif hf_token_source:
         lines.append(f"- **HF_TOKEN**: set (`{hf_token_source}`)")
     else:
         lines.append("- **HF_TOKEN**: not set")
-        lines.append("  - Use `/login` or set `HF_TOKEN` in your environment")
+        lines.append("  - Check `HF_PROFILE`, use `/login`, or set `HF_TOKEN` without a profile.")
 
     lines.append("")
     lines.append("## Configuration")
@@ -369,11 +368,7 @@ class SetupAgent(ACPAwareMixin, McpAgent):
         except ImportError:
             huggingface_hub_version = None
 
-        token_source: str | None = None
-        if has_hf_token():
-            # Prefer the original discovery source recorded at startup (if present),
-            # otherwise re-run discovery (may report "env" if auto-populated).
-            token_source = os.environ.get("FAST_AGENT_HF_TOKEN_SOURCE") or get_hf_token_source()
+        _, token_source = discover_hf_token(self._context.config if self._context else None)
 
         return _render_setup_check_markdown(
             hf_inference_acp_version=_package_version("hf-inference-acp"),
@@ -531,64 +526,16 @@ class HuggingFaceAgent(ACPAwareMixin, McpAgent):
             description="AI assistant powered by Hugging Face Inference API",
         )
 
-    def _ensure_hf_token_and_header(self) -> None:
-        """
-        Best-effort sync of HF token from provider config into environment,
-        then attach Authorization/X-HF-Authorization to the MCP server config.
-        """
-        # Prefer provider config token if env isn't set yet
-        try:
-            if (
-                not os.environ.get("HF_TOKEN")
-                and self._context
-                and getattr(self._context, "config", None)
-            ):
-                provider_token = ProviderKeyManager.get_config_file_key("hf", self._context.config)
-                if provider_token:
-                    os.environ["HF_TOKEN"] = provider_token
-        except Exception:
-            pass
-
-        # Inject auth header onto the huggingface server if missing
-        try:
-            registry = getattr(self._context, "server_registry", None)
-            if not registry:
-                return
-            server_config = registry.get_server_config("huggingface")
-            if not server_config or not getattr(server_config, "url", None):
-                return
-
-            existing_headers = dict(server_config.headers or {})
-            existing_keys = {k.lower() for k in existing_headers}
-            if {"authorization", "x-hf-authorization"} & existing_keys:
-                return
-
-            updated_headers = add_hf_auth_header(server_config.url, existing_headers)
-            if updated_headers is None or updated_headers == existing_headers:
-                return
-
-            server_config.headers = updated_headers
-            registry.registry["huggingface"] = server_config
-        except Exception:
-            # Non-fatal; connection attempts will still proceed with existing headers
-            return
-
     async def _handle_connect(self, arguments: str) -> str:
         """Handler for /connect command - lazily connect to Hugging Face MCP server."""
-        # Refresh HF token/header (important when setup flow captured token after start)
-        self._ensure_hf_token_and_header()
-
         if self._hf_mcp_connected:
             return "Already connected to Hugging Face MCP server."
 
-        if not has_hf_token():
+        if not configure_hf_mcp_auth(self._context):
             return (
-                "**Error**: HF_TOKEN not set.\n\n"
-                "Please set your Hugging Face token first:\n"
-                "```bash\n"
-                "export HF_TOKEN=your_token_here\n"
-                "```\n\n"
-                "Or switch to Setup mode and use `/login` for instructions."
+                "**Error**: No Hugging Face credential available.\n\n"
+                "Check the selected profile with `hf auth list`. Without a profile, "
+                "set `HF_TOKEN` or switch to Setup mode and use `/login` for instructions."
             )
 
         tool_call_id = str(uuid.uuid4())

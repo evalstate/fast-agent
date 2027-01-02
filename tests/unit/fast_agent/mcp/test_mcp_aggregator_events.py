@@ -7,8 +7,14 @@ import pytest
 from mcp_types import ServerCapabilities
 
 from fast_agent.context import Context
-from fast_agent.mcp.events_extension import EventHeaderMap, ListEventsResult, PollEventsResult
+from fast_agent.mcp.events_extension import (
+    EventHeaderMap,
+    ListEventsResult,
+    PollEventsRequestParams,
+    PollEventsResult,
+)
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
+from tests.support.mcp_lifecycle import seed_attachment
 
 
 class _BaseAggregator(MCPAggregator):
@@ -23,6 +29,7 @@ class _BaseAggregator(MCPAggregator):
 @pytest.mark.asyncio
 async def test_events_extension_routes_requests_to_the_named_server() -> None:
     calls: list[tuple[str, str, str, bool, bool, dict[str, Any]]] = []
+    polls: list[dict[str, Any]] = []
 
     class _FakeClient:
         async def list_events(
@@ -31,31 +38,11 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
             calls.append(("client", "list_events", "", True, True, {"cursor": cursor}))
             return ListEventsResult(events=[])
 
-        async def poll_events(
-            self,
-            name: str,
-            arguments: dict[str, Any] | None = None,
-            *,
-            cursor: str | None = None,
-            max_age_ms: int | None = None,
-            max_events: int | None = None,
-            header_map: EventHeaderMap,
+        async def send_event_poll(
+            self, params: PollEventsRequestParams, *, header_map: EventHeaderMap
         ) -> PollEventsResult:
-            calls.append(
-                (
-                    "client",
-                    "poll_events",
-                    name,
-                    True,
-                    False,
-                    {
-                        "arguments": arguments,
-                        "cursor": cursor,
-                        "max_age_ms": max_age_ms,
-                        "max_events": max_events,
-                    },
-                )
-            )
+            assert header_map == {}
+            polls.append(params.model_dump(by_alias=True, exclude_none=True))
             return PollEventsResult(cursor="c1")
 
     class _EventsAggregator(_BaseAggregator):
@@ -108,28 +95,17 @@ async def test_events_extension_routes_requests_to_the_named_server() -> None:
         ("demo", "events/list", "", True, True, {}),
         ("client", "list_events", "", True, True, {"cursor": "page-2"}),
         ("demo", "events/poll", "job.status_changed", True, False, {}),
-        (
-            "client",
-            "poll_events",
-            "job.status_changed",
-            True,
-            False,
-            {"arguments": {}, "cursor": None, "max_age_ms": None, "max_events": None},
-        ),
         ("demo", "events/poll", "job.status_changed", True, False, {}),
-        (
-            "client",
-            "poll_events",
-            "job.status_changed",
-            True,
-            False,
-            {
-                "arguments": {"job_id": "job-1"},
-                "cursor": "c0",
-                "max_age_ms": 300_000,
-                "max_events": 50,
-            },
-        ),
+    ]
+    assert polls == [
+        {"name": "job.status_changed", "arguments": {}},
+        {
+            "name": "job.status_changed",
+            "arguments": {"job_id": "job-1"},
+            "cursor": "c0",
+            "maxAgeMs": 300_000,
+            "maxEvents": 50,
+        },
     ]
 
 
@@ -169,9 +145,9 @@ async def test_events_guards_reject_before_dispatch(method: str, capabilities) -
 
 @pytest.mark.asyncio
 async def test_take_event_prompt_messages_clears_toolbar_pending_count() -> None:
+    from fast_agent.mcp import background_wake
     from fast_agent.mcp.background_wake import is_mcp_wake_message
     from fast_agent.mcp.events_extension import EventDescriptor, EventOccurrence
-    from fast_agent.ui import notification_tracker
 
     class _SubscribedAggregator(_BaseAggregator):
         async def list_events(
@@ -208,22 +184,21 @@ async def test_take_event_prompt_messages_clears_toolbar_pending_count() -> None
                 )
             return PollEventsResult(cursor="c1", next_poll_ms=60_000)
 
-    notification_tracker.clear()
-    notification_tracker.add_tool_update("other")
+    background_wake.clear_mcp_event_counts()
     aggregator = _SubscribedAggregator(
         server_names=["demo"], connection_persistence=False, context=Context()
     )
     try:
         await aggregator.events.subscribe("demo", "job.status_changed")
-        assert notification_tracker.get_counts_by_type() == {"tool_update": 1, "mcp_event": 1}
+        assert background_wake.get_mcp_event_count_total() == 1
 
         messages = aggregator.take_event_prompt_messages()
         assert len(messages) == 1
         assert is_mcp_wake_message(messages[0])
-        assert notification_tracker.get_counts_by_type() == {"tool_update": 1}
+        assert background_wake.get_mcp_event_count_total() == 0
     finally:
         await aggregator.events.aclose()
-        notification_tracker.clear()
+        background_wake.clear_mcp_event_counts()
 
 
 @pytest.mark.asyncio
@@ -248,8 +223,8 @@ async def test_collect_server_status_populates_mcp_events_enabled() -> None:
 
 @pytest.mark.asyncio
 async def test_toolbar_pending_event_count_is_scoped_per_aggregator_and_cleared_on_close() -> None:
+    from fast_agent.mcp import background_wake
     from fast_agent.mcp.events_extension import EventDescriptor, EventOccurrence
-    from fast_agent.ui import notification_tracker
 
     class _SubscribedAggregator(_BaseAggregator):
         def __init__(self, event_id: str, **kwargs: Any) -> None:
@@ -290,7 +265,7 @@ async def test_toolbar_pending_event_count_is_scoped_per_aggregator_and_cleared_
                 )
             return PollEventsResult(cursor="c1", next_poll_ms=60_000)
 
-    notification_tracker.clear()
+    background_wake.clear_mcp_event_counts()
     agg_one = _SubscribedAggregator(
         "ev-1", server_names=["demo"], connection_persistence=False, context=Context()
     )
@@ -300,19 +275,19 @@ async def test_toolbar_pending_event_count_is_scoped_per_aggregator_and_cleared_
     try:
         await agg_one.events.subscribe("demo", "job.status_changed")
         await agg_two.events.subscribe("demo", "job.status_changed")
-        assert notification_tracker.get_counts_by_type() == {"mcp_event": 2}
+        assert background_wake.get_mcp_event_count_total() == 2
 
         # Draining agg_one keeps agg_two's pending count intact.
         assert len(agg_one.take_event_prompt_messages()) == 1
-        assert notification_tracker.get_counts_by_type() == {"mcp_event": 1}
+        assert background_wake.get_mcp_event_count_total() == 1
 
         # Closing agg_two without draining clears its unread event notification.
         await agg_two.close()
-        assert notification_tracker.get_counts_by_type() == {}
+        assert background_wake.get_mcp_event_count_total() == 0
     finally:
         await agg_one.close()
         await agg_two.close()
-        notification_tracker.clear()
+        background_wake.clear_mcp_event_counts()
 
 
 @pytest.mark.asyncio
@@ -354,8 +329,7 @@ async def test_declared_events_pass_once_every_and_origin_and_aggregator_wake_he
         connection_persistence=False,
         context=Context(),
     )
-    aggregator._attached_server_names.append("demo")
-    aggregator._attachment_configs["demo"] = MCPServerSettings(
+    config = MCPServerSettings(
         name="demo",
         command="echo",
         events=[
@@ -368,6 +342,7 @@ async def test_declared_events_pass_once_every_and_origin_and_aggregator_wake_he
             )
         ],
     )
+    seed_attachment(aggregator, "demo", config)
     try:
         await aggregator.start_configured_events()
         [sub] = aggregator.events.subscriptions()
@@ -395,13 +370,14 @@ async def test_declared_events_pass_once_every_and_origin_and_aggregator_wake_he
 async def test_interactive_prompt_does_not_reset_wake_budget_on_hc_messages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from typing import cast
 
     from fast_agent.agents.agent_types import AgentType
     from fast_agent.core.agent_app import AgentRefreshResult
     from fast_agent.mcp.background_wake import BackgroundWake
-    from fast_agent.ui import interactive_prompt
-    from fast_agent.ui.interactive_prompt import InteractivePrompt
+    from fast_agent.ui.live.command_io import LiveCommandIO
+    from fast_agent.ui.live.controller import LiveSessionController
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.reducer import ActivityReducer
 
     class _TrackingWake(BackgroundWake):
         def __init__(self, agent: _BudgetAgent) -> None:
@@ -460,22 +436,21 @@ async def test_interactive_prompt_does_not_reset_wake_budget_on_hc_messages(
             return agent_name or "agent1"
 
     app = _App()
-    inputs = iter(['<hc from="peer">automated ping</hc>', "hello human", "STOP"])
-
-    async def fake_get_enhanced_input(*_args: Any, **_kwargs: Any) -> str:
-        return next(inputs)
-
-    monkeypatch.setattr(interactive_prompt, "get_enhanced_input", fake_get_enhanced_input)
 
     async def fake_send(_payload: Any, _agent_name: str) -> str:
         return "ok"
 
-    await InteractivePrompt().prompt_loop(
+    store = SessionActivityStore()
+    controller = LiveSessionController(
+        store=store,
+        reducer=ActivityReducer(store),
         send_func=fake_send,
-        default_agent="agent1",
-        available_agents=["agent1"],
-        prompt_provider=cast("Any", app),
+        current_agent="agent1",
+        prompt_provider=app,
     )
+    io = LiveCommandIO(live_mode="scrollback")
+    for line in ('<hc from="peer">automated ping</hc>', "hello human"):
+        assert await controller.execute_turn(line, command_io=io) == 0
 
     # Only the human-typed turn reset the budget; the <hc> turn did not.
     assert app.agent.resets == 1
@@ -538,12 +513,12 @@ async def test_start_configured_events_survives_runtime_error_without_breaking_t
         connection_persistence=False,
         context=Context(),
     )
-    aggregator._attached_server_names = ["offline"]
-    aggregator._attachment_configs["offline"] = MCPServerSettings(
+    config = MCPServerSettings(
         name="offline",
         command="echo",
         events=[MCPEventSubscriptionSettings(name="job.status_changed")],
     )
+    seed_attachment(aggregator, "offline", config)
 
     await aggregator.start_configured_events()
     assert aggregator._configured_events_started is True
@@ -608,8 +583,7 @@ async def test_start_configured_events_preserves_restored_overrides_and_complete
         connection_persistence=False,
         context=Context(),
     )
-    aggregator._attached_server_names = ["jobs"]
-    aggregator._attachment_configs["jobs"] = MCPServerSettings(
+    config = MCPServerSettings(
         name="jobs",
         command="echo",
         events=[
@@ -617,6 +591,7 @@ async def test_start_configured_events_preserves_restored_overrides_and_complete
             MCPEventSubscriptionSettings(name="job.done", once=True),
         ],
     )
+    seed_attachment(aggregator, "jobs", config)
 
     try:
         # Simulate cold --resume hydrating persisted subscriptions before start_configured_events().
@@ -651,11 +626,16 @@ async def test_start_configured_events_preserves_restored_overrides_and_complete
 
 
 @pytest.mark.asyncio
-async def test_rollback_server_attachment_clear_existing_unsubscribes_events() -> None:
+async def test_failed_forced_reconnect_unsubscribes_events() -> None:
+    from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.events_extension import EventDescriptor
+    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
     from fast_agent.mcp_server_registry import ServerRegistry
 
     class _SubscribedAggregator(_BaseAggregator):
+        async def _discover_server_attachment(self, server_name: str, **kwargs: Any) -> Any:
+            raise RuntimeError("discovery failed")
+
         async def list_events(
             self, server_name: str, cursor: str | None = None
         ) -> ListEventsResult:
@@ -677,22 +657,25 @@ async def test_rollback_server_attachment_clear_existing_unsubscribes_events() -
             del server_name, name, arguments, cursor, max_age_ms, max_events
             return PollEventsResult(events=[], cursor="c1", next_poll_ms=60_000)
 
+    registry = ServerRegistry()
+    registry.register_central("jobs", MCPServerSettings(name="jobs", command="echo"))
     aggregator = _SubscribedAggregator(
         server_names=["jobs"],
         connection_persistence=False,
-        context=Context(server_registry=ServerRegistry()),
+        context=Context(server_registry=registry),
     )
-    aggregator._attached_server_names = ["jobs"]
+    seed_attachment(aggregator, "jobs")
 
     try:
         await aggregator.events.subscribe("jobs", "job.status_changed")
         assert len(aggregator.events.subscriptions()) == 1
         assert aggregator.events.cached_descriptors("jobs") is not None
 
-        await aggregator._rollback_server_attachment(
-            "jobs",
-            clear_existing=True,
-        )
+        with pytest.raises(RuntimeError, match="discovery failed"):
+            await aggregator.attach_server(
+                server_name="jobs",
+                options=MCPAttachOptions(force_reconnect=True),
+            )
 
         assert aggregator.events.subscriptions() == []
         assert aggregator.events.cached_descriptors("jobs") is None
@@ -701,10 +684,10 @@ async def test_rollback_server_attachment_clear_existing_unsubscribes_events() -
 
 
 @pytest.mark.asyncio
-async def test_notification_tracker_count_stays_bounded_at_inbox_cap() -> None:
+async def test_pending_event_count_stays_bounded_at_inbox_cap() -> None:
+    from fast_agent.mcp import background_wake
     from fast_agent.mcp.events_extension import EventDescriptor, EventOccurrence
     from fast_agent.mcp.events_subscriptions import EventSubscriptionManager
-    from fast_agent.ui import notification_tracker
 
     class _BurstAggregator(_BaseAggregator):
         async def list_events(
@@ -740,7 +723,7 @@ async def test_notification_tracker_count_stays_bounded_at_inbox_cap() -> None:
                 next_poll_ms=60_000,
             )
 
-    notification_tracker.clear()
+    background_wake.clear_mcp_event_counts()
     aggregator = _BurstAggregator(
         server_names=["jobs"],
         connection_persistence=False,
@@ -749,7 +732,7 @@ async def test_notification_tracker_count_stays_bounded_at_inbox_cap() -> None:
     owner = aggregator._event_notification_owner()
     bounded_manager = EventSubscriptionManager(aggregator, max_inbox=3)
     bounded_manager.add_listener(
-        lambda _item: notification_tracker.set_mcp_event_count(
+        lambda _item: background_wake.record_mcp_event_count(
             bounded_manager.pending_count, owner=owner
         )
     )
@@ -758,11 +741,10 @@ async def test_notification_tracker_count_stays_bounded_at_inbox_cap() -> None:
     try:
         await aggregator.events.subscribe("jobs", "job.status_changed")
         assert aggregator.events.pending_count == 3
-        assert notification_tracker.get_counts_by_type() == {"mcp_event": 3}
-        assert notification_tracker.notifications == []
+        assert background_wake.get_mcp_event_count_total() == 3
     finally:
         await aggregator.close()
-        notification_tracker.clear()
+        background_wake.clear_mcp_event_counts()
 
 
 @pytest.mark.asyncio
@@ -772,10 +754,9 @@ async def test_poll_events_uses_cached_capabilities_and_runs_non_interactively()
     observed_interactive_allowed: list[bool] = []
 
     class _FakeClient:
-        async def poll_events(
-            self, name: str, arguments: dict[str, Any], **_kwargs: Any
+        async def send_event_poll(
+            self, params: PollEventsRequestParams, *, header_map: EventHeaderMap
         ) -> PollEventsResult:
-            del name, arguments
             observed_interactive_allowed.append(is_interactive_oauth_allowed())
             return PollEventsResult(cursor="c1", next_poll_ms=5000)
 

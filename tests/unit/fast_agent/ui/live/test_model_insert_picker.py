@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from io import StringIO
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -54,17 +55,21 @@ def picker_catalog(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path | None, P
             config_payload={},
         )
 
-    def no_inline_catalog(*_: Any) -> None:
-        pytest.fail("The explicit insert picker must not use the inline completion catalogue")
-
     monkeypatch.setattr(model_picker_sheet, "build_snapshot", build_snapshot)
-    monkeypatch.setattr(ModelCompletionIndex, "_load", no_inline_catalog)
     return snapshots
+
+
+@pytest.fixture
+def inline_catalog(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    load = Mock(return_value=())
+    monkeypatch.setattr(ModelCompletionIndex, "_load", load)
+    return load
 
 
 @pytest.mark.asyncio
 async def test_workbench_insert_replaces_reference_and_does_not_switch(
     picker_catalog: list[tuple[Path | None, Path | None]],
+    inline_catalog: Mock,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -96,6 +101,9 @@ async def test_workbench_insert_replaces_reference_and_does_not_switch(
         assert composer.text == f"Review using {MODEL} here"
         assert app._open_sheet() is None
 
+        # The ^m: draft may already have scheduled an inline lookup before Ctrl+X i.
+        # Opening the picker in ordinary prose must work without that lookup.
+        inline_catalog.reset_mock()
         prose = "Summarize what the model returned"
         composer.apply_external_edit(prose, cursor=len(prose))
         await pilot.press("ctrl+x", "i")
@@ -104,6 +112,7 @@ async def test_workbench_insert_replaces_reference_and_does_not_switch(
         await pilot.pause()
         assert composer.text == f"{prose} {MODEL} "
 
+    inline_catalog.assert_not_called()
     assert picker_catalog == [(tmp_path / "fast-agent.yaml", tmp_path)] * 3
     assert app.store.world.model == "unchanged-chat-model"
     assert app.store.recent_models == []
@@ -160,6 +169,7 @@ async def test_workbench_insert_can_activate_provider_without_switching(
 @pytest.mark.asyncio
 async def test_scrollback_insert_uses_its_own_recents_and_does_not_dispatch(
     picker_catalog: list[tuple[Path | None, Path | None]],
+    inline_catalog: Mock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = SessionActivityStore()
@@ -199,6 +209,7 @@ async def test_scrollback_insert_uses_its_own_recents_and_does_not_dispatch(
                 await asyncio.sleep(0.01)
         assert session.buffer == f"Delegate to Herdr workers using {MODEL}: "
 
+    inline_catalog.assert_not_called()
     assert recent_args == [(), (MODEL,)]
     assert store.recent_models == ["anthropic.claude-haiku-4-5"]
     assert store.world.model == "unchanged-chat-model"

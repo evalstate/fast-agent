@@ -1,297 +1,237 @@
+"""Keyboard, display and probe contracts for the Live llama.cpp sheet."""
+
 from __future__ import annotations
 
 import asyncio
-import io
-from typing import Any, cast
 
 import pytest
-from prompt_toolkit.application import create_app_session
-from prompt_toolkit.data_structures import Size
-from prompt_toolkit.input import create_pipe_input
-from prompt_toolkit.keys import Keys
-from prompt_toolkit.output.vt100 import Vt100_Output
+from rich.cells import cell_len
+from rich.console import Console
 
 from fast_agent.llm.llamacpp_discovery import LlamaCppModelListing
+from fast_agent.ui.live.sheet_host import KeyEvent, PasteEvent, SheetHost, TextEvent, layout_frame
+from fast_agent.ui.live.stream_terminal import TerminalInputParser
 from fast_agent.ui.llamacpp_model_picker import (
     LlamaCppModelPickerContext,
     LlamaCppModelPickerResult,
-    _LlamaCppModelPicker,
+    LlamaCppModelPickerSheet,
+)
+
+_MODELS = (
+    LlamaCppModelListing("example/model", "llamacpp", 131072, 16384, 32768, "loaded"),
+    LlamaCppModelListing("example/another", "llamacpp", None, status="unloaded"),
 )
 
 
-def _enter_binding(picker: _LlamaCppModelPicker):
-    return next(
-        binding
-        for binding in picker._create_key_bindings().bindings
-        if binding.keys == (Keys.ControlM,)
-    )
-
-
-def test_llamacpp_picker_enter_on_actions_returns_selected_action_and_model() -> None:
-    class _FakeApp:
-        def __init__(self) -> None:
-            self.result = None
-
-        def exit(self, *, result) -> None:
-            self.result = result
-
-    class _FakeEvent:
-        def __init__(self, app: _FakeApp) -> None:
-            self.app = app
-
-    picker = _LlamaCppModelPicker(
-        (
-            LlamaCppModelListing(
-                model_id="unsloth/Qwen3.5-9B-GGUF",
-                owned_by="llamacpp",
-                training_context_window=262144,
-            ),
-            LlamaCppModelListing(
-                model_id="meta-llama/Llama-3.2-3B-Instruct",
-                owned_by="llamacpp",
-                training_context_window=131072,
-            ),
-        )
-    )
-    picker.state.model_index = 1
-    picker.state.action_index = 1
-    picker.state.focus = "actions"
-
-    enter_binding = _enter_binding(picker)
-
-    app = _FakeApp()
-    cast("Any", enter_binding.handler)(_FakeEvent(app))
-
-    assert app.result is not None
-    assert app.result.action == "start_now_with_shell"
-    assert app.result.model_id == "meta-llama/Llama-3.2-3B-Instruct"
-
-
-def test_llamacpp_picker_enter_on_models_switches_focus_to_actions() -> None:
-    class _FakeApp:
-        def exit(self, *, result) -> None:
-            del result
-            raise AssertionError("Enter on the model list should not exit immediately")
-
-    class _FakeEvent:
-        def __init__(self, app: _FakeApp) -> None:
-            self.app = app
-
-    picker = _LlamaCppModelPicker(
-        (
-            LlamaCppModelListing(
-                model_id="unsloth/Qwen3.5-9B-GGUF",
-                owned_by="llamacpp",
-                training_context_window=262144,
-            ),
-        )
-    )
-    picker.state.focus = "models"
-
-    enter_binding = _enter_binding(picker)
-
-    cast("Any", enter_binding.handler)(_FakeEvent(_FakeApp()))
-
-    assert picker.state.focus == "actions"
-
-
-def test_llamacpp_picker_details_include_start_now_and_generate_overlay_hints() -> None:
-    picker = _LlamaCppModelPicker(
-        (
-            LlamaCppModelListing(
-                model_id="unsloth/Qwen3.5-9B-GGUF",
-                owned_by="llamacpp",
-                training_context_window=262144,
-            ),
-        )
-    )
-
-    rendered = "".join(fragment[1] for fragment in picker._render_details())
-
-    assert "selected action: Start now" in rendered
-    assert "context: training: 262144 / runtime: not loaded" in rendered
-    assert "Import writes a reusable overlay for this model." in rendered
-    assert "Enter on models = choose action" in rendered
-
-
-def test_llamacpp_picker_hides_model_cursor_when_actions_are_focused() -> None:
-    picker = _LlamaCppModelPicker(
-        (
-            LlamaCppModelListing(
-                model_id="unsloth/Qwen3.5-9B-GGUF",
-                owned_by="llamacpp",
-                training_context_window=262144,
-            ),
-        )
-    )
-    picker.state.focus = "actions"
-
-    rendered_models = "".join(fragment[1] for fragment in picker._render_models())
-    rendered_actions = "".join(fragment[1] for fragment in picker._render_actions())
-
-    assert "❯" not in rendered_models
-    assert "❯ Start now" in rendered_actions
-
-
-def test_llamacpp_picker_formats_model_rows_as_name_only() -> None:
-    model = LlamaCppModelListing(
-        model_id="meta-llama/Llama-3.2-3B-Instruct",
-        owned_by="llamacpp",
-        training_context_window=131072,
-    )
-
-    row = _LlamaCppModelPicker._model_row_label(model, width=60)
-
-    assert len(row) <= 60
-    assert "meta-llama/Llama-3.2-3B-Instruct" in row
-    assert "llamacpp" not in row
-
-
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("width", "context_text"),
+    ("keys", "expected"),
     [
-        (100, "context: training: 131072 / runtime: not loaded / configured: 32768"),
-        (40, "Ctx: cfg 32768 / 131072"),
+        (b"\r\r", LlamaCppModelPickerResult("start_now", "example/model")),
+        (
+            b"\x1b[B\x1b[C\x1b[B\r",
+            LlamaCppModelPickerResult("start_now_with_shell", "example/another"),
+        ),
+        (b"\x1b[A\tk\r", LlamaCppModelPickerResult("generate_overlay", "example/another")),
+        (b"\tjh\x1b[B\t\r", LlamaCppModelPickerResult("start_now_with_shell", "example/another")),
+        (b"\r\x1b[Z\x1b[B\r\r", LlamaCppModelPickerResult("start_now", "example/another")),
+        (b"\x1b[C\x1b[D\x1b[A\r\r", LlamaCppModelPickerResult("start_now", "example/another")),
+        (b"\x1b", None),
+        (b"\tq", None),
+        (b"\r\x03", None),
+        (b"\r\x1b", None),
     ],
 )
-def test_llamacpp_picker_labels_configured_context_separately(
-    monkeypatch: pytest.MonkeyPatch, width: int, context_text: str
+async def test_choose_model_and_action(
+    keys: bytes, expected: LlamaCppModelPickerResult | None
 ) -> None:
-    picker = _LlamaCppModelPicker(
-        (
-            LlamaCppModelListing(
-                model_id="unloaded-model",
-                owned_by="llamacpp",
-                training_context_window=131072,
-                configured_context_window=32768,
-                status="unloaded",
-            ),
-        ),
-    )
-    monkeypatch.setattr(picker, "_terminal_cols", lambda: width)
-
-    rendered = "".join(fragment[1] for fragment in picker._render_details())
-    assert context_text in rendered
+    host = SheetHost(LlamaCppModelPickerSheet(_MODELS))
+    parser = TerminalInputParser()
+    for event in [*parser.feed(keys), *parser.flush_pending_escape()]:
+        host.handle_event(event)
+    assert host.closed and host.future.result() == expected
 
 
-@pytest.mark.asyncio
-async def test_llamacpp_picker_lazy_loads_runtime_context() -> None:
-    async def _load_runtime_context(model_id: str) -> int | None:
-        assert model_id == "unsloth/Qwen3.5-9B-GGUF"
-        return 75264
+def test_direct_choice_never_offers_an_action_the_caller_will_ignore() -> None:
+    sheet = LlamaCppModelPickerSheet(_MODELS, mode="choose")
+    sheet.handle(KeyEvent("tab"))
+    assert "session only" in sheet.frame().status
+    assert not sheet.handle(KeyEvent("focus_row", row_index=1)).done
+    result = sheet.handle(KeyEvent("enter"))
+    assert result.done and result.result is not None and result.result.model_id == "example/another"
 
-    picker = _LlamaCppModelPicker(
-        (
-            LlamaCppModelListing(
-                model_id="unsloth/Qwen3.5-9B-GGUF",
-                owned_by="llamacpp",
-                training_context_window=262144,
-            ),
-        ),
-        runtime_context_loader=_load_runtime_context,
+
+@pytest.mark.parametrize("name", ["Qwen", "Llama", "Jamba", "Kimi", "Hermes"])
+def test_shortcut_letters_always_find_matching_models(name: str) -> None:
+    model = LlamaCppModelListing(f"local/{name}-7B", "llamacpp", 8192)
+    sheet = LlamaCppModelPickerSheet((*_MODELS, model), mode="choose")
+    for event in TerminalInputParser().feed(name.lower().encode()):
+        assert not sheet.handle(event).done
+    assert [row.key for row in sheet.frame().rows] == [model.model_id]
+    assert sheet.handle(KeyEvent("enter")).result == LlamaCppModelPickerResult(
+        "start_now", model.model_id
     )
 
-    picker._ensure_runtime_context_loading()
-    await asyncio.sleep(0)
 
-    rendered = "".join(fragment[1] for fragment in picker._render_details())
+@pytest.mark.parametrize("key", ["j", "k", "q", "c"])
+def test_unsuccessful_filter_never_moves_or_launches_a_model(key: str) -> None:
+    sheet = LlamaCppModelPickerSheet(_MODELS)
+    assert not sheet.handle(TextEvent(key)).done
+    assert sheet.frame().query == key
+    assert not sheet.handle(KeyEvent("enter")).done
+    assert not sheet.frame().rows
 
-    assert "context: training: 262144 / runtime: 75264" in rendered
+
+def test_paste_cannot_open_actions_and_empty_results_have_no_stale_selection() -> None:
+    sheet = LlamaCppModelPickerSheet(_MODELS)
+    sheet.handle(PasteEvent("  \x1b[31mAnother\x1b[0m\nEXAMPLE\r"))
+    assert sheet.frame().query == "Another EXAMPLE"
+    assert sheet.frame().rows[0].key == "example/another"
+    sheet.handle(TextEvent("z"))
+    assert not sheet.frame().rows and not sheet.frame().preview
+    for key in ("tab", "right", "enter", "down"):
+        assert not sheet.handle(KeyEvent(key)).done
+    assert "No matching" in sheet.frame().empty_message
+    sheet.handle(KeyEvent("backspace"))
+    sheet.handle(KeyEvent("enter"))
+    assert sheet.frame().title == "llama.cpp actions"
+    assert not sheet.handle(PasteEvent("q")).done
+    sheet.handle(TextEvent("h"))
+    assert sheet.frame().query == "Another EXAMPLE"
+    sheet.handle(KeyEvent("ctrl_u"))
+    assert len(sheet.frame().rows) == len(_MODELS)
+    sheet.handle(TextEvent("q"))
+    assert not sheet.handle(KeyEvent("escape")).done
+    assert len(sheet.frame().rows) == len(_MODELS)
+    assert sheet.handle(KeyEvent("escape")).done
 
 
-@pytest.mark.asyncio
-async def test_llamacpp_picker_lazy_load_can_upgrade_training_context() -> None:
-    async def _load_runtime_context(model_id: str) -> LlamaCppModelPickerContext:
-        assert model_id == "unsloth/Qwen3.5-9B-GGUF"
-        return LlamaCppModelPickerContext(
-            runtime_context_window=75264,
-            training_context_window=262144,
-        )
-
-    picker = _LlamaCppModelPicker(
-        (
-            LlamaCppModelListing(
-                model_id="unsloth/Qwen3.5-9B-GGUF",
-                owned_by="llamacpp",
-                training_context_window=None,
-            ),
-        ),
-        runtime_context_loader=_load_runtime_context,
+def test_tapping_a_filtered_row_selects_the_matching_model_and_context() -> None:
+    model = LlamaCppModelListing("org/final", "llamacpp", 8192, aliases=("Kimi local model",))
+    sheet = LlamaCppModelPickerSheet((_MODELS[0], _MODELS[1], model))
+    sheet.handle(TextEvent("k"))
+    assert sheet.frame().rows[0].key == "org/final"
+    sheet.handle(KeyEvent("ctrl_u"))
+    sheet.handle(PasteEvent("mo"))
+    sheet.handle(KeyEvent("focus_row", row_index=1))
+    assert "Training 8,192" in _preview(sheet)
+    sheet.handle(KeyEvent("tab"))
+    assert sheet.frame().echo == "org/final"
+    sheet.handle(KeyEvent("focus_row", row_index=2))
+    assert sheet.handle(KeyEvent("enter")).result == LlamaCppModelPickerResult(
+        "generate_overlay", "org/final"
     )
-
-    picker._ensure_runtime_context_loading()
-    await asyncio.sleep(0)
-
-    rendered = "".join(fragment[1] for fragment in picker._render_details())
-
-    assert "context: training: 262144 / runtime: 75264" in rendered
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("cols", "rows"), [(40, 14), (40, 18), (32, 16), (60, 16), (100, 24)])
-async def test_llamacpp_picker_renders_and_selects_at_terminal_size(cols: int, rows: int) -> None:
-    stdout = io.StringIO()
-    output = Vt100_Output(stdout, lambda: Size(rows=rows, columns=cols), enable_cpr=False)
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
-        picker = _LlamaCppModelPicker(
-            (
-                LlamaCppModelListing(
-                    model_id="example/model", owned_by="llamacpp", training_context_window=None
-                ),
-            )
-        )
-        panes: list[tuple[bool, bool]] = []
+async def test_picker_reflows_and_shows_runtime_configured_and_training_separately(
+    cols: int, rows: int
+) -> None:
+    host = SheetHost(LlamaCppModelPickerSheet(_MODELS))
 
-        def capture_and_advance() -> None:
-            if picker.app.is_done:
-                return
-            visible = picker.app.layout.visible_windows
-            panes.append((picker.model_window in visible, picker.action_window in visible))
-            pipe.send_text("\r")
+    def visible(width: int, height: int) -> str:
+        host.set_viewport(width, height)
+        lines = layout_frame(host.frame(), width, min(height - 1, 18), no_color=True)
+        assert len(lines) < height
+        assert all(cell_len(t.plain) < width for t, _ in lines)
+        return "\n".join(line.plain for line, _ in lines)
 
-        picker.app.after_render += lambda _: capture_and_advance()
-        result = await asyncio.wait_for(picker.run_async(), timeout=5)
+    models = visible(cols, rows)
+    assert "example/model" in models and "loaded" in models
+    assert "Runtime 16,384" in models
+    assert "Configured 32,768" in models
+    assert "Training 131,072" in models
+    assert "enter" in models
+    host.handle_event(KeyEvent("enter"))
+    assert not host.closed
+    actions = visible(cols, rows)
+    assert "example/model" in actions
+    assert "Start now" in actions and "Write overlay only" in actions
+    assert len([line for line in actions.splitlines() if "Start now" in line]) == 2
+    host.handle_event(KeyEvent("down"))
+    assert "shell" in visible(40, 16)
+    assert "fast-agent go -x" in visible(108, 25)
+    host.handle_event(KeyEvent("enter"))
+    assert host.future.result() == LlamaCppModelPickerResult(
+        "start_now_with_shell", "example/model"
+    )
 
-    assert result == LlamaCppModelPickerResult(action="start_now", model_id="example/model")
-    assert "Window too small" not in stdout.getvalue()
-    assert "example/model" in stdout.getvalue()
-    assert "Actions" in stdout.getvalue()
-    assert panes[0] == (True, cols >= 72)
-    assert panes[-1] == (cols >= 72, True)
+
+def _preview(sheet: LlamaCppModelPickerSheet) -> str:
+    return " ".join(t.plain for t in sheet.frame().preview)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("cols", "rows"), [(40, 16), (100, 24)])
-async def test_llamacpp_picker_actions_render_separate_lines_and_select_second_action(
-    cols: int, rows: int
-) -> None:
-    stdout = io.StringIO()
-    output = Vt100_Output(stdout, lambda: Size(rows=rows, columns=cols), enable_cpr=False)
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
-        picker = _LlamaCppModelPicker(
-            (
-                LlamaCppModelListing(
-                    model_id="example/model", owned_by="llamacpp", training_context_window=None
-                ),
-            )
-        )
-        action_text = "".join(fragment[1] for fragment in picker._render_actions())
-        assert "\\n" not in action_text
-        assert len(action_text.splitlines()) == len(picker.action_options)
-        details_text = "".join(fragment[1] for fragment in picker._render_details())
-        assert "\\n" not in details_text
+async def test_compact_picker_highlights_the_entire_two_line_tap_target() -> None:
+    console = Console()
+    host = SheetHost(LlamaCppModelPickerSheet(_MODELS))
+    host.set_viewport(45, 18)
+    lines = layout_frame(host.frame(), 45, 17)
+    first = next(i for i, (line, _) in enumerate(lines) if "example/model" in line.plain)
+    for line, _ in lines[first : first + 2]:
+        style = line.get_style_at_offset(console, 43)
+        assert style.meta.get("sheet_row") == 0
+        assert style.reverse
+    await host.aclose()
 
-        steps = ["\r", "\x1b[B", "\r"]
 
-        def advance() -> None:
-            if picker.app.is_done or not steps:
-                return
-            pipe.send_text(steps.pop(0))
+@pytest.mark.asyncio
+async def test_probe_results_are_cached_by_model_even_when_they_arrive_out_of_order() -> None:
+    first = asyncio.Event()
+    calls: list[str] = []
 
-        picker.app.after_render += lambda _: advance()
-        result = await asyncio.wait_for(picker.run_async(), timeout=5)
+    async def probe(model_id: str) -> LlamaCppModelPickerContext | int:
+        calls.append(model_id)
+        if model_id == "example/model":
+            await first.wait()
+            return 75264
+        return LlamaCppModelPickerContext(8192, 262144)
 
-    assert result == LlamaCppModelPickerResult(
-        action="start_now_with_shell", model_id="example/model"
-    )
-    assert "\\n" not in stdout.getvalue()
+    sheet = LlamaCppModelPickerSheet(_MODELS, probe)
+    host = SheetHost(sheet)
+    host.handle_event(KeyEvent("down"))
+    host.handle_event(KeyEvent("up"))
+    host.handle_event(KeyEvent("down"))
+    await asyncio.sleep(0)
+    assert calls == ["example/model", "example/another"]
+    first.set()
+    await asyncio.sleep(0)
+    assert "Runtime 8,192" in _preview(sheet) and "Training 262,144" in _preview(sheet)
+    host.handle_event(KeyEvent("up"))
+    assert "Runtime 75,264" in _preview(sheet) and "Training 131,072" in _preview(sheet)
+    await asyncio.sleep(0)
+    assert len(calls) == 2
+    await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_probe_failure_can_be_retried_and_closing_cancels_pending_work() -> None:
+    stopped = asyncio.Event()
+    attempts = 0
+
+    async def probe(model_id: str) -> int:
+        nonlocal attempts
+        if model_id == "example/another":
+            attempts += 1
+            if attempts == 1:
+                raise ValueError("failed lookup")
+            return 2048
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+        raise AssertionError("expected cancellation")
+
+    sheet = LlamaCppModelPickerSheet(_MODELS, probe)
+    host = SheetHost(sheet)
+    host.handle_event(KeyEvent("down"))
+    await asyncio.sleep(0)
+    assert "unavailable" in _preview(sheet)
+    host.handle_event(KeyEvent("up"))
+    host.handle_event(KeyEvent("down"))
+    await asyncio.sleep(0)
+    assert "Runtime 2,048" in _preview(sheet)
+    host.handle_event(KeyEvent("escape"))
+    await host.aclose()
+    assert stopped.is_set()

@@ -50,10 +50,11 @@ nav = [
     { "Agent Traces" = "guides/agent-traces.md" },
     { "ATIF v2" = "guides/atif.md" },
     { "Privacy Filter" = "guides/privacy_filter.md" },
+    { "Sessions" = "guides/sessions.md" },
     { "Compaction" = "guides/compaction.md" },
     { "Prompt-cache warming" = "guides/cache_warming.md" },
     { "Responses prompt caching" = "guides/responses-caching.md" },
-    { "Migrating to 0.11" = "guides/migrating-to-0-11.md" },
+    { "Migrating to Live" = "guides/migrating-to-0-11.md" },
     { "Migrating to 0.10" = "guides/migrating-to-0-10.md" },
   ] },
   { "Agents" = [
@@ -96,6 +97,7 @@ nav = [
     { "Reference" = [
     { "Model Overlays" = "models/model_overlays.md" },
     { "Models Reference" = "models/models_reference.md" },
+    { "Hugging Face Models" = "models/huggingface-models.md" },
     { "Internal Models" = "models/internal_models.md" },
     ]},
     { "Integration Reports" = "models/integration/index.md" },

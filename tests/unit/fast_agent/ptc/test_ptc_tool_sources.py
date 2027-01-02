@@ -37,10 +37,12 @@ from fast_agent.ptc.catalog import TOOL_SOURCES_FINGERPRINT_META
 from fast_agent.ptc.context_blocks import is_generated_ptc_context_block, user_authored_content
 from fast_agent.ptc.mentions import TOOL_DEFINITIONS_META, expand_tool_mentions
 from fast_agent.session import SessionHydrationPolicy, SessionHydrator
+from fast_agent.session.journal.records import Batch, Ref, Revised
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 from fast_agent.types import RequestParams
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Mapping
@@ -565,7 +567,8 @@ async def test_unavailable_sources_use_display_names_and_skip_filtered_servers(
         [*harness.tools, *_tools("hf", 2)],
         keys={"github": "gh"},
     )
-    agent._aggregator.server_names = ["gh", "hf", "slack"]
+    for name in ("gh", "hf", "slack"):
+        seed_attachment(agent._aggregator, name)
     agent.config.tools = {"hf": ["none_match"]}
 
     await harness.send()
@@ -641,7 +644,7 @@ async def test_session_restores_original_routes_and_reports_missing_tools(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("invalid", ["not-a-name", "class"])
 @pytest.mark.parametrize("restore_transcript", [True, False])
-async def test_invalid_saved_bindings_are_dropped_and_hydration_continues(
+async def test_invalid_saved_bindings_are_rejected_before_hydrating_any_agent(
     tmp_path: Path, invalid: str, restore_transcript: bool
 ) -> None:
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
@@ -649,38 +652,56 @@ async def test_invalid_saved_bindings_are_dropped_and_hydration_continues(
     async with _running(name="first") as first, _running(name="second") as second:
         for state in (first, second):
             await state.send()
-            await session.save_history(state.agent)
-        saved = second.agent.ptc_bindings
-    metadata = session.directory / "session.json"
-    payload = json.loads(metadata.read_text(encoding="utf-8"))
-    functions = payload["continuation"]["agents"]["first"]["ptc_bindings"]["functions"]
+            assert await session.save_history(state.agent)
+
+    journal = session.journal
+    head = journal.view.agents["second"].head()
+    assert head.root.bindings is not None
+    payload = json.loads(journal.snapshot.read(head.root.bindings))
+    functions = payload["bindings"]["functions"]
     functions[invalid] = functions.pop("github__op_0")
-    metadata.write_text(json.dumps(payload), encoding="utf-8")
+    edited = json.dumps(payload, separators=(",", ":")).encode()
+    await journal.commit(
+        Batch(
+            instance=journal.view.instance,
+            events=(
+                Revised(
+                    cursor=journal.view.cursor("second"),
+                    revision="invalid-binding",
+                    cause="edit",
+                    turn=head.turn,
+                    root=head.root.model_copy(update={"bindings": Ref.of(edited)}),
+                ),
+            ),
+        ),
+        (edited,),
+    )
 
     async with AsyncExitStack() as stack:
         first = await stack.enter_async_context(_running(name="first"))
         second = await stack.enter_async_context(_running(name="second"))
-        # A name this conversation reserved for a tool that has since disconnected.
-        first.tools = [*first.tools, *_tools("stale", 1)]
-        await first.agent.list_tools()
-        first.tools = _tools("github", 4)
-        await first.agent.list_tools()
-        assert "stale__op_0" in first.agent.ptc_bindings.functions
+        agents = {state.agent.name: state.agent for state in (first, second)}
+        for state in (first, second):
+            state.tools = [*state.tools, *_tools("current", 1)]
+            await state.agent.list_tools()
+            state.agent.load_message_history([Prompt.user(f"current {state.agent.name}")])
+        bindings = {name: agent.ptc_bindings for name, agent in agents.items()}
+        assert all("current__op_0" in entry.functions for entry in bindings.values())
 
-        result = await SessionHydrator().hydrate_session(
-            session=session,
-            agents={"first": first.agent, "second": second.agent},
-            fallback_agent_name="first",
-            policy=SessionHydrationPolicy(restore_transcript=restore_transcript),
-        )
+        with pytest.raises(ValueError, match=invalid):
+            await SessionHydrator().hydrate_session(
+                session=session,
+                agents=agents,
+                fallback_agent_name="first",
+                policy=SessionHydrationPolicy(restore_transcript=restore_transcript),
+            )
 
-        assert [w.code for w in result.warnings if w.agent_name == "first"] == [
-            "ptc-bindings-invalid"
-        ]
-        assert set(first.agent.ptc_bindings.functions) == {tool.name for tool in first.tools}
-        assert second.agent.ptc_bindings == saved
-        if restore_transcript:
-            assert first.agent.message_history and second.agent.message_history
+        for name, agent in agents.items():
+            assert agent.ptc_bindings == bindings[name]
+            assert [message.first_text() for message in agent.message_history] == [
+                f"current {name}"
+            ]
+    manager.close()
 
 
 @pytest.mark.asyncio

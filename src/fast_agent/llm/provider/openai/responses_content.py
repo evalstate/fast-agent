@@ -193,7 +193,7 @@ class ResponsesContentMixin:
         raw_assistant_items = self._extract_assistant_message_items(msg)
 
         if msg.tool_results:
-            items.extend(self._convert_tool_results(msg.tool_results))
+            items.extend(self._convert_tool_results(msg.tool_results, native_audio=native_audio))
         if raw_assistant_items:
             items.extend(raw_assistant_items)
         else:
@@ -411,6 +411,12 @@ class ResponsesContentMixin:
         filename = uri_str.rsplit("/", 1)[-1] if "/" in uri_str else uri_str
         return filename or None
 
+    def _content_to_audio_part(self, item: ContentBlock) -> ResponseInputAudioURLParam | None:
+        mime = normalize_mime_type(self._content_mime_type(item))
+        if mime and mime.startswith("audio/"):
+            return _inline_audio_part(item, mime)
+        return None
+
     def _content_to_input_text_part(self, content: ContentBlock) -> dict[str, Any] | None:
         if not is_resource_content(content):
             return None
@@ -553,11 +559,9 @@ class ResponsesContentMixin:
                 parts.append({"type": text_type, "text": text})
                 continue
 
-            if native_audio and role == "user":
-                mime = normalize_mime_type(self._content_mime_type(item))
-                if mime and mime.startswith("audio/"):
-                    parts.append(_inline_audio_part(item, mime))
-                    continue
+            if native_audio and role == "user" and (audio := self._content_to_audio_part(item)):
+                parts.append(audio)
+                continue
 
             if is_resource_content(item):
                 text_part = self._content_to_input_text_part(item)
@@ -676,7 +680,9 @@ class ResponsesContentMixin:
             )
         return items
 
-    def _convert_tool_results(self, tool_results: dict[str, Any]) -> list[dict[str, Any]]:
+    def _convert_tool_results(
+        self, tool_results: dict[str, Any], *, native_audio: bool = False
+    ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for index, (tool_use_id, result) in enumerate(tool_results.items()):
             resolved_tool_use_id = tool_use_id or f"tool_{index}"
@@ -689,7 +695,9 @@ class ResponsesContentMixin:
                 logger=self.logger,
                 source="openai.responses",
             )
-            output = self._tool_result_content_to_output(canonical_content)
+            output = self._tool_result_content_to_output(
+                canonical_content, native_audio=native_audio
+            )
             tool_kind = self._resolve_tool_call_kind(
                 tool_use_id=resolved_tool_use_id,
                 fc_id=fc_id,
@@ -714,11 +722,15 @@ class ResponsesContentMixin:
         return items
 
     def _tool_result_content_to_output(
-        self, contents: list[ContentBlock]
-    ) -> str | list[dict[str, Any]]:
-        parts: list[dict[str, Any]] = []
+        self, contents: list[ContentBlock], *, native_audio: bool
+    ) -> str | list[Mapping[str, Any]]:
+        parts: list[Mapping[str, Any]] = []
         has_attachment = False
         for slot, item in enumerate(contents):
+            if native_audio and (audio := self._content_to_audio_part(item)):
+                parts.append(audio)
+                has_attachment = True
+                continue
             part, is_attachment = self._tool_result_item_to_part(item)
             if not is_attachment:
                 record_converter_media(

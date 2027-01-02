@@ -13,6 +13,7 @@ from fast_agent.command_actions.models import (
     PluginCommandActionResult,
     PluginCommandActionSpec,
 )
+from fast_agent.core.exceptions import AgentConfigError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -46,6 +47,27 @@ class PluginCommandActionRegistry:
             handler = load_plugin_command_action_function(spec.handler, base_path=base_path)
             registry.register(PluginCommandAction(spec=spec, handler=handler))
         return registry
+
+    @classmethod
+    async def execute_spec(
+        cls,
+        spec: PluginCommandActionSpec,
+        ctx: PluginCommandActionContext,
+        *,
+        base_path: Path | None,
+    ) -> PluginCommandActionResult | None:
+        """Load and run a command, including plugins that import their UI lazily."""
+        try:
+            registry = cls.from_specs({ctx.command_name: spec}, base_path=base_path)
+            return await registry.execute(ctx.command_name, ctx)
+        except (AgentConfigError, ModuleNotFoundError) as exc:
+            cause = exc.__cause__ if isinstance(exc, AgentConfigError) else exc
+            if isinstance(cause, ModuleNotFoundError) and cause.name:
+                raise AgentConfigError(
+                    f"/{ctx.command_name} requires the Python module '{cause.name}'. "
+                    "Check the plugin's dependencies and fast-agent version requirements."
+                ) from exc
+            raise
 
     def register(self, action: PluginCommandAction) -> None:
         self._actions[normalize_plugin_command_name(action.spec.name)] = action

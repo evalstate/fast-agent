@@ -11,7 +11,7 @@ from __future__ import annotations
 import io
 import re
 import shutil
-from typing import TYPE_CHECKING, Literal, TextIO
+from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 from rich.cells import cell_len
 from rich.console import Console
@@ -54,6 +54,7 @@ from fast_agent.ui.live.renderers import (
     render_minimal_machinery_rollup,
     render_phase_ribbon,
 )
+from fast_agent.ui.live.sheet_host import CARET_SENTINEL
 from fast_agent.ui.live.styles import (
     DisclosureLevel,
     GlyphMode,
@@ -69,6 +70,8 @@ from fast_agent.ui.terminal_streams import unwrap_tty_stream
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+
+    from fast_agent.ui.live.sheet_host import SheetHost
 
 _INLINE_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
@@ -91,6 +94,11 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 
 type TailLine = tuple[str, bool]  # (rendered_ansi_line, is_chrome_single_row)
+
+
+def sheet_cursor_hidden(lines: Sequence[TailLine] | None) -> bool:
+    """An editable field may have its caret in a row, query or input prompt."""
+    return not any(CURSOR_MARKER in line for line, _ in lines or ())
 
 
 def strip_ansi(value: str) -> str:
@@ -1762,6 +1770,39 @@ class PrimaryStreamRenderer:
             pinned_bottom = [*inspector_lines, *pinned_bottom]
         tail_lines = self._cap_tail_lines(effective_body_tail, pinned_bottom)
         return self._write_frame(to_commit, tail_lines, hide_cursor=hide_cursor, force=force)
+
+    def sheet_lines(
+        self,
+        host: SheetHost[Any],
+        *,
+        reserved_rows: int,
+    ) -> list[TailLine]:
+        """Project a Live sheet into bounded rows and a hardware cursor."""
+        _, rendered = host.layout(
+            self.cols,
+            self.rows,
+            reserved_rows=reserved_rows,
+            keyboard_only=True,
+            glyphs=self._glyphs,
+            no_color=self._no_color,
+        )
+        out: list[TailLine] = []
+        for line_t, has_caret in rendered:
+            if has_caret and CARET_SENTINEL in line_t.plain:
+                plain = line_t.plain
+                idx = plain.find(CARET_SENTINEL)
+                left_ansi = render_text_ansi16(line_t[:idx], no_color=self._no_color)
+                right_ansi = render_text_ansi16(line_t[idx + 1 :], no_color=self._no_color)
+                out.append((f"{left_ansi}{CURSOR_MARKER}{right_ansi}", True))
+            else:
+                out.append((render_text_ansi16(line_t, no_color=self._no_color), True))
+        return out
+
+    def render_sheet(self, lines: list[TailLine]) -> None:
+        """Paint a standalone sheet with no header, composer or transcript."""
+        if len(lines) > self.rows:
+            lines = self._cap_tail_lines([], lines, max_rows=self.rows)
+        self._write_frame([], lines, hide_cursor=sheet_cursor_hidden(lines))
 
     def clear_tail(self) -> None:
         """Erase the mutable tail cleanly inside a synchronized frame (leaving cursor at col 0)."""

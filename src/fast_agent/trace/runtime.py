@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from fast_agent.trace.propagation import TraceContext, new_context
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from fast_agent.history.compaction import CompactionPlan
     from fast_agent.llm.usage_tracking import InferenceTiming, TurnUsage
+    from fast_agent.session.journal.records import AttemptObserved, Cursor, Origin
     from fast_agent.trace.mapping import RejectionReason
     from fast_agent.trace.staging import StagedMedia
     from fast_agent.trace.writer import Journal
@@ -73,6 +74,50 @@ class _Trajectory:
         return {"status": status}
 
 
+@dataclass(frozen=True, slots=True)
+class _Replacement:
+    summary_id: str
+    step: dict[str, object]
+
+
+@dataclass
+class _JournalRoot(_Trajectory):
+    """One wire route. An absent revision is unknown; a present None is the root."""
+
+    cursor: Cursor = field(kw_only=True)
+    anchors: dict[str, str | None] = field(default_factory=dict)
+    outcomes: dict[str, tuple[str | None, str | None]] = field(default_factory=dict)
+    head: str | None = None
+    replacement: _Replacement | None = None
+
+    def advance(self, after: Cursor) -> None:
+        # A control-only commit can share an anchor, but cannot certify an
+        # unrecorded prefix as an empty conversation.
+        if after.tip != self.cursor.tip and (
+            self.head is not None or self.cursor.tip in self.anchors
+        ):
+            self.anchors[after.tip] = self.head
+            # A retry or reseal can advance an already finished invocation.
+            if self.status is not None:
+                self.outcomes[after.tip] = self.status, self.error_code
+        self.cursor = after
+
+    def navigate(self, run: Capture, after: Cursor) -> None:
+        target = self.anchors[after.tip]
+        if target != self.head:
+            branch = {"reason": "rewind"}
+            if target is not None:
+                branch["after_event_id"] = target
+            run.event(self, branch=branch)
+            self.head = target
+            self.input_event_id = None
+            self.declarations.clear()
+        # The final wire status describes the selected path, not the last send.
+        self.status, self.error_code = self.outcomes.get(after.tip, (None, None))
+        self.last_model_stop = None
+        self.cursor = after
+
+
 @dataclass
 class _Scope:
     run: Capture
@@ -99,7 +144,7 @@ class _Scope:
             if scope.closed:
                 return False
             scope = scope.parent
-        return not self.run.sealed and self.run.error is None
+        return self.run.active
 
 
 _current: ContextVar[_Scope | None] = ContextVar("fast_agent_capture", default=None)
@@ -112,6 +157,12 @@ def _active() -> _Scope | None:
 
 def enabled() -> bool:
     return _active() is not None
+
+
+def current_capture() -> Capture | None:
+    """Return the capture owned by this scope, if it is active."""
+    scope = _active()
+    return scope.run if scope is not None else None
 
 
 def exclude_tool_errors() -> bool:
@@ -176,6 +227,9 @@ class Capture:
         self.last_event_id: str | None = None
         self.changed: dict[tuple[str, str], dict[str, object]] = {}
         self.roots: list[_Trajectory] = []
+        # Park routes at their exact owner/selection between invocations. A
+        # checked-out route belongs to its context; retired ones only finalize.
+        self.idle_journals: dict[Cursor, _JournalRoot] = {}
         self.context = new_context(journal.output, parent)
         self._capture_start = time.perf_counter()
         self._session_extension: dict[str, object] = {
@@ -193,6 +247,16 @@ class Capture:
         if parent:
             self._session_extension["parent_run_id"] = parent.run_id
         self.session(tags=["fast-agent"])
+
+    @property
+    def active(self) -> bool:
+        """Whether this run is accepting events, independent of the caller's scope."""
+        return not self.sealed and self.error is None
+
+    def journal_root(self, cursor: Cursor) -> _JournalRoot:
+        root = _JournalRoot(cursor.agent, cursor=cursor)
+        self.roots.append(root)
+        return root
 
     def session(self, **fields: object) -> None:
         self.event(
@@ -212,7 +276,7 @@ class Capture:
         self._session_extension.update(patch)
         self.session()
 
-    def event(self, trajectory: _Trajectory | None, /, **fields: object) -> None:
+    def event(self, trajectory: _Trajectory | str | None, /, **fields: object) -> None:
         if self.error is not None or self.sealed:
             return
         event_id = uuid4().hex
@@ -222,9 +286,19 @@ class Capture:
             "event": {"event_id": event_id, "timestamp": _now(), **fields},
         }
         if trajectory is not None:
-            record["trajectory_id"] = trajectory.uid
+            record["trajectory_id"] = trajectory if isinstance(trajectory, str) else trajectory.uid
         self.journal.write(record)
         self.last_event_id = event_id
+        # Native action updates (including receipts) also advance the ATIF
+        # execution path. Metadata, children and standalone branches do not.
+        if isinstance(trajectory, _JournalRoot) and ("step" in fields or "action" in fields):
+            trajectory.head = event_id
+
+    def user_input(self, trajectory: _Trajectory, message: PromptMessageExtended | str) -> None:
+        from fast_agent.trace.mapping import user_step
+
+        self.event(trajectory, step=user_step(message, media=self.media))
+        trajectory.input_event_id = self.last_event_id
 
     def start(self, trajectory: _Trajectory, **edges: str) -> None:
         if not trajectory.started:
@@ -302,14 +376,14 @@ class Capture:
 
 
 @contextmanager
-def _record(scope: _Scope) -> Generator[None, None, None]:
+def _record(scope: _Scope, **edges: str) -> Generator[None, None, None]:
     """Serialize only trace construction and I/O, never the agent's work."""
     run = scope.run
     with run.lock:
         try:
             if scope.parent is None and scope.trajectory not in run.roots:
                 run.roots.append(scope.trajectory)
-            run.start(scope.trajectory)
+            run.start(scope.trajectory, **edges)
         except Exception as exc:
             # An error opening a trajectory must not prevent the context
             # manager from yielding (and thereby escape into tool handling).
@@ -441,7 +515,11 @@ def invocation(
         # Independent parallel routes (including overlapping calls to the same
         # agent) cannot share a declaration index. Reuse sequentially only.
         with run.lock:
-            available = (t for t in run.roots if t.name == agent_name and not t.busy)
+            available = (
+                t
+                for t in run.roots
+                if not isinstance(t, _JournalRoot) and t.name == agent_name and not t.busy
+            )
             root = next(available, None)
             if root is None:
                 if not run.roots and not trajectory.started:
@@ -452,7 +530,15 @@ def invocation(
                 run.roots.append(root)
             trajectory = root
             trajectory.busy = True
-    scope = _Scope(run, trajectory, invoking=True, parent=parent)
+    with _invoke(parent, trajectory, messages):
+        yield
+
+
+@contextmanager
+def _invoke(
+    parent: _Scope, trajectory: _Trajectory, messages: Sequence[PromptMessageExtended | str]
+) -> Generator[None, None, None]:
+    scope = _Scope(parent.run, trajectory, invoking=True, parent=parent)
     with _bind(scope):
         # A reused interactive route reports its latest turn, while retaining
         # the previous abnormal outcome as evidence.
@@ -475,6 +561,210 @@ def invocation(
             trajectory.busy = False
 
 
+def _journal_child(run: Capture, route: _JournalRoot, launch: Origin) -> None:
+    """Link to a recorded launch, never the parent's current selection."""
+    owner = _Scope(run, route)
+    edges = {}
+    for source in reversed(run.roots):
+        if (
+            isinstance(source, _JournalRoot)
+            and source.cursor.instance == launch.instance
+            and source.cursor.agent == launch.agent
+            and (event := source.anchors.get(launch.revision))
+        ):
+            edges = {
+                "parent_trajectory_id": source.uid,
+                "parent_reason": "subagent",
+                "parent_event_id": event,
+            }
+            break
+    with _record(owner, **edges):
+        run.extension(
+            owner,
+            "session.child",
+            {
+                "origin_action_id": launch.action,
+                "origin_branch_id": launch.branch,
+                "origin_revision_id": launch.revision,
+                "gap": not edges,
+                **edges,
+            },
+        )
+
+
+@contextmanager
+def journal_invocation(
+    cursor: Cursor, *, root: bool, launch: Origin | None = None
+) -> Generator[None, None, None]:
+    """Bind execution before the first admission. Only an ACK may record input."""
+    parent = _active()
+    if parent is None:
+        yield
+        return
+    run = parent.run
+    with run.lock:
+        route = run.idle_journals.pop(cursor, None)
+        if route is None:
+            # Work outside this capture (e.g. a nested SDK capture) can
+            # advance the same owner without delivering a navigation ACK.
+            old = next(
+                (
+                    c
+                    for c in run.idle_journals
+                    if c.instance == cursor.instance and c.agent == cursor.agent
+                ),
+                None,
+            )
+            route = run.journal_root(cursor)
+            if launch is not None:
+                _journal_child(run, route, launch)
+            if old is not None:
+                prior = run.idle_journals.pop(old)
+                owner = _Scope(run, route)
+                with _record(owner):
+                    run.extension(
+                        owner,
+                        "session.continuation",
+                        {
+                            "gap": True,
+                            "origin_trajectory_id": prior.uid,
+                            "origin_revision_id": old.tip,
+                            "target_revision_id": cursor.tip,
+                        },
+                    )
+        if root:
+            route.anchors.setdefault(cursor.tip, None)
+    try:
+        with _invoke(parent, route, ()):
+            yield
+    finally:
+        with run.lock:
+            # _invoke resolves explicit outcomes, exceptions and inferred stops
+            # after the final ACK. Failed admission must not rewrite the old tip.
+            if route.cursor.tip != cursor.tip:
+                route.outcomes[route.cursor.tip] = route.status, route.error_code
+            run.idle_journals[route.cursor] = route
+
+
+@dataclass(frozen=True, slots=True)
+class JournalCapture:
+    run_id: str
+    replacement: _Replacement | None
+    outcome: tuple[str, str | None] | None
+
+
+def journal_capture(*, compacted: bool) -> JournalCapture | None:
+    """Bind a future acknowledgement to this run, not the eventual retry caller."""
+    scope = _active()
+    if scope is None:
+        return None
+    replacement = None
+    outcome = None
+    route = scope.trajectory
+    if isinstance(route, _JournalRoot):
+        if compacted:
+            replacement = route.replacement
+        route.replacement = None
+        # Preserve the provider outcome before a storage error can overwrite it.
+        if compacted or route.status is not None or route.last_model_stop is not None:
+            outcome = route.status or route.inferred_status(), route.error_code
+    return JournalCapture(scope.run.context.run_id, replacement, outcome)
+
+
+def journal_commit(
+    before: Cursor,
+    after: Cursor,
+    *,
+    operation: str,
+    reason: Literal["rewind", "switch"] | None = None,
+    attempts: tuple[AttemptObserved, ...] = (),
+    prompt: PromptMessageExtended | None = None,
+    capture: JournalCapture | None = None,
+) -> None:
+    """Project a durable ACK, never a speculative history mutation."""
+    scope = _active()
+    if scope is None:
+        return
+    run = scope.run
+    if capture is not None and capture.run_id != run.context.run_id:
+        return
+    with run.lock:
+        if reason is not None:
+            _journal_navigation(run, before, after, operation, reason)
+            return
+
+        route = scope.trajectory
+        if not isinstance(route, _JournalRoot) or route.cursor != before:
+            # A retry can acknowledge a paused invocation after its scope closed.
+            route = run.idle_journals.pop(before, None)
+            if route is None:
+                if not attempts and prompt is None:
+                    return
+                route = run.journal_root(before)
+            if capture is not None and capture.outcome is not None:
+                route.status, route.error_code = capture.outcome
+            run.idle_journals[after] = route
+
+        owner = _Scope(run, route, parent=scope)
+        with _record(owner):
+            # The journal admits only typed prompts here. Do not infer a
+            # background delivery from their text, even on a delayed ACK.
+            if prompt is not None:
+                run.user_input(route, prompt)
+            if capture is not None and capture.replacement is not None:
+                replacement = capture.replacement
+                run.event(route, step=replacement.step)
+                # A summary starts on the pre-edit head. A successful one
+                # belongs to the replacement, even if that head is shared
+                # with a branch that never compacted.
+                run.event(replacement.summary_id, trajectory={"parent_event_id": route.head})
+            route.advance(after)
+            for attempt in attempts:
+                link = {
+                    "operation_id": operation,
+                    "attempt_id": attempt.attempt,
+                    "origin_action_id": attempt.origin.action,
+                    "origin_branch_id": attempt.origin.branch,
+                    "origin_revision_id": attempt.origin.revision,
+                    "phase": "admitted" if attempt.usage is None else "observed",
+                }
+                if event := route.anchors.get(attempt.origin.revision):
+                    link["origin_event_id"] = event
+                run.extension(owner, "session.attempt", link)
+
+
+def _journal_navigation(
+    run: Capture, before: Cursor, after: Cursor, operation: str, reason: str
+) -> None:
+    origin = run.idle_journals.pop(before, None)
+    if (
+        origin is None
+        or before.instance != after.instance
+        or before.agent != after.agent
+        or after.tip not in origin.anchors
+    ):
+        route = run.journal_root(after)
+    else:
+        route = origin
+    run.idle_journals[after] = route
+    owner = _Scope(run, route)
+    with _record(owner):
+        if route is origin:
+            route.navigate(run, after)
+        link: dict[str, object] = {
+            "operation_id": operation,
+            "origin_branch_id": before.branch,
+            "origin_revision_id": before.tip,
+            "target_branch_id": after.branch,
+            "target_revision_id": after.tip,
+            "reason": reason,
+            "gap": route is not origin,
+        }
+        if origin is not None:
+            link["origin_trajectory_id"] = origin.uid
+        run.extension(owner, "session.navigation", link)
+
+
 def input_message(message: PromptMessageExtended | str) -> None:
     scope = _active()
     if scope is None:
@@ -495,8 +785,6 @@ def input_message(message: PromptMessageExtended | str) -> None:
     ):
         return
     with _record(scope):
-        from fast_agent.trace.mapping import user_step
-
         # Wakeups are external lifecycle events, not additional human instructions.
         if not isinstance(message, str) and is_mcp_wake_message(message):
             blocks = [
@@ -511,9 +799,7 @@ def input_message(message: PromptMessageExtended | str) -> None:
         if is_hc_message(message if isinstance(message, str) else message.first_text() or ""):
             scope.run.extension(scope, "hc.message", {})
             return
-        step = user_step(message, media=scope.run.media)
-        scope.run.event(scope.trajectory, step=step)
-        scope.trajectory.input_event_id = scope.run.last_event_id
+        scope.run.user_input(scope.trajectory, message)
 
 
 def model_request(
@@ -738,6 +1024,12 @@ def child(
             edges["parent_action_id"] = action_id
         if inherit_input and parent.trajectory.input_event_id:
             edges["parent_event_id"] = parent.trajectory.input_event_id
+        elif (
+            not action_id and isinstance(parent.trajectory, _JournalRoot) and parent.trajectory.head
+        ):
+            # Summary work starts before the replacement step and can fail.
+            # Tie the attempt to the spawning event even if it is displaced.
+            edges["parent_event_id"] = parent.trajectory.head
         run.start(trajectory, **edges)
         linked = reason == "subagent" and _canonical(
             "subagent",
@@ -976,10 +1268,13 @@ def compacted(
             "tokens_before": tokens_before,
             "extensions": {"ai.fast-agent": details},
         }
-        scope.run.event(
-            scope.trajectory,
-            step={
-                "source": "system",
-                "compaction": {k: v for k, v in info.items() if v is not None},
-            },
-        )
+        step: dict[str, object] = {
+            "source": "system",
+            "compaction": {k: v for k, v in info.items() if v is not None},
+        }
+        # The summary inference happened, whether or not the replacement
+        # survives. Only the journal's durable edit may announce replacement.
+        if isinstance(scope.trajectory, _JournalRoot):
+            scope.trajectory.replacement = _Replacement(summary_id, step)
+        else:
+            scope.run.event(scope.trajectory, step=step)

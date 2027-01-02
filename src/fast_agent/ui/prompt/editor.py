@@ -1,18 +1,14 @@
-"""External editor integration helpers (toolkit-neutral v2)."""
+"""External editor support for Live terminal sessions."""
 
 from __future__ import annotations
 
 import asyncio
 import os
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rich.text import Text
-
-from fast_agent.ui.console import rich_print
 from fast_agent.utils.commandline import split_commandline
 
 if TYPE_CHECKING:
@@ -30,10 +26,6 @@ class EditorOutcome:
     cleared: bool = False
     error: str | None = None
     editor_label: str = ""
-
-
-def _print_styled(message: str, style: str) -> None:
-    rich_print(Text(message, style=style))
 
 
 def offset_to_line_col(text: str, cursor: int) -> tuple[int, int]:
@@ -295,50 +287,6 @@ def _finalize_editor_outcome(
     )
 
 
-def edit_text_in_editor(
-    initial_text: str = "",
-    *,
-    cursor: int | None = None,
-    env: Mapping[str, str] | None = None,
-) -> EditorOutcome:
-    """Open ``$VISUAL`` / ``$EDITOR`` on a ``.md`` temp file and return a structured outcome.
-
-    Never prints to stdout/stderr so raw-TTY stream sessions and alt-screen apps
-    can render errors calmly in their own status/toast surface.
-    """
-    prepared = _prepare_editor_launch(initial_text, cursor=cursor, env=env)
-    if isinstance(prepared, EditorOutcome):
-        return prepared
-
-    proc: subprocess.Popen[bytes] | None = None
-    try:
-        proc_env = None if env is None else dict(env)
-        proc = subprocess.Popen(prepared.argv, env=proc_env)
-        if proc.wait() != 0:
-            return _aborted_editor_outcome(
-                initial_text,
-                prepared.clamped_cursor,
-                editor_label=prepared.editor_label,
-            )
-        raw_edited = Path(prepared.temp_file_path).read_text(encoding="utf-8")
-    except Exception as exc:
-        return _extract_editor_error_outcome(exc, initial_text=initial_text, launch=prepared)
-    finally:
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
-        _remove_editor_temp_file(prepared.temp_file_path)
-
-    return _finalize_editor_outcome(initial_text, raw_edited, prepared)
-
-
 async def _terminate_async_process(proc: asyncio.subprocess.Process) -> None:
     """Terminate and reap an external editor subprocess before returning control to the TUI."""
     if proc.returncode is not None:
@@ -403,24 +351,10 @@ async def edit_in_external_editor_async(
     return _finalize_editor_outcome(initial_text, raw_edited, prepared)
 
 
-def get_text_from_editor(initial_text: str = "") -> str:
-    """Open the configured external editor and return edited text (legacy wrapper).
-
-    Falls back to ``nano`` (Unix) or ``notepad`` (Windows) if neither ``$VISUAL``
-    nor ``$EDITOR`` is set. Returns ``initial_text`` if an error occurs.
-    """
-    outcome = edit_text_in_editor(initial_text)
-    if outcome.error:
-        _print_styled(outcome.error, "red")
-    return outcome.text
-
-
 __all__ = [
     "EditorOutcome",
     "build_editor_argv",
     "edit_in_external_editor_async",
-    "edit_text_in_editor",
-    "get_text_from_editor",
     "offset_to_line_byte_col",
     "offset_to_line_col",
 ]

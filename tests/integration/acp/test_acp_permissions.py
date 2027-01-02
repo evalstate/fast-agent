@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from acp.schema import TextContentBlock
+from acp.schema import AgentMessageChunk, McpServerStdio, TextContentBlock
+from acp.stdio import spawn_agent_process
 
 from fast_agent.mcp.common import create_namespaced_name
 from tests.support.acp_helpers import (
@@ -31,10 +32,11 @@ if str(TEST_DIR) not in sys.path:
     sys.path.append(str(TEST_DIR))
 
 
+from test_client import TestClient  # noqa: E402
+
 if TYPE_CHECKING:
     from acp.client.connection import ClientSideConnection
     from acp.schema import InitializeResponse, StopReason
-    from test_client import TestClient
 
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
@@ -277,3 +279,97 @@ async def test_no_permissions_flag_disables_checks(
     assert _tool_executed_successfully(client), (
         "Tool should have executed with --no-permissions flag"
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("launcher", ["serve", "fast-agent-acp"])
+@pytest.mark.parametrize("no_permissions", [False, True])
+async def test_no_home_uses_ephemeral_approvals_unless_explicitly_disabled(
+    launcher: str,
+    no_permissions: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("FAST_AGENT_HOME", raising=False)
+    monkeypatch.chdir(workspace)
+
+    # A preexisting workspace grant must not bypass a no-home permission request.
+    auths = workspace / ".fast-agent" / "auths.md"
+    auths.parent.mkdir()
+    saved_grant = (
+        "| Server | Tool | Permission |\n"
+        "|--------|------|------------|\n"
+        "| progress_test | progress_task | allow_always |\n"
+    )
+    auths.write_text(saved_grant)
+    command = (
+        ("-m", "fast_agent.cli", "serve", "--transport", "acp")
+        if launcher == "serve"
+        else ("-c", "from fast_agent.cli.commands.acp import main; main()")
+    )
+    args = (sys.executable, *command, "--model", "passthrough", "--no-home")
+    if no_permissions:
+        args += ("--no-permissions",)
+
+    client = TestClient()
+    async with spawn_agent_process(lambda _: client, *args) as (connection, _):
+        init = await connection.initialize(protocol_version=1)
+        assert not init.agent_capabilities or not init.agent_capabilities.load_session
+        response = await connection.new_session(
+            cwd=str(workspace),
+            mcp_servers=[
+                McpServerStdio(
+                    name="progress_test",
+                    command=sys.executable,
+                    args=[str(TEST_DIR.parent / "api" / "mcp_progress_server.py")],
+                    env=[],
+                )
+            ],
+        )
+        session_id = response.session_id
+
+        for status in ("auth", "authreset"):
+            client.reset()
+            await connection.prompt(
+                session_id=session_id, prompt=[TextContentBlock(text=f"/status {status}")]
+            )
+            status_text = "".join(
+                update.content.text
+                for note in client.notifications
+                if isinstance(update := note["update"], AgentMessageChunk)
+                and isinstance(update.content, TextContentBlock)
+            )
+            expected = "requests are disabled" if no_permissions else "one-time only"
+            assert expected in status_text
+
+        tool_name = create_namespaced_name("progress_test", "progress_task")
+        tool_prompt = TextContentBlock(text=f'***CALL_TOOL {tool_name} {{"steps": 1}}')
+        if no_permissions:
+            client.reset()
+            await connection.prompt(session_id=session_id, prompt=[tool_prompt])
+            assert not client.permission_options
+            assert _tool_executed_successfully(client)
+        else:
+            # Unsupported "Always", legitimate one-time approval, then ask again.
+            for option, should_execute in (
+                ("allow_always", False),
+                ("allow_once", True),
+                ("reject_once", False),
+            ):
+                client.reset()
+                client.queue_permission_selected(option)
+                await connection.prompt(session_id=session_id, prompt=[tool_prompt])
+                assert [
+                    [option.option_id for option in options]
+                    for options in client.permission_options
+                ] == [["allow_once", "reject_once"]]
+                assert _tool_executed_successfully(client) is should_execute
+
+    assert auths.read_text() == saved_grant
+    assert not list(home.rglob("auths.md"))
+    assert not (workspace / ".fast-agent" / "sessions-v9").exists()

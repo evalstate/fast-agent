@@ -4,6 +4,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 
 def test_context_import_does_not_emit_opentelemetry_deprecations() -> None:
     result = subprocess.run(
@@ -22,7 +24,29 @@ def test_context_import_does_not_emit_opentelemetry_deprecations() -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.asyncio
+async def test_missing_tracing_dependencies_leave_global_provider_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from opentelemetry import trace
+
+    from fast_agent.config import OpenTelemetrySettings, Settings
+    from fast_agent.context import configure_otel
+    from fast_agent.core.exceptions import AgentConfigError
+
+    # With [otel] installed, exercise a partial installation missing one instrumentor.
+    monkeypatch.setitem(sys.modules, "opentelemetry.instrumentation.openai", None)
+    provider = trace.get_tracer_provider()
+    with pytest.raises(AgentConfigError) as exc:
+        await configure_otel(Settings(otel=OpenTelemetrySettings(enabled=True)))
+
+    assert "fast-agent-mcp[otel]" in str(exc.value)
+    assert "otel.enabled" in str(exc.value)
+    assert trace.get_tracer_provider() is provider
+
+
 def test_configure_otel_samples_and_flushes_spans() -> None:
+    pytest.importorskip("opentelemetry.sdk", reason="requires the otel extra")
     script = textwrap.dedent(
         """
         import asyncio
@@ -95,7 +119,8 @@ def test_configure_otel_samples_and_flushes_spans() -> None:
 
 
 def test_configure_otel_instruments_installed_provider_sdks() -> None:
-    """Keep OpenAI tracing active and make the accepted Google SDK 3 gap explicit."""
+    """Both installed SDK versions must be supported by their instrumentors."""
+    pytest.importorskip("opentelemetry.sdk", reason="requires the otel extra")
     script = textwrap.dedent(
         """
         import asyncio
@@ -124,11 +149,8 @@ def test_configure_otel_instruments_installed_provider_sdks() -> None:
 
         instrumentors = (GoogleGenAiSdkInstrumentor(), OpenAIInstrumentor())
         try:
-            # SDK 3 is required for current Gemini models, but the Google
-            # instrumentor only supports SDK <3. Do not bypass its safety check.
-            google_instrumentor, openai_instrumentor = instrumentors
-            assert not google_instrumentor.is_instrumented_by_opentelemetry
-            assert openai_instrumentor.is_instrumented_by_opentelemetry
+            for instrumentor in instrumentors:
+                assert instrumentor.is_instrumented_by_opentelemetry, type(instrumentor).__name__
         finally:
             for instrumentor in instrumentors:
                 if instrumentor.is_instrumented_by_opentelemetry:
@@ -145,7 +167,7 @@ def test_configure_otel_instruments_installed_provider_sdks() -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert 'GoogleGenAiSdkInstrumentor only instruments "google-genai>=1.32.0,<3"' in result.stderr
+    assert "GoogleGenAiSdkInstrumentor only instruments" not in result.stderr
 
 
 def test_disabled_telemetry_does_not_load_sdk() -> None:
@@ -161,7 +183,8 @@ from fast_agent.config import OpenTelemetrySettings, Settings
 from fast_agent.context import configure_otel
 
 asyncio.run(configure_otel(Settings(otel=OpenTelemetrySettings(enabled=False))))
-loaded = {name for name in sys.modules if name.startswith("opentelemetry.sdk")}
+optional = ("opentelemetry.sdk", "opentelemetry.exporter", "opentelemetry.instrumentation")
+loaded = {name for name in sys.modules if name.startswith(optional)}
 assert not loaded, loaded
 """,
         ],

@@ -241,9 +241,7 @@ async def test_ctrl_p_find_file_sheet_splices_mid_sentence(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_ctrl_e_external_editor_workbench_and_stream(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_ctrl_e_external_editor_workbench_and_stream(tmp_path: Path) -> None:
     ws = _make_sample_workspace(tmp_path)
     calls: list[tuple[str, int | None]] = []
 
@@ -260,10 +258,8 @@ async def test_ctrl_e_external_editor_workbench_and_stream(
             editor_label="nvim",
         )
 
-    monkeypatch.setattr("fast_agent.ui.prompt.editor.edit_text_in_editor", _fake_editor)
-
     # --- Workbench ---
-    app = _make_workbench_app(ws)
+    app = _make_workbench_app(ws, editor_fn=_fake_editor)
     async with app.run_test(size=(100, 30)) as pilot:
         comp = app.query_one("#live-composer", LiveComposer)
         ta = comp.query_one("#composer-input", _ComposerTextArea)
@@ -510,11 +506,8 @@ async def test_queue_sheet_live_drain_does_not_delete_next_or_peer(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_leading_file_mention_submits_as_prompt_vs_hash_agent(tmp_path: Path) -> None:
-    from fast_agent.ui.live.command_io import (
-        LiveCommandIO,
-        dispatch_live_slash_command,
-        is_leading_file_mention,
-    )
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+    from fast_agent.ui.live.draft_tokens import is_leading_file_mention
 
     ws = _make_sample_workspace(tmp_path)
     agents = ["alpha", "beta"]
@@ -581,7 +574,7 @@ async def test_leading_file_mention_submits_as_prompt_vs_hash_agent(tmp_path: Pa
 
 
 def test_pure_lexical_scan_draft_tokens_and_cursor_exemption(tmp_path: Path) -> None:
-    from fast_agent.ui.live.command_io import (
+    from fast_agent.ui.live.draft_tokens import (
         format_draft_pill,
         resolve_missing_draft_file_refs,
         scan_draft_tokens,

@@ -25,18 +25,13 @@ from fast_agent.commands.renderers.skills_markdown import (
     render_skills_remove_list,
 )
 from fast_agent.config import get_settings
-from fast_agent.core.instruction_refresh import rebuild_agent_instruction
 from fast_agent.skills import SKILLS_DEFAULT
 from fast_agent.skills.command_support import (
     parse_skills_slash_options,
     skills_usage_lines,
 )
-from fast_agent.skills.operations import reload_skill_manifests
 from fast_agent.skills.registry import SkillRegistry
-from fast_agent.skills.scope import (
-    resolve_skill_directories,
-    resolve_skills_management_scope,
-)
+from fast_agent.skills.scope import resolve_skills_management_scope
 from fast_agent.utils.action_normalization import (
     is_cancel_action,
     is_help_flag,
@@ -316,19 +311,6 @@ _SKILLS_ACTION_HANDLERS: dict[str, SkillsActionHandler] = {
     "remove": handle_skills_remove,
     "update": handle_skills_update,
 }
-
-
-async def refresh_agent_skills(agent: "AgentProtocol") -> None:
-    override_dirs = resolve_skill_directories(get_settings())
-    registry, manifests = reload_skill_manifests(
-        base_dir=Path.cwd(), override_directories=override_dirs
-    )
-
-    await rebuild_agent_instruction(
-        agent,
-        skill_manifests=manifests,
-        skill_registry=registry,
-    )
 
 
 def build_tool_call_id() -> str:

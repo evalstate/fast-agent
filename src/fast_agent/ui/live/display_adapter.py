@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +18,7 @@ from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
 from fast_agent.ptc.prompt import PTC_TOOL_NAME
 from fast_agent.ptc.search import ToolSearchResult
 from fast_agent.ptc.transcript import SandboxResult
+from fast_agent.tool_activity_presentation import hosted_tool_outcome, is_provider_hosted_tool
 from fast_agent.tools.invocation_context import outer_tool_call_id
 from fast_agent.ui.console_display import ConsoleDisplay
 from fast_agent.ui.display_suppression import (
@@ -29,17 +30,14 @@ from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
 from fast_agent.ui.live.model import (
     AssistantProseItem,
     CompactionDelta,
-    ImageBlockItem,
     ToolSearchSummary,
 )
 from fast_agent.ui.live.reducer import (
     ProjectedToolResult,
-    extract_sandbox_code_arg,
     project_tool_result_for_live,
 )
 from fast_agent.ui.live.styles import (
     make_link_style,
-    render_trusted_markup_ansi16,
     resolve_glyph_set,
     resolve_style,
     sanitize_display_text,
@@ -50,11 +48,12 @@ from fast_agent.ui.mermaid_utils import (
     detect_diagram_type,
     extract_mermaid_diagrams,
 )
+from fast_agent.ui.sandbox_display import is_sandbox_call, resolve_stream_metadata, sandbox_display
 from fast_agent.ui.tool_previews import read_regular_text_file
 from fast_agent.utils.tool_names import normalize_tool_name
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator
 
     from mcp.types import CallToolResult
     from rich.console import Group
@@ -83,50 +82,9 @@ def _record_result_images(
     *,
     agent_name: str = "agent",
 ) -> None:
-    if result is None:
-        return
-    try:
-        from fast_agent.ui.terminal_images import extract_image_render_items
-
-        blocks = get_tool_result_media_preview(result) or getattr(result, "content", None)
-        if not isinstance(blocks, Sequence) or isinstance(blocks, (str, bytes)):
-            return
-        for item in extract_image_render_items(blocks):
-            art = item.artifact
-            reducer.add_image_block(
-                art.data,
-                art.mime_type,
-                label=art.label,
-                uri=art.uri,
-                metadata=item.metadata,
-                agent_name=agent_name,
-            )
-    except Exception:
-        return
-
-
-def _has_matching_user_image(
-    reducer: ActivityReducer,
-    *,
-    uri: str | None,
-    data_len: int,
-    label: str,
-) -> bool:
-    active = reducer.store.active_turn
-    if active is None:
-        return False
-    clean_uri = sanitize_display_text(uri, preserve_newlines=False) if uri else None
-    clean_label = sanitize_display_text(label, preserve_newlines=False)
-    for existing in active.items:
-        if (
-            isinstance(existing, ImageBlockItem)
-            and existing.role == "user"
-            and existing.uri == clean_uri
-            and len(existing.data) == data_len
-            and existing.label == clean_label
-        ):
-            return True
-    return False
+    preview = get_tool_result_media_preview(result) if getattr(result, "meta", None) else None
+    blocks = preview or getattr(result, "content", None)
+    _record_image_blocks(reducer, blocks, agent_name=agent_name)
 
 
 def record_message_images(
@@ -136,35 +94,26 @@ def record_message_images(
     agent_name: str = "agent",
     role: Literal["user", "assistant"] = "assistant",
 ) -> None:
-    content = getattr(message, "content", None)
-    if not isinstance(content, Sequence) or isinstance(content, (str, bytes)):
+    _record_image_blocks(
+        reducer, getattr(message, "content", None), agent_name=agent_name, role=role
+    )
+
+
+def _record_image_blocks(
+    reducer: ActivityReducer,
+    blocks: Any,
+    *,
+    agent_name: str,
+    role: Literal["user", "assistant"] = "assistant",
+) -> None:
+    if not isinstance(blocks, Sequence) or isinstance(blocks, (str, bytes)):
         return
-    try:
-        from fast_agent.ui.terminal_images import extract_image_render_items
+    from fast_agent.ui.terminal_images import extract_image_render_items
 
-        for item in extract_image_render_items(content):
-            art = item.artifact
-            if role == "user" and _has_matching_user_image(
-                reducer,
-                uri=art.uri,
-                data_len=len(art.data),
-                label=art.label,
-            ):
-                continue
-            reducer.add_image_block(
-                art.data,
-                art.mime_type,
-                label=art.label,
-                uri=art.uri,
-                metadata=item.metadata,
-                agent_name=agent_name,
-                role=role,
-            )
-    except Exception:
-        return
-
-
-_record_message_images = record_message_images
+    for item in extract_image_render_items(blocks):
+        reducer.add_image_block(
+            item.artifact, metadata=item.metadata, agent_name=agent_name, role=role
+        )
 
 
 def _extract_result_process_id(result: Any) -> str | None:
@@ -294,14 +243,17 @@ class LiveStreamingHandle:
         agent_name: str = "agent",
         model: str | None = None,
         on_assistant_response: AssistantResponseCallback | None = None,
+        tool_metadata_resolver: Callable[[str], Mapping[str, Any] | None] | None = None,
     ) -> None:
+        self._tool_metadata_resolver = tool_metadata_resolver
+        self._sandbox_metadata: dict[str, Mapping[str, object] | None] = {}
         self._store = store
         self._reducer = reducer
         self._agent_name = agent_name
         self._closed = False
         self._last_tool_use_id: str | None = None
         self._tool_names_by_id: dict[str, str] = {}
-        self._web_rows: dict[str, ToolRowItem] = {}
+        self._provider_rows: dict[str, ToolRowItem] = {}
         self._prose_ids: set[str] = set()
         self._attempt_ids: set[str] = set()
         self._on_assistant_response = on_assistant_response
@@ -329,14 +281,22 @@ class LiveStreamingHandle:
         event = getattr(chunk, "event", "delta")
         reset = bool(getattr(chunk, "reset", False))
         if event == "commit":
-            self._reducer.seal_stream_text()
-            self._attempt_ids.clear()
+            if chunk.completed_message is not None:
+                # This response won't be returned to the caller for finalization.
+                self.finalize(chunk.completed_message)
+                self._prose_ids.clear()
+                self._provider_rows.clear()
+                self._last_tool_use_id = None
+                self._tool_names_by_id.clear()
+            else:
+                self._reducer.seal_stream_text()
+                self._attempt_ids.clear()
             return
         if event == "rollback":
             self._prose_ids.difference_update(self._attempt_ids)
-            self._web_rows = {
+            self._provider_rows = {
                 key: row
-                for key, row in self._web_rows.items()
+                for key, row in self._provider_rows.items()
                 if row.item_id not in self._attempt_ids
             }
             self._last_tool_use_id = None
@@ -376,41 +336,44 @@ class LiveStreamingHandle:
 
         chunk = str(payload.get("chunk") or "")
 
-        if tool_name == PTC_TOOL_NAME:
+        if tool_name and is_sandbox_call(tool_name):
             if event_type in ("start", "delta", "replace"):
+                metadata = payload.get("tool_metadata")
+                if not isinstance(metadata, Mapping):
+                    if tool_name not in self._sandbox_metadata and self._tool_metadata_resolver:
+                        self._sandbox_metadata[tool_name] = resolve_stream_metadata(
+                            tool_name, self._tool_metadata_resolver
+                        )
+                    metadata = self._sandbox_metadata.get(tool_name)
+                if not is_sandbox_call(tool_name, metadata):
+                    return
                 cell = self._reducer.stream_sandbox_code_delta(
                     tool_use_id,
                     chunk,
                     agent_name=self._agent_name,
                     replace=(event_type == "replace"),
+                    metadata=metadata,
                 )
                 self._attempt_ids.add(cell.item_id)
             elif event_type == "stop":
                 self._reducer.set_phase("running", detail="exec_sandbox")
             return
 
-        # Hosted searches run inside generation and never reach show_tool_call.
-        if tool_use_id and tool_use_id in self._web_rows:
-            if event_type == "stop" and self._web_rows[tool_use_id].state == "running":
+        # Hosted tools run inside generation and never reach local execution.
+        if tool_use_id and tool_use_id in self._provider_rows:
+            if event_type == "stop" and self._provider_rows[tool_use_id].state == "running":
+                outcome = hosted_tool_outcome(payload)
                 self._reducer.finish_tool_call(
-                    tool_use_id,
-                    is_error=payload.get("status") == "failed",
-                    cancelled=payload.get("status") == "cancelled",
+                    tool_use_id, is_error=outcome == "failed", cancelled=outcome == "cancelled"
                 )
             return
-        if (
-            event_type == "start"
-            and tool_use_id
-            and payload.get("presentation_family") == "web_search"
-        ):
-            row = self._reducer.start_tool_call(
-                "web_search",
+        if event_type == "start" and tool_use_id and is_provider_hosted_tool(payload):
+            row = self._reducer.start_provider_tool(
+                tool_name or payload.get("presentation_family") or "tool",
                 tool_use_id=tool_use_id,
                 agent_name=self._agent_name,
-                provider_hosted=True,
             )
-            assert row is not None
-            self._web_rows[tool_use_id] = row
+            self._provider_rows[tool_use_id] = row
             self._attempt_ids.add(row.item_id)
             return
 
@@ -425,14 +388,14 @@ class LiveStreamingHandle:
         self._attempt_ids.clear()
         self._reducer.seal_reasoning()
         if not isinstance(message, str) and display_tools_enabled():
-            self._reducer.record_web_tools(
-                message, agent_name=self._agent_name, streamed=self._web_rows
+            self._reducer.record_provider_tools(
+                message, agent_name=self._agent_name, streamed=self._provider_rows
             )
         else:
-            for row in self._web_rows.values():
+            for row in self._provider_rows.values():
                 if row.state == "running":
                     self._reducer.finish_tool_call(row.tool_use_id)
-        _record_message_images(self._reducer, message, agent_name=self._agent_name)
+        record_message_images(self._reducer, message, agent_name=self._agent_name)
         text = _extract_message_text(message) or None
         acknowledge = self._on_assistant_response
         if acknowledge is not None and (text is None or not self._reconcile_split_prose(text)):
@@ -474,7 +437,7 @@ class LiveStreamingHandle:
         if self._closed:
             return
         self._closed = True
-        for row in self._web_rows.values():
+        for row in self._provider_rows.values():
             if row.state == "running":
                 self._reducer.finish_tool_call(row.tool_use_id, cancelled=True)
         self._reducer.seal_reasoning()
@@ -663,12 +626,13 @@ class LiveDisplay(ConsoleDisplay):
         tool_metadata_resolver: Callable[[str], Mapping[str, Any] | None] | None = None,
         context_baseline: StreamContextBaseline | None = None,
     ) -> Generator[StreamingHandle]:
-        _ = (show_hook_indicator, tool_metadata_resolver, context_baseline)
+        _ = (show_hook_indicator, context_baseline)
         handle = LiveStreamingHandle(
             self.store,
             self.reducer,
             agent_name=name or self.store.world.agent_name,
             model=model,
+            tool_metadata_resolver=tool_metadata_resolver,
             on_assistant_response=self._on_assistant_response,
         )
         try:
@@ -690,9 +654,11 @@ class LiveDisplay(ConsoleDisplay):
     ) -> None:
         _ = request_count
         agent = request.name or self.store.world.agent_name
-        if request.tool_name == PTC_TOOL_NAME:
-            code = extract_sandbox_code_arg(request.tool_args)
-            self.reducer.start_sandbox_cell(request.tool_call_id, code=code, agent_name=agent)
+        if is_sandbox_call(request.tool_name, request.metadata):
+            display = sandbox_display(request.tool_args, request.metadata)
+            self.reducer.start_sandbox_cell(
+                request.tool_call_id, display.code, literal_rows=display.rows, agent_name=agent
+            )
             return
 
         if request.source_label == "PTC":
@@ -740,7 +706,9 @@ class LiveDisplay(ConsoleDisplay):
         )
         if not display_tools_enabled():
             return
-        if tool_name == PTC_TOOL_NAME:
+        if tool_name == PTC_TOOL_NAME or (
+            is_sandbox_call(tool_name) and self.reducer._active_sandbox_cell(tool_call_id)
+        ):
             proj = project_tool_result_for_live(result)
             meta = getattr(result, "meta", None)
             ptc_calls = meta.get(FAST_AGENT_PTC_CALLS) if isinstance(meta, dict) else None
@@ -928,30 +896,10 @@ class LiveDisplay(ConsoleDisplay):
                 agent_name=target_agent,
                 attachments=attachments,
             )
-        if image_previews:
-            for preview in image_previews:
-                art = getattr(preview, "artifact", None)
-                if art is None or not getattr(art, "data", None):
-                    continue
-                art_uri = getattr(art, "uri", None)
-                art_label = getattr(art, "label", "") or ""
-                if _has_matching_user_image(
-                    self.reducer,
-                    uri=art_uri,
-                    data_len=len(art.data),
-                    label=art_label,
-                ):
-                    continue
-                metadata = getattr(preview, "metadata", ()) or ()
-                self.reducer.add_image_block(
-                    art.data,
-                    getattr(art, "mime_type", "image/png") or "image/png",
-                    label=art_label,
-                    uri=art_uri,
-                    metadata=metadata,
-                    agent_name=target_agent,
-                    role="user",
-                )
+        for preview in image_previews or ():
+            self.reducer.add_image_block(
+                preview.artifact, metadata=preview.metadata, agent_name=target_agent, role="user"
+            )
 
     async def show_assistant_message(
         self,
@@ -1013,17 +961,14 @@ class LiveDisplay(ConsoleDisplay):
                     and clean_chip not in web_chips
                 ):
                     web_chips.append(clean_chip)
-            try:
-                from fast_agent.types import PromptMessageExtended as _PME
-                from fast_agent.ui.citation_display import web_tool_badges
+            from fast_agent.types import PromptMessageExtended as _PME
+            from fast_agent.ui.citation_display import web_tool_badges
 
-                if isinstance(message_text, _PME):
-                    self.reducer.record_web_tools(message_text, agent_name=target_agent)
-                    for badge in web_tool_badges(message_text):
-                        if badge not in web_chips:
-                            web_chips.append(badge)
-            except Exception:
-                pass
+            if isinstance(message_text, _PME):
+                self.reducer.record_provider_tools(message_text, agent_name=target_agent)
+                for badge in web_tool_badges(message_text):
+                    if badge not in web_chips:
+                        web_chips.append(badge)
         if text:
             item = self.reducer.finalize_prose(
                 text,
@@ -1034,7 +979,7 @@ class LiveDisplay(ConsoleDisplay):
             )
             if item is not None and self._on_assistant_response is not None:
                 self._on_assistant_response(message_text)
-        _record_message_images(
+        record_message_images(
             self.reducer,
             message_text,
             agent_name=target_agent,
@@ -1278,29 +1223,12 @@ class LiveDisplay(ConsoleDisplay):
             if art is None:
                 continue
             self.reducer.add_image_block(
-                art.data,
-                art.mime_type,
-                label=art.label,
-                uri=art.uri,
-                caption=img.label or art.label,
-                width=art.width,
-                height=art.height,
-                agent_name=self.store.world.agent_name,
+                art, caption=img.label or art.label, agent_name=self.store.world.agent_name
             )
 
     def show_plugin_post_user_turn(self, line: str) -> None:
         """Render trusted Rich-markup or text output returned by a post-user-turn plugin."""
-        if not line or not line.strip():
-            return
-        styled = render_trusted_markup_ansi16(line)
-        if not styled.plain.strip():
-            return
-        # Prefer the dedicated post-turn item (chrome under the receipt, not assistant prose).
-        add_post_turn = getattr(self.reducer, "add_plugin_post_turn", None)
-        if callable(add_post_turn):
-            add_post_turn(line)
-            return
-        self.reducer.add_rich_block(styled, agent_name=self.store.world.agent_name)
+        self.reducer.add_plugin_post_turn(line, agent_name=self.store.world.agent_name)
 
     async def show_prompt_loaded(
         self,
@@ -1323,9 +1251,6 @@ class LiveDisplay(ConsoleDisplay):
     def show_app_integration_summary(self, *args: Any, **kwargs: Any) -> None:
         return None
 
-    def show_history_tool_result(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
     def show_parallel_results(self, parallel_agent: Any) -> None:
         if not display_chat_enabled() or parallel_agent is None:
             return
@@ -1339,7 +1264,7 @@ class LiveDisplay(ConsoleDisplay):
                     self.reducer.finalize_prose(
                         f"**@{cname}**\n\n{text}", agent_name=cname, streamed_prose_ids=set()
                     )
-                _record_message_images(self.reducer, last_msg, agent_name=cname)
+                record_message_images(self.reducer, last_msg, agent_name=cname)
 
 
 def _format_process_wait_detail(pid: str, cmd: str) -> str:

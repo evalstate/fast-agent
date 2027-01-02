@@ -13,7 +13,6 @@ import typer
 from mcp_types import ImageContent, TextContent
 from PIL import Image
 
-from fast_agent.cli.constants import normalize_convenience_flag_args
 from fast_agent.cli.runtime.request_builders import validate_image_gen_conflicts
 from fast_agent.config import ImageGenSettings, Settings
 from fast_agent.core.agent_card_loader import load_agent_cards
@@ -167,6 +166,41 @@ def test_tool_schemas_are_provider_tailored_and_marked_builtin(
         t.name: t for t in build_image_gen_tools(resolve_image_gen_model("xai.grok-imagine-image"))
     }
     assert "quality" not in xai_v1_tools[GENERATE_IMAGE_TOOL_NAME].input_schema["properties"]
+
+
+@pytest.mark.asyncio
+async def test_acp_image_failure_does_not_echo_provider_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from fast_agent.llm.provider.error_utils import protect_provider_error_details
+
+    marker = "private-upstream-detail"
+    _patch_mock_transport(
+        monkeypatch, lambda _: httpx.Response(401, json={"error": {"message": marker}})
+    )
+    monkeypatch.setattr(
+        image_gen, "_resolve_backend_endpoint", lambda *_: ("https://unused.invalid", {})
+    )
+    logger = Mock()
+    monkeypatch.setattr(image_gen, "logger", logger)
+    settings = Settings()
+    model = resolve_image_gen_model("openai.gpt-image-2.6-flare", settings=settings)
+    runtime = ImageGenRuntime(model, settings=settings, working_dir=tmp_path)
+    handler = AsyncMock()
+    handler.on_tool_start.return_value = "card"
+    token = protect_provider_error_details.set(True)
+    try:
+        result = await runtime.call_tool(
+            GENERATE_IMAGE_TOOL_NAME, {"prompt": "test"}, tool_handler=handler
+        )
+    finally:
+        protect_provider_error_details.reset(token)
+    assert result.is_error and "HTTP 401" in str(result.content)
+    handler.on_tool_complete.assert_awaited_once()
+    assert "HTTP 401" in str(handler.on_tool_complete.await_args)
+    assert marker not in str((result, handler.mock_calls, logger.mock_calls))
 
 
 @pytest.mark.asyncio
@@ -328,15 +362,7 @@ async def test_svg_inline_and_validation_errors(
     assert "JPEG" in err_res.content[0].text
 
 
-def test_cli_flag_normalization_conflicts_and_agent_card(tmp_path: Path) -> None:
-    args = ["--model", "sonnet", "--image-gen=xai.grok-imagine-image-2.0"]
-    normalize_convenience_flag_args(args)
-    assert args == ["--model", "sonnet", "--image-gen-model", "xai.grok-imagine-image-2.0"]
-
-    args_empty = ["--image-gen="]
-    normalize_convenience_flag_args(args_empty)
-    assert args_empty == ["--image-gen"]
-
+def test_image_gen_conflicts_and_agent_card(tmp_path: Path) -> None:
     with pytest.raises(
         typer.BadParameter, match="Cannot combine --image-gen-model with --no-image-gen"
     ):
@@ -626,7 +652,9 @@ def test_copilot_fallback_chain_and_startup_banner(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fast_agent.llm.provider_key_manager import ProviderKeyManager
-    from fast_agent.ui.prompt import input_startup
+    from fast_agent.ui.live.model import SessionActivityStore
+    from fast_agent.ui.live.reducer import ActivityReducer
+    from fast_agent.ui.live.runner import _add_agent_startup_notices
 
     # Copilot main model falls back automatically: codexresponses -> openai -> xai
     for available, expected_backend, expected_model in [
@@ -648,32 +676,15 @@ def test_copilot_fallback_chain_and_startup_banner(
         assert resolved.backend == expected_backend
         assert resolved.model == expected_model
 
-    # Startup banner shows image generation status + resolved model spec
-    printed: list[str] = []
-    monkeypatch.setattr(
-        input_startup, "rich_print", lambda msg="", *_a, **_kw: printed.append(str(msg))
-    )
+    from types import SimpleNamespace
 
-    class _AgentWithImageGen:
-        image_gen_model = "codexresponses.gpt-image-2.6-flare"
-
-    class _AgentWithoutImageGen:
-        image_gen_model = None
-
-    class _Provider:
-        def __init__(self, agents: dict[str, Any]) -> None:
-            self._agents = agents
-
-        def _agent(self, name: str) -> Any:
-            return self._agents[name]
-
-    provider = cast("Any", _Provider({"on": _AgentWithImageGen(), "off": _AgentWithoutImageGen()}))
-    input_startup.show_image_gen_startup(agent_name="on", agent_provider=provider)
-    input_startup.show_image_gen_startup(agent_name="off", agent_provider=provider)
-
-    assert len(printed) == 1
-    assert "Image generation enabled" in printed[0]
-    assert "codexresponses.gpt-image-2.6-flare" in printed[0]
+    store = SessionActivityStore()
+    reducer = ActivityReducer(store)
+    agent = SimpleNamespace(image_gen_model="codexresponses.gpt-image-2.6-flare")
+    _add_agent_startup_notices(reducer, agent, active=True)
+    _add_agent_startup_notices(reducer, SimpleNamespace(image_gen_model=None), active=True)
+    assert len(store.pre_turn_notices) == 1
+    assert agent.image_gen_model in store.pre_turn_notices[0].message
 
 
 def test_resolve_google_nano_banana_specs_and_fallbacks(

@@ -43,8 +43,8 @@ from fast_agent.constants import (
     ANTHROPIC_THINKING_BLOCKS,
 )
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.history.tool_activities import is_server_tool_trace_payload
 from fast_agent.interfaces import ModelDumpable
-from fast_agent.llm.provider.anthropic.web_tools import is_server_tool_trace_payload
 from fast_agent.llm.provider.converter_media import record_converter_media
 from fast_agent.mcp.helpers.content_helpers import (
     canonicalize_tool_result_content_for_llm,

@@ -42,7 +42,8 @@ from fast_agent.ui.live.sheet_host import (
     apply_single_line_edit_key,
     step_list_cursor,
 )
-from fast_agent.ui.model_picker_common import ModelCapabilities
+from fast_agent.ui.live.styles import sanitize_display_text
+from fast_agent.ui.model_picker_common import NO_HOME_SAVE_MESSAGE, ModelCapabilities
 from fast_agent.ui.sheet_hints import action_hint, enter_hint, esc_hint, list_hints
 from fast_agent.ui.sheet_primitives import SheetFrame, SheetRow
 
@@ -250,8 +251,11 @@ class ModelConnection:
         self,
         *,
         initial_url: str = "",
+        home: Path | None = None,
+        no_home: bool = False,
         config_payload: dict[str, object] | None = None,
         insert: bool = False,
+        reference: str | None = None,
         on_saved: Callable[[LoadedModelOverlay, str], None] | None = None,
         config_path: Path | None = None,
         start_path: Path | None = None,
@@ -264,13 +268,19 @@ class ModelConnection:
         }
         self._auth: _Auth = "none"
         self._focus: _Field = "url"
-        self._insert = insert
+        self._home = home
+        self._no_home = no_home
+        self._save_first = insert or bool(reference)
+        self._reference = reference
         self._config_path = config_path
         self._start_path = start_path
         self._config_payload = config_payload or {}
         self._servers: tuple[LocalServer, ...] = ()
         self._server_cursor = 0
         self._catalog: ModelUrlDiscoveryCatalog | None = None
+        self._search_text: dict[ModelUrlModelListing, str] = {}
+        self._filter = _Draft()
+        self._tune_chord = False
         self._models: tuple[ModelUrlModelListing, ...] = ()
         self._routes: dict[str, _Route] = {}
         self._cursor = 0
@@ -322,6 +332,10 @@ class ModelConnection:
         if self._child is not None:
             return self._handle_child(event)
         key = event.name if isinstance(event, KeyEvent) else ""
+        if key in ("escape", "ctrl_u") and self._filter.value and not self._pending:
+            self._filter.set("")
+            self._refilter()
+            return SheetStep()
         if key == "escape" and self._servers and not self._pending:
             if self._catalog is not None:
                 self._release_routes()
@@ -406,6 +420,31 @@ class ModelConnection:
             min_rows=8,
         )
 
+    def _save_block_reason(self) -> str:
+        if self._no_home:
+            return NO_HOME_SAVE_MESSAGE
+        return _RECONFIGURE if self._auth == "bearer" else ""
+
+    def _model_action(self, *, saved: bool) -> tuple[str | None, str]:
+        """Describe what Enter does for this model in the calling picker."""
+        if self._auth == "bearer":
+            if self._save_first:
+                return None, "Bearer tokens cannot be saved. " + _RECONFIGURE
+            return "use model", "Session only · not resumable. Bearer tokens cannot be saved."
+        if self._no_home:
+            return "use model", "This session only. Saving is disabled with --no-home."
+        if self._reference:
+            if saved:
+                return "assign", f"Model saved. Press Enter to assign it to {self._reference}."
+            return "save first", f"Save this model before assigning it to {self._reference}."
+        if self._save_first:
+            if saved:
+                return "insert name", "Model saved. Press Enter to insert its name."
+            return "save first", "Save this model before inserting its name into your draft."
+        if saved:
+            return "use model", "Model saved. Press Enter to use it."
+        return "use model", "This session only. Save the model to use it after restarting."
+
     def _models_frame(self, catalog: ModelUrlDiscoveryCatalog) -> SheetFrame:
         rows = []
         for listing in self._models:
@@ -429,7 +468,7 @@ class ModelConnection:
                 meta = f"{listing.status} · {meta}" if meta else listing.status
             rows.append(
                 SheetRow(
-                    key=str(len(rows)),
+                    key=listing.model_id,
                     label=listing.model_id,
                     meta=saved or meta,
                     badge="saved" if saved else "temporary",
@@ -437,36 +476,33 @@ class ModelConnection:
             )
         route = self._selected_route()
         saved = route.saved_spec if route else None
-        bearer = self._auth == "bearer"
-        actions = [action_hint("f3", "tune"), action_hint("ctrl+r", "reconnect")]
-        if not bearer and not saved:
-            actions.insert(1, action_hint("ctrl+s", "save as…"))
-        enter = "use model"
-        if self._insert:
-            enter = "insert name" if saved else "save first"
-        status = self._status
-        if not status and bearer:
-            status = (
-                "Session only · not resumable. " + _RECONFIGURE
-                if self._insert
-                else ("Session only · not resumable. Bearer tokens cannot be saved.")
-            )
-        elif not status and not saved:
-            status = "This session only. Save the model to use it after restarting."
+        enter, guidance = self._model_action(saved=saved is not None) if rows else (None, "")
+        actions = []
+        if rows:
+            actions.append(action_hint("f3", "tune"))
+            if not saved and not self._save_block_reason():
+                actions.append(action_hint("ctrl+s", "save as…"))
+        actions.append(action_hint("ctrl+r", "reconnect"))
         return SheetFrame(
             title="Discovered models",
             summary=f"{catalog.endpoints.request_base_url} · {catalog.server_kind} · "
             f"{_AUTH_LABELS[self._auth]} · cost unknown",
             rows=tuple(rows),
-            cursor=self._cursor,
+            cursor=self._cursor if rows else -1,
+            query=self._filter.value,
+            query_caret=self._filter.caret,
+            query_placeholder="type to search…",
+            empty_message="No matching models.",
             hints=(esc_hint("back"),)
             if self._pending
             else list_hints(
                 enter=enter,
                 actions=actions,
+                has_query=bool(self._filter.value),
                 in_subview=True,
+                move=len(rows) > 1,
             ),
-            status=status,
+            status=self._status or guidance,
             status_kind=self._status_kind,
             echo=(saved or route.spec) if route is not None else None,
             echo_label="Spec",
@@ -498,28 +534,36 @@ class ModelConnection:
                 self._drafts["bearer"].set("")
                 self._set_status()
             return SheetStep()
-        draft = self._drafts[self._focus]
+        self._edit_draft(self._drafts[self._focus], event, key, field=self._focus)
+        return SheetStep()
+
+    def _edit_draft(
+        self, draft: _Draft, event: InputEvent, key: str, *, field: _Field | None = None
+    ) -> bool:
+        """Edit a connection field or the discovered-model filter."""
+        if key == "space":
+            event = TextEvent(" ")
         if isinstance(event, (TextEvent, PasteEvent)):
             chunk = event.text
             if isinstance(event, PasteEvent):
-                chunk = _url_input(chunk) if self._focus == "url" else chunk.strip()
-            if chunk and (
-                not chunk.isprintable() or len(draft.value) + len(chunk) > _LIMITS[self._focus]
-            ):
+                if field is None:
+                    chunk = sanitize_display_text(chunk, preserve_newlines=False)
+                chunk = _url_input(chunk) if field == "url" else chunk.strip()
+            limit = _LIMITS[field] if field else 2048
+            if chunk and (not chunk.isprintable() or len(draft.value) + len(chunk) > limit):
                 self._set_error("Use a single line within the field length limit.")
             elif chunk:
                 draft.value = draft.value[: draft.caret] + chunk + draft.value[draft.caret :]
                 draft.caret += len(chunk)
                 self._set_status()
-        elif key == "space":
-            return self._handle_form(TextEvent(" "), "")
         else:
             edited = apply_single_line_edit_key(draft.value, draft.caret, key)
-            if edited is not None:
-                draft.value, draft.caret, mutated = edited
-                if mutated:
-                    self._set_status()
-        return SheetStep()
+            if edited is None:
+                return False
+            draft.value, draft.caret, mutated = edited
+            if mutated:
+                self._set_status()
+        return True
 
     def _find_local(self) -> SheetStep[str | None]:
         self._servers = ()
@@ -643,19 +687,32 @@ class ModelConnection:
         return self._effect(discover)
 
     def _show_catalog(self, catalog: ModelUrlDiscoveryCatalog) -> None:
-        models = tuple(
-            listing
+        token = catalog.auth.token
+        self._search_text = {
+            listing: " ".join(
+                (listing.model_id, *(a for a in listing.aliases if _safe_identifier(a, token)))
+            ).casefold()
             for listing in catalog.models
-            if _safe_identifier(listing.model_id, catalog.auth.token)
-        )
-        if not models:
+            if _safe_identifier(listing.model_id, token)
+        }
+        if not self._search_text:
             self._servers = ()
             self._set_error("The endpoint returned no displayable model IDs.")
             return
         self._catalog = catalog
-        self._models = models
-        self._cursor = 0
+        self._refilter()
         self._drafts["bearer"].set("")
+
+    def _refilter(self) -> None:
+        selected = self._models[self._cursor] if self._models else None
+        terms = self._filter.value.casefold().split()
+        self._models = tuple(
+            model
+            for model, text in self._search_text.items()
+            if all(term in text for term in terms)
+        )
+        self._cursor = self._models.index(selected) if selected and selected in self._models else 0
+        self._tune_chord = False
         self._set_status()
 
     def _effect(self, action: Callable[[], Awaitable[None]]) -> SheetStep[str | None]:
@@ -674,6 +731,8 @@ class ModelConnection:
         return SheetStep(effect=run)
 
     def _selected_route(self) -> _Route | None:
+        if not self._models:
+            return None
         return self._routes.get(self._models[self._cursor].model_id)
 
     def _handle_models(self, event: InputEvent, key: str) -> SheetStep[str | None]:
@@ -681,6 +740,25 @@ class ModelConnection:
             self._servers = ()
             self._release_routes()
             self._set_status()
+            return SheetStep()
+        if self._tune_chord:
+            self._tune_chord = False
+            self._set_status()
+            if not isinstance(event, TextEvent) or event.text != "3":
+                return SheetStep()
+            event, key = KeyEvent("f3"), "f3"
+        if key == "ctrl_x" and self._models:
+            self._tune_chord = True
+            self._set_status("^x 3 tune")
+            return SheetStep()
+        before = self._filter.value
+        if (before or not isinstance(event, KeyEvent) or key == "space") and self._edit_draft(
+            self._filter, event, key
+        ):
+            if self._filter.value != before:
+                self._refilter()
+            return SheetStep()
+        if not self._models:
             return SheetStep()
         if isinstance(event, KeyEvent):
             cursor = step_list_cursor(
@@ -698,10 +776,10 @@ class ModelConnection:
         action: _RouteAction
         if key == "f3":
             action = "tune"
-        elif key == "ctrl_s" or self._insert:
+        elif key == "ctrl_s" or self._save_first:
             action = "save"
-            if self._auth == "bearer":
-                self._set_error(_RECONFIGURE)
+            if reason := self._save_block_reason():
+                self._set_error(reason)
                 return SheetStep()
         else:
             action = "select"
@@ -754,9 +832,10 @@ class ModelConnection:
             self._child = ModelTuning(
                 proxy_spec + route.query,
                 _route_capabilities(route),
+                config_payload=self._config_payload,
                 allow_profile=True,
                 inherited_profile=route.overlay.manifest.profile,
-                allow_save=self._auth != "bearer",
+                allow_save=not self._save_block_reason(),
             )
             self._child_action = "tune"
         else:
@@ -764,6 +843,7 @@ class ModelConnection:
 
             self._child = ModelOverlaySave(
                 route.spec,
+                home=self._home,
                 overlay=route.overlay,
                 on_saved=self._on_saved,
                 start_path=self._start_path,
@@ -792,7 +872,7 @@ class ModelConnection:
             if self._child_action == "save":
                 route.saved_spec = step.result
                 self._servers = ()  # Esc returns directly to the newly saved alias.
-                self._set_status("Model saved. Press Enter to use it.")
+                self._set_status()
             else:
                 _, separator, query = step.result.partition("?")
                 next_query = separator + query
@@ -812,6 +892,9 @@ class ModelConnection:
     def _release_routes(self) -> None:
         self._drafts["bearer"].set("")
         self._catalog = None
+        self._search_text.clear()
+        self._filter.set("")
+        self._tune_chord = False
         self._models = ()
         self._routes.clear()
         self._cursor = 0

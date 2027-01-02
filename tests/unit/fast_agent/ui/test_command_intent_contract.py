@@ -443,3 +443,25 @@ def test_parse_hash_agent_command_ignores_leading_whitespace() -> None:
         message="please check this",
         quiet=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("shortcut_input", "canonical_input"),
+    [
+        pytest.param("/rename Sprint Notes", "/session title Sprint Notes", id="rename-multi-word"),
+        pytest.param('/rename "Sprint Notes"', '/session title "Sprint Notes"', id="rename-quoted"),
+        pytest.param("/rename", "/session title", id="rename-empty"),
+        pytest.param("/rename   ", "/session title   ", id="rename-whitespace"),
+        pytest.param("/resume", "/session resume", id="resume-empty"),
+        pytest.param("/resume   ", "/session resume   ", id="resume-whitespace"),
+        pytest.param("/resume 1", "/session resume 1", id="resume-index"),
+        pytest.param("/resume sess-123", "/session resume sess-123", id="resume-session-id"),
+        pytest.param('/resume "sess 123"', '/session resume "sess 123"', id="resume-quoted-id"),
+        pytest.param("/resume sess 123", "/session resume sess 123", id="resume-multi-token-id"),
+    ],
+)
+def test_session_shortcut_matches_canonical_session_command(
+    shortcut_input: str,
+    canonical_input: str,
+) -> None:
+    assert parse_special_input(shortcut_input) == parse_special_input(canonical_input)

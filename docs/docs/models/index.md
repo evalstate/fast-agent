@@ -7,20 +7,38 @@ social:
   alt: fast-agent social card — Getting Started with Models
 ---
 
+# Models and providers
+
 ## Selecting a model
 
-`fast-agent go` opens the picker if you haven't set a model. To choose a
-different one, run `fast-agent go --model`. Already in a chat? Press
-**Ctrl+x** then **m** to switch, or **Ctrl+x** then **i** to insert a name
-without switching.
+Run `fast-agent go --model` to choose a model. Type part of its name, such
+as `sol`, use **↑** and **↓** to highlight a result and press **Enter** to
+start. `fast-agent go` opens the same picker if you haven't set a model.
 
-Type `sol` to filter, use **↑** and **↓** to highlight a model and **Enter**
-to start. **Tab** keeps the filter as you move between **Ready**, **My Models**
-and **Not ready**.
+| I want to… | Start here |
+| --- | --- |
+| Set up a provider | From **Ready**, press **Tab** twice for [**Not ready**](#choose-an-access-method). Pick a sign-in option or check which key to set. |
+| Change models in a chat | **Ctrl+x** then **m**, or [`/model switch`](#interactive-model-commands). Choosing a model starts a fresh conversation. |
+| Put a name in a draft | **Ctrl+x** then **i** [inserts the model](../ref/terminal.md#mention-a-model-without-switching-chats) and keeps the current chat. |
+| Reuse your settings | **F3** to [tune a model](#customise-and-save-a-model), then **Ctrl+S** to save a copy. |
+| Use a local endpoint | [My Models](#connect-to-llamacpp-or-vllm) lists saved models and local servers. |
+| Choose what `$system.fast` means | [`fast-agent model setup`](#set-a-model-reference) assigns a model to a name used by your agents. |
 
-Check the label before choosing. **Plan** uses your subscription.
-**$ Metered · API key** bills your API account, even if you're signed in to
-both. **Ready** checks local configuration, not your remaining quota.
+### Choose an access method
+
+**Ready** lists models you can try with your current configuration. Check the
+access label before you start. **Plan** uses your subscription. **$ Metered · API key**
+bills your API account, even if you're signed in to both. Ready
+doesn't check your remaining quota.
+
+Press **Tab** once for **My Models**, again for **Not ready** to see sign-in
+and setup options. The filter follows you. To include older catalog entries, use
+**Alt+A** or **Ctrl+L** to search the full catalog.
+
+If you only see `passthrough` and `playback`, those are local test models.
+For a first chat, go to [My Models](#connect-to-llamacpp-or-vllm) for a
+running server or **Not ready** for provider setup. Choose an access
+method below. [See all picker shortcuts](#model-picker-and-defaults).
 
 === "API key"
 
@@ -59,8 +77,10 @@ For a local server, go straight to [My Models](#connect-to-llamacpp-or-vllm).
 
 ### Customise and save a model
 
-Press **F3** on a model to tune it. **Enter** applies the settings for this
-session. **Ctrl+S** saves a new copy without changing the original.
+Press **F3** on a model to tune it. **Enter** returns to the picker with
+the new settings on the highlighted model. Check the preview, then press
+**Enter** again to use it. To keep the settings for later, press **Ctrl+S**
+to save a copy.
 
 Watch how to turn `sol` into `sol-focus`. The replay uses placeholder credentials
 and doesn't send a prompt.
@@ -103,6 +123,8 @@ Cast asset:
 
 Next time, choose **My Models → Saved** or run `fast-agent go --model sol-focus`.
 The [model overlay](model_overlays.md) defaults to `.fast-agent/model-overlays/sol-focus.yaml`.
+A custom fast-agent home changes that location. With `--no-home`, you can
+still tune a model for this session. Saving a copy needs a home.
 
 ### Connect to llama.cpp or vLLM
 
@@ -121,19 +143,25 @@ For another address, press **+** or paste the URL into the picker.
 
 Leave **Authentication** on **None** for an open server. For a protected server,
 use HTTPS even on localhost. Press **Tab**, then **←** or **→** to choose
-**Environment variable** (enter the variable name, not its value) or **Session
-bearer** (a temporary token you can't save). Press **Enter** to connect.
+**Environment variable** or **Session bearer**. Press **Tab** again to enter
+the variable name or a temporary session token. A bearer token lasts only
+for the session. Press **Enter** to connect.
+
+In **Discovered models**, type to filter by name or alias. Press **F3** or
+**Ctrl+x** then **3** to tune the highlighted model.
 
 ![Discovered models lists Gemma 4 with a 16,384-token window on llama.cpp](../assets/models/picker/05-discovered-models.png)
 
 Press **Enter** to use the selected model for this session, or **Ctrl+S** to save it as
-`gemma-local`. After saving, press **Esc** to see it under **Saved**.
+`gemma-local`. After saving, press **Esc** to clear any filter, then **Esc** on the unfiltered list to see it under **Saved**.
 
 ![My Models with gemma-local selected under Saved](../assets/models/picker/03-my-models.png)
 
 With the server running, use `fast-agent go --model gemma-local` to reconnect.
-For [llama.cpp](providers/llamacpp.md), `fast-agent local` starts the active
-model without opening the picker.
+For [llama.cpp](providers/llamacpp.md), `fast-agent local` uses the only
+available model or the only loaded model. If several are available and
+there's no single loaded model, it asks you to choose. Run
+`fast-agent local --model` to open the picker directly.
 
 ### Model picker and defaults
 
@@ -141,19 +169,29 @@ An AgentCard, `--model`, `default_model` or `FAST_AGENT_MODEL` can select a
 model at startup. `fast-agent go --resume` restores the session's own model.
 **Ready** lists recent choices first.
 
-| To… | In the fullscreen picker |
-| --- | --- |
-| Use a name exactly as with `--model` | **Ctrl+G**; **Esc** restores the filter |
-| Find local servers | Open **My Models**. **Ctrl+R** refreshes the list. |
-| Inspect the selected model | **F2** |
-| Change reasoning effort | **F6** or **Shift+F6** |
-| Toggle long context, where supported | **Alt+C**. A larger window can increase cost. |
-| Change tabs while filtering | **Tab** or **F4**. **←** and **→** move the text cursor. |
-| Resume at startup | **Ctrl+R** on unfiltered **Ready** for the last session, or **Ctrl+O** for the session list |
+In fullscreen, scrollback and `model setup`, letters always search in the
+filter, including the first `q` in `qwen` and `c` in `codex`.
 
-In scrollback mode (`--live-mode scrollback`) and the classic interface
-(`--tui`), the startup picker opens inline. **Tab** switches between providers
-and models, **Enter** selects, and **q** cancels.
+| Action | In the model picker |
+| --- | --- |
+| Edit the search | Type or paste. **←** and **→** move the caret. **Ctrl+U** clears text to its left. **Esc** clears the filter. |
+| Browse tabs | **Tab** or **Shift+Tab**. **Tab** accepts a suggested provider spelling first. **F4** also moves forward. |
+| Toggle curated and full catalog | **Alt+A** or **Ctrl+L** keeps the search. |
+| Use a name exactly as with `--model` | **Ctrl+G** opens exact entry. **Esc** restores the filter. |
+| Inspect or tune the highlighted model | **F2** for details, **F3** to tune. Use **Ctrl+x** then **2** or **3** without function keys. |
+| Change reasoning effort | **F6** or **Ctrl+x** then **6**. **Shift+F6** cycles backwards. |
+| Toggle long context, where supported | **Alt+C**. A larger window can increase cost. |
+| Find local servers | **Ctrl+R** on **My Models** refreshes discovery. **+** opens the connection form. |
+| Back out | **Esc** closes a detail screen or clears the filter. Press **Esc** with an empty filter to cancel. |
+
+**At startup**, press **Ctrl+O** to search saved sessions by title, model or
+session ID. On **Ready** with an empty filter, **Ctrl+R** resumes the last
+session if one is available. These shortcuts are unavailable in `model setup`
+or when starting with `--no-home` or `--base-url`.
+
+Once you're [in a chat](../guides/tui.md), **Ctrl+O** switches between
+fullscreen and scrollback on POSIX terminals. **F3** changes how much
+detail you see in the transcript.
 
 #### Local discovery
 
@@ -173,6 +211,42 @@ and models, **Enter** selects, and **q** cancels.
 
 Run `fast-agent model presets` to list the built-in names. To skip the picker,
 pass a name directly, for example `fast-agent go --model codexplan`.
+
+### Set a model reference
+
+A [reference](../ref/config_file.md#namespaced-model-references) lets several
+agents use one name such as `$system.fast`. Run `fast-agent model setup` and
+type a reference, model or agent name to filter the list. Press **Enter** on a
+reference to choose its model. Select **Done** when you're finished.
+
+To remove an assignment, highlight it and press **Delete**. Check the reference
+name and destination, then press **Enter** to confirm or **Esc** to go back.
+Typing `x` searches, and **Backspace** edits the filter. Neither removes a
+reference.
+
+![Model references shows required and recommended names, with an explanation of the selected name](../assets/models/picker/10-references.png)
+
+To go straight to one name, quote it in the shell so the shell leaves the
+`$` intact. Preview first, then save to the active fast-agent home.
+
+```bash
+fast-agent model setup '$system.fast' --dry-run
+fast-agent model setup '$system.fast'
+fast-agent go --model '$system.fast'
+```
+
+Use `--target project` to write to the project config. If your project sets a
+custom `home:`, use this target for ordinary launches. To use the reference
+from a separate home, select it explicitly, for example
+`fast-agent --home .special go --model '$system.fast'`.
+
+A preview keeps files unchanged and skips sign-in and server connections. For a new endpoint,
+[save a model](#connect-to-llamacpp-or-vllm) with **Ctrl+S** first. A
+session-only bearer token can't be saved in a reference.
+
+In a chat, `/model references` lists assignments. Use
+`/model references set $system.fast` to choose a replacement. Check any
+unresolved names with `fast-agent model doctor`.
 
 ### Interactive Model Commands
 
@@ -224,7 +298,7 @@ Start with the native providers for common use, or use additional providers for 
 | DeepSeek             | `deepseek`, `deepseekpro`                                | Native stateless Responses API, reasoning, function tools, JSON Schema structured output, and web search                                       |
 | xAI / Grok           | `grok`, `grok43`, `grok45`, `grok46`, `grok47`, `grok47fast` (OAuth required), `grok-4.3`, `grok-4.5`, `grok-4.6`, `grok-4.7` | Grok models, reasoning controls, `web_search`, `x_search`, SSE/WebSocket transports                                                      |
 | Hugging Face         | `kimi`, `kimi26instant`, `deepseek-hf`, `glm`            | Hugging Face Inference Providers routing, curated aliases, and HF MCP authentication                                                            |
-| Additional providers | `qwen-turbo`, `gpt-oss`                                  | Groq, Aliyun, OpenRouter, Open Responses, TensorZero, and generic OpenAI-compatible endpoints                                                   |
+| Additional providers | `groq.openai/gpt-oss-120b`                               | Groq, Aliyun, OpenRouter, Open Responses, TensorZero, and generic OpenAI-compatible endpoints                                                   |
 
 ### OpenAI Responses
 
@@ -353,7 +427,9 @@ fast-agent --model "xai.grok-4.3?x_search=on"
 
 ### Hugging Face
 
-Use the [Hugging Face provider](providers/huggingface/) for Hugging Face Inference Providers routing and curated aliases.
+[Connect to Hugging Face](providers/huggingface.md) to run a model through
+Inference Providers. Look up the [model and provider behind an alias](huggingface-models.md#model-aliases)
+or specify both in the model string.
 
 ```bash
 fast-agent --model kimi
@@ -366,8 +442,8 @@ fast-agent --model "hf.moonshotai/Kimi-K2.6:deepinfra?reasoning=on"
 Use [Additional Providers](providers/additional/) for hosted OpenAI-compatible APIs, routers, and local endpoints such as Groq, Aliyun, OpenRouter, Open Responses, TensorZero, and generic endpoints.
 
 ```bash
-fast-agent --model qwen-turbo
-fast-agent --model groq.openai/gpt-oss-120b
+fast-agent --model groq-gpt-oss
+fast-agent --model qwen3.8-flash
 fast-agent --model openrouter.google/gemini-2.5-pro-exp-03-25:free
 fast-agent --model generic.llama3.2:latest
 ```
@@ -397,7 +473,7 @@ The CLI flags `--ptc`, `--ptc-search`, `--ptc-all` and `--no-ptc` take precedenc
 `--ptc-search` enables PTC and forces [tool search](../ref/config_file.md#tool-search)
 even for small catalogs. `--ptc-all` enables PTC with all function stubs upfront.
 
-See [PTC model defaults](../ref/config_file.md#ptc-model-defaults) for the catalog list and provider exceptions.
+See [PTC model defaults](../ref/config_file.md#ptc-model-defaults) for model and provider exceptions.
 
 Canonical PTC uses the same `shell`, `process`, and file functions for every model;
 model-specific shell names, profiles, and edit preferences apply only to direct mode.

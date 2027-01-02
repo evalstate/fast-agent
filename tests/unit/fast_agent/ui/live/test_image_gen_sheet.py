@@ -6,8 +6,6 @@ import asyncio
 from typing import Any
 
 import pytest
-from prompt_toolkit.completion import CompleteEvent
-from prompt_toolkit.document import Document
 from rich.cells import cell_len
 
 from fast_agent.core.exceptions import AgentConfigError, ProviderKeyError
@@ -42,10 +40,9 @@ from fast_agent.ui.live.slash_policy import classify_live_slash_input
 from fast_agent.ui.live.stream_renderer import render_text_ansi16
 from fast_agent.ui.live.styles import resolve_glyph_set
 from fast_agent.ui.live.workbench_app import WorkbenchApp
-from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.completer import CompletionEngine
 from fast_agent.ui.prompt.completion_adapter import derive_ghost_hint
 from fast_agent.ui.prompt.parser import parse_special_input
-from fast_agent.ui.prompt.turn_input_commands import is_concurrent_safe_command
 from fast_agent.ui.sheet_hints import format_hints_plain
 from fast_agent.ui.tool_capabilities import ToolCapabilityModel, ToolEntry, ToolGroup
 
@@ -196,7 +193,7 @@ class _FakeProvider:
 
 
 # ---------------------------------------------------------------------------
-# 1. Parser, Policy, Completion & Classic TUI Tests
+# 1. Parser, policy, and completion tests
 # ---------------------------------------------------------------------------
 
 
@@ -268,15 +265,15 @@ def test_slash_policy_mid_turn_classification() -> None:
 
 
 def test_live_slash_completion_and_ghost_hint() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"],
         current_agent="dev",
         live_extra_commands=LIVE_EXTRA_COMMANDS,
     )
-    top_items = list(completer.get_completions(Document("/image-"), CompleteEvent()))
+    top_items = list(completer.complete("/image-"))
     assert [c.text for c in top_items] == ["image-gen"]
 
-    sub_items = list(completer.get_completions(Document("/image-gen "), CompleteEvent()))
+    sub_items = list(completer.complete("/image-gen "))
     sub_texts = [c.text for c in sub_items]
     assert "auto" in sub_texts
     assert "off" in sub_texts
@@ -284,35 +281,18 @@ def test_live_slash_completion_and_ghost_hint() -> None:
     for spec in KNOWN_IMAGE_GEN_MODELS:
         assert spec in sub_texts
 
-    filtered = list(completer.get_completions(Document("/image-gen sunburst"), CompleteEvent()))
+    filtered = list(completer.complete("/image-gen sunburst"))
     assert [c.text for c in filtered] == [
         "codexresponses.gpt-image-2.6-sunburst",
         "openai.gpt-image-2.6-sunburst",
     ]
 
-    alias_filtered = list(completer.get_completions(Document("/imagegen grok"), CompleteEvent()))
+    alias_filtered = list(completer.complete("/imagegen grok"))
     assert [c.text for c in alias_filtered] == ["xai.grok-imagine-image-2.0"]
 
     assert derive_ghost_hint("/image-gen ") == "[auto|off|status|<model>]"
     assert derive_ghost_hint("/imagegen ") == "[auto|off|status|<model>]"
     assert derive_ghost_hint("/image-gen auto ") is None
-
-
-@pytest.mark.asyncio
-async def test_classic_tui_prints_live_only_notice(capsys: pytest.CaptureFixture[str]) -> None:
-    from fast_agent.ui.interactive import command_dispatch
-
-    parsed = parse_special_input("/image-gen")
-    assert isinstance(parsed, ImageGenCommand)
-    assert is_concurrent_safe_command(parsed) is True
-
-    from typing import cast
-
-    res = await command_dispatch._dispatch_image_gen_payload(parsed, cast("Any", None))
-    assert res is not None and res.handled is True
-    captured = capsys.readouterr().out
-    assert "/image-gen" in captured
-    assert "--live" in captured
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +500,10 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         available_credentials={"codexresponses": "Codex OAuth", "openai": "OpenAI API key"},
     )
     provider = _FakeProvider({"dev": agent})
-    plain_io = LiveCommandIO(store=store, reducer=reducer, agent_name="dev")
+    plain_messages = []
+    plain_io = LiveCommandIO(
+        emit_callback=plain_messages.append, store=store, reducer=reducer, agent_name="dev"
+    )
 
     # 1. Bare /image-gen without sheet host falls back to one-line status
     out_bare = await dispatch_live_slash_command(
@@ -533,11 +516,11 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         reducer=reducer,
     )
     assert out_bare.handled is True
-    assert plain_io.emitted_messages[-1].plain_text() == "Image generation off"
-    assert plain_io.emitted_messages[-1].right_info == "image-gen"
+    assert plain_messages[-1].plain_text() == "Image generation off"
+    assert plain_messages[-1].right_info == "image-gen"
 
     # 2. /image-gen auto enables and pins to resolved spec with credential
-    plain_io.emitted_messages.clear()
+    plain_messages.clear()
     await dispatch_live_slash_command(
         "/image-gen auto",
         prompt_provider=provider,
@@ -547,7 +530,7 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         store=store,
         reducer=reducer,
     )
-    msg_auto = plain_io.emitted_messages[-1]
+    msg_auto = plain_messages[-1]
     assert msg_auto.right_info == "image-gen"
     assert (
         msg_auto.plain_text()
@@ -556,7 +539,7 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
     assert agent.image_gen_model == "codexresponses.gpt-image-2.6-flare"
 
     # 3. /image-gen <spec>?quality=high preserves query overrides
-    plain_io.emitted_messages.clear()
+    plain_messages.clear()
     await dispatch_live_slash_command(
         "/image-gen openai.gpt-image-2.6-flare?quality=high",
         prompt_provider=provider,
@@ -566,14 +549,14 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         store=store,
         reducer=reducer,
     )
-    msg_q = plain_io.emitted_messages[-1]
+    msg_q = plain_messages[-1]
     assert msg_q.right_info == "image-gen"
     assert "Image generation on · openai.gpt-image-2.6-flare (OpenAI API key)" in msg_q.plain_text()
     assert "quality=high" in msg_q.plain_text()
     assert agent.image_gen_override == "openai.gpt-image-2.6-flare?quality=high"
 
     # 4. /image-gen status shows current spec & credential
-    plain_io.emitted_messages.clear()
+    plain_messages.clear()
     await dispatch_live_slash_command(
         "/image-gen status",
         prompt_provider=provider,
@@ -584,12 +567,12 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         reducer=reducer,
     )
     assert (
-        plain_io.emitted_messages[-1].plain_text()
+        plain_messages[-1].plain_text()
         == "Image generation on · openai.gpt-image-2.6-flare (OpenAI API key)"
     )
 
     # 5. Error paths: ProviderKeyError (shows message + hint) and ValueError (leave state intact)
-    plain_io.emitted_messages.clear()
+    plain_messages.clear()
     await dispatch_live_slash_command(
         "/image-gen google.gemini-nano-banana-3",
         prompt_provider=provider,
@@ -599,14 +582,14 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         store=store,
         reducer=reducer,
     )
-    err_key = plain_io.emitted_messages[-1]
+    err_key = plain_messages[-1]
     assert err_key.channel == "error"
     assert err_key.right_info == "image-gen"
     assert "GOOGLE credentials are missing" in err_key.plain_text()
     assert "Configure credentials for google" in err_key.plain_text()
     assert agent.image_gen_model == "openai.gpt-image-2.6-flare"
 
-    plain_io.emitted_messages.clear()
+    plain_messages.clear()
     await dispatch_live_slash_command(
         "/image-gen bogus-model-name",
         prompt_provider=provider,
@@ -616,13 +599,13 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         store=store,
         reducer=reducer,
     )
-    err_val = plain_io.emitted_messages[-1]
+    err_val = plain_messages[-1]
     assert err_val.channel == "error"
     assert "Unrecognized image generation model" in err_val.plain_text()
     assert agent.image_gen_model == "openai.gpt-image-2.6-flare"
 
     # 6. /image-gen off disables
-    plain_io.emitted_messages.clear()
+    plain_messages.clear()
     await dispatch_live_slash_command(
         "/image-gen off",
         prompt_provider=provider,
@@ -632,7 +615,7 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         store=store,
         reducer=reducer,
     )
-    assert plain_io.emitted_messages[-1].plain_text() == "Image generation off"
+    assert plain_messages[-1].plain_text() == "Image generation off"
     assert agent.image_gen_model is None
 
     # 7. Bare /image-gen with sheet host opens ImageGenSheet and emits final status on selection
@@ -645,7 +628,9 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         assert step is not None and step.done is True
         return step.result
 
+    sheet_messages = []
     sheet_io = LiveCommandIO(
+        emit_callback=sheet_messages.append,
         store=store,
         reducer=reducer,
         run_sheet_callback=_drive_sheet,
@@ -661,7 +646,7 @@ async def test_live_image_gen_dispatch_status_set_off_errors_and_sheet() -> None
         reducer=reducer,
     )
     assert (
-        sheet_io.emitted_messages[-1].plain_text()
+        sheet_messages[-1].plain_text()
         == "Image generation on · codexresponses.gpt-image-2.6-flare (Codex OAuth)"
     )
 

@@ -52,6 +52,7 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.privacy.sanitizer import RedactionSummary, TraceSanitizer
+from fast_agent.ptc.session_helpers import HELPERS_META, helper_trace
 from fast_agent.ptc.vocabulary import PTC_VOCABULARY_META
 from fast_agent.session.atif_models import (
     AtifAgent,
@@ -71,6 +72,7 @@ from fast_agent.session.atif_models import (
     atif_image_media_type,
 )
 from fast_agent.session.atomic_io import atomic_write_bytes
+from fast_agent.session.format import in_journal_store, is_journal
 from fast_agent.session.snapshot import load_session_snapshot
 from fast_agent.session.trace_export_common import (
     TraceSanitization,
@@ -345,6 +347,8 @@ def _tool_result_extra(
     vocabulary = (result.meta or {}).get(PTC_VOCABULARY_META)
     if isinstance(vocabulary, int):
         extra["ptc_vocabulary"] = vocabulary
+    if helpers := helper_trace((result.meta or {}).get(HELPERS_META)):
+        extra["ptc_helpers"] = helpers
     ptc_calls = (result.meta or {}).get(FAST_AGENT_PTC_CALLS)
     if isinstance(ptc_calls, list):
         extra["ptc_calls"] = ptc_calls
@@ -489,8 +493,12 @@ def live_export_history(
     session_dir: Path | None,
     agent_name: str,
 ) -> list[PromptMessageExtended]:
-    """Keep no-history turn exports, but never let a transient hide compaction."""
-    if not any(FAST_AGENT_COMPACTION_CHANNEL in (message.channels or {}) for message in history):
+    """Keep no-history turn exports and reconstruct v8 compactions from their archives."""
+    # A live journal turn can include work not saved yet. Never interpret an
+    # archive filename from a transcript as part of the selected lineage.
+    if (session_dir is not None and is_journal(session_dir)) or not any(
+        FAST_AGENT_COMPACTION_CHANNEL in (message.channels or {}) for message in history
+    ):
         return _expand_pending_tool_media(list(transient or history))
     restored = reconstruct_history(history, session_dir, agent_name)
     if not transient:
@@ -635,7 +643,13 @@ def _summary_call_trajectory(
 
 
 def build_atif_trajectory(source: AtifRunSource) -> AtifTrajectory:
-    history = reconstruct_history(source.history, source.parent_session_dir, source.agent_name)
+    if source.parent_session_dir is not None and is_journal(source.parent_session_dir):
+        # Live v9 exports have the in-memory run, not a v8 archive tree.
+        # Neither a child directory nor a reused call ID proves branch origin.
+        source = replace(source, parent_session_dir=None, child_trajectory_dir=None)
+        history = source.history
+    else:
+        history = reconstruct_history(source.history, source.parent_session_dir, source.agent_name)
     if history != source.history:
         source = replace(
             source,
@@ -1304,6 +1318,7 @@ def _embed_subagent_trajectories(
         directory is None
         or directory.is_symlink()
         or not directory.is_dir()
+        or in_journal_store(directory)
         or (
             derived_from_parent
             and parent_root_resolved is not None
@@ -1914,5 +1929,7 @@ def _sanitize_trajectory(
 def write_atif_trajectory(trajectory: AtifTrajectory, output_path: Path) -> None:
     """Atomically write one self-contained ATIF document."""
 
+    if in_journal_store(output_path):
+        raise ValueError("Export destination must be outside the journal store.")
     payload = json.dumps(trajectory.to_json_dict(), ensure_ascii=False, indent=2) + "\n"
     atomic_write_bytes(output_path, payload.encode("utf-8"))

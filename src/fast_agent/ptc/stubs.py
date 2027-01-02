@@ -90,7 +90,9 @@ SANDBOX_MODULES = _PROFILE_MODULES | {
 }
 # Helpers defined by the runtime (the prelude's settle, the store functions) must remain
 # callable alongside tool functions.
-_RESERVED_GLOBALS = frozenset(dir(builtins)) | {"settle"} | STORE_FUNCTION_NAMES
+SANDBOX_GLOBALS = frozenset(dir(builtins)) | {"settle"} | STORE_FUNCTION_NAMES
+# Older conversations may already have bound `forget` to a tool or helper.
+BASE_SANDBOX_GLOBALS = SANDBOX_GLOBALS - {"forget"}
 _JSON_SCALAR_TYPES = {
     "string": "str",
     "integer": "int",
@@ -276,11 +278,12 @@ def build_functions(
     # ptc-vocab-v0: preserve the parent rendering exactly in the comparison arm.
     ordered = tools if profile_names else sorted(tools, key=function_order)
     modules = _PROFILE_MODULES if profile_names else SANDBOX_MODULES
-    globals_in_use = _RESERVED_GLOBALS | modules | reserved_names
+    globals_in_use = BASE_SANDBOX_GLOBALS if profile_names else SANDBOX_GLOBALS
+    globals_in_use |= modules | reserved_names
     for tool in ordered:
         candidate = _global_identifier(tool.name, globals_in_use)
         if ledger is None:
-            python_name = _unique(candidate, functions)
+            python_name = _unique(candidate, functions, reserved_names)
         else:
             route = routes.get(tool.name) if routes else None
             if route is None:
@@ -309,7 +312,7 @@ def build_functions(
     return functions
 
 
-def render_stubs(functions: Mapping[str, PtcFunction]) -> str:
+def render_stubs(functions: Mapping[str, PtcFunction], *, store_stubs: str = STORE_STUBS) -> str:
     """Render the type checker's stubs for ``functions`` and the runtime's helpers."""
     body = "\n\n\n".join(
         "\n".join(
@@ -317,7 +320,7 @@ def render_stubs(functions: Mapping[str, PtcFunction]) -> str:
         )
         for function in functions.values()
     )
-    return f"from typing import Any, Literal, Required, TypedDict\n\n{STORE_STUBS}\n\n{body}\n"
+    return f"from typing import Any, Literal, Required, TypedDict\n\n{store_stubs}\n\n{body}\n"
 
 
 def _shell_examples(text: str) -> str:
@@ -726,10 +729,10 @@ def _global_identifier(name: str, reserved_names: frozenset[str]) -> str:
     return f"{identifier}_tool" if identifier in reserved_names else identifier
 
 
-def _unique(name: str, existing: Mapping[str, object]) -> str:
+def _unique(name: str, existing: Mapping[str, object], reserved: frozenset[str]) -> str:
     candidate = name
     suffix = 2
-    while candidate in existing:
+    while candidate in existing or candidate in reserved:
         candidate = f"{name}_{suffix}"
         suffix += 1
     return candidate

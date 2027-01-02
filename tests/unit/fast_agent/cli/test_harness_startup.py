@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -51,7 +52,55 @@ def _usage_provider() -> _AgentProvider:
     )
 
 
+@pytest.mark.asyncio
+async def test_startup_session_labels_keep_exact_resume_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.cli.runtime.model_bootstrap import _startup_session, _startup_sessions
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.session import SessionManager
+    from tests.support.journal import scripted_agent
+
+    monkeypatch.chdir(tmp_path)
+    home = tmp_path / ".fast-agent"
+    manager = SessionManager(cwd=tmp_path, home_override=home)
+    first = "fb12ac5f000000000000000000000000"
+    second = "fb12ac62111111111111111111111111"
+
+    async def save(session_id: str) -> None:
+        session = manager.create_session_with_id(session_id)
+        try:
+            async with scripted_agent(name="agent", enabled=False) as (agent, _):
+                agent.load_message_history([Prompt.user("hello"), Prompt.assistant("hi")])
+                await session.save_history(agent)
+        finally:
+            manager.release_session(session)
+
+    try:
+        await save(first)
+        latest = _startup_session(home)
+        assert latest is not None
+        assert latest.session_id == first
+        assert latest.resume_label == "jfb12ac"
+        [only] = _startup_sessions(home)
+        assert only.session_id == first
+        assert only.resume_label == "jfb12ac"
+
+        await save(second)
+        latest = _startup_session(home)
+        assert latest is not None
+        assert latest.session_id == second
+        assert latest.resume_label == second
+        assert {choice.session_id: choice.resume_label for choice in _startup_sessions(home)} == {
+            first: first,
+            second: second,
+        }
+    finally:
+        manager.close()
+
+
 def test_harness_cli_displays_usage_before_session_disposal(capsys) -> None:
+
     _display_cli_usage_report(_usage_provider(), quiet=False)
 
     output = capsys.readouterr().out

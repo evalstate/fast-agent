@@ -127,7 +127,7 @@ not canonical and has no alias; use `copilot.claude-opus-5`.
 | `copilot.gpt-6-luna` | Responses |
 | `copilot.gemini-helium` (`copilot.helium`) | Chat Completions (SSE) |
 | `copilot.gemini-4-neon` | Chat Completions (SSE) |
-| `copilot.gemini-4-argon` | Chat Completions (SSE) |
+| `copilot.gemini-4-argon` (retired) | Chat Completions (SSE) |
 | `copilot.gemini-4-carbon` | Chat Completions (SSE) |
 | `copilot.gemini-4-hydrogen` | Chat Completions (SSE) |
 
@@ -169,6 +169,10 @@ web search, native compaction and replay, function and freeform tools, and JSON
 schema output with and without tools. Audio works inline (tested with WAV);
 use embedded audio rather than remote URLs. Multiple inline images also worked
 despite the single-image limit listed in the catalog.
+
+Astra can also listen to audio returned by fast-agent's MCP tools, both
+directly and through PTC. Try the [local audio demo](openai.md#gpt-63-astra)
+with `--model 'copilot.astra?reasoning=low'`.
 
 ## Gemini Chat Completions
 
@@ -358,10 +362,14 @@ Claude models use SSE only. The native runtime does not query `/models`.
 
 ## Grok
 
-`copilot.grok-4.7` and `copilot.grok-4.6` use the Responses
-route over HTTP/SSE only; the gateway offers no WebSocket endpoint for them.
-They inherit the `xai.grok-*` model parameters (reasoning efforts, shell
-profile, compaction threshold). Verified through the gateway: streaming,
+[GitHub retired Grok 4.6 and Gemini 4 Argon](https://docs.github.com/en/copilot/reference/ai-models/supported-models#model-retirement-history)
+on December 14, 2026. The old IDs still parse, but `copilot.grok-4.6` does not
+switch to `xai.grok-4.6`.
+
+`copilot.grok-4.7` uses the Responses route over HTTP/SSE only; the gateway
+offers no WebSocket endpoint for it. It inherits the `xai.grok-*` model
+parameters (reasoning efforts, shell profile, compaction threshold).
+Verified through the gateway: streaming,
 function tools (parallel and forced), stateless replay with encrypted
 reasoning, structured outputs, inline images, prompt caching, reasoning
 summaries and `?web_search=on`.

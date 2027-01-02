@@ -11,15 +11,20 @@ from typing import TYPE_CHECKING, Never
 
 from mcp_types import TextContent
 
-from fast_agent.constants import FAST_AGENT_USAGE
+from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
 from fast_agent.llm.usage_tracking import UsageReport
 from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.session.atif_models import AtifFinalMetrics, AtifMetrics, AtifStep, AtifTrajectory
+from fast_agent.session.format import is_journal
+from fast_agent.session.inspection import inspect_session
 from fast_agent.session.snapshot import load_session_snapshot
 from fast_agent.utils.text import split_lines
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+
+    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+    from fast_agent.session.snapshot import SessionSnapshot
 
 
 class ArtifactValidationError(ValueError):
@@ -180,46 +185,67 @@ def _raw_usage_signature(
     _fail(f"{label}.raw_usage: unsupported provider usage shape")
 
 
+def _legacy_histories(
+    session_dir: Path, snapshot: SessionSnapshot
+) -> Iterator[tuple[str, list[PromptMessageExtended]]]:
+    for name, agent in snapshot.continuation.agents.items():
+        if agent.history_file is None:
+            continue
+        path = session_dir / agent.history_file
+        if not path.is_file():
+            _fail(f"history for agent {name!r} does not exist: {path}")
+        yield str(path), load_messages(str(path))
+
+
 def validate_session(session_dir: Path) -> tuple[SessionReport, list[UsageSignature]]:
-    session_dir = session_dir.expanduser().resolve()
-    snapshot_path = session_dir / "session.json"
-    snapshot = load_session_snapshot(_read_json_object(snapshot_path))
+    session_dir = session_dir.expanduser().absolute()
+    if is_journal(session_dir):
+        artifact = session_dir
+        inspection = inspect_session(session_dir)
+        session_id = inspection.snapshot.session_id
+        sources = (
+            (f"{session_dir} ({name})", inspection.messages(name))
+            for name in inspection.agent_names
+        )
+    else:
+        # An explicitly supplied historical report can still be validated offline.
+        artifact = session_dir / "session.json"
+        snapshot = load_session_snapshot(_read_json_object(artifact))
+        session_id = snapshot.session_id
+        sources = _legacy_histories(session_dir, snapshot)
 
     messages = 0
     usage_records = 0
     histories = 0
     raw_signatures: list[UsageSignature] = []
-    for agent_name, agent in snapshot.continuation.agents.items():
-        if agent.history_file is None:
-            continue
-        history_path = session_dir / agent.history_file
-        if not history_path.is_file():
-            _fail(f"history for agent {agent_name!r} does not exist: {history_path}")
+    for source, history in sources:
         histories += 1
-        history = load_messages(str(history_path))
         messages += len(history)
         for message in history:
-            for block in (message.channels or {}).get(FAST_AGENT_USAGE, ()):
+            channels = message.channels or {}
+            if FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in channels:
+                continue
+            for block in channels.get(FAST_AGENT_USAGE, ()):
                 if not isinstance(block, TextContent):
-                    _fail(f"{history_path}: {FAST_AGENT_USAGE} contains non-text content")
+                    _fail(f"{source}: {FAST_AGENT_USAGE} contains non-text content")
                 try:
                     payload = json.loads(block.text)
                 except json.JSONDecodeError as exc:
                     raise ArtifactValidationError(
-                        f"{history_path}: invalid {FAST_AGENT_USAGE} JSON: {exc}"
+                        f"{source}: invalid {FAST_AGENT_USAGE} JSON: {exc}"
                     ) from exc
-                usage = _json_object(payload, label=f"{history_path}:{FAST_AGENT_USAGE}")
+                usage = _json_object(payload, label=f"{source}:{FAST_AGENT_USAGE}")
                 try:
                     report = UsageReport.model_validate(usage)
                 except ValueError as exc:
                     raise ArtifactValidationError(
-                        f"{history_path}: invalid canonical usage: {exc}"
+                        f"{source}: invalid canonical usage: {exc}"
                     ) from exc
                 for index, attempt in enumerate(report.provider_attempts):
                     raw_signature = _raw_usage_signature(
                         attempt.raw_usage,
                         provider=attempt.provider.value,
-                        label=f"{history_path}:{FAST_AGENT_USAGE}.provider_attempts[{index}]",
+                        label=f"{source}:{FAST_AGENT_USAGE}.provider_attempts[{index}]",
                     )
                     canonical_signature = (
                         attempt.prompt.total,
@@ -228,7 +254,7 @@ def validate_session(session_dir: Path) -> tuple[SessionReport, list[UsageSignat
                         attempt.completion.reasoning,
                     )
                     if canonical_signature != raw_signature:
-                        _fail(f"{history_path}: canonical usage disagrees with raw provider usage")
+                        _fail(f"{source}: canonical usage disagrees with raw provider usage")
                 consumed = report.consumed
                 raw_signatures.append(
                     (
@@ -241,17 +267,17 @@ def validate_session(session_dir: Path) -> tuple[SessionReport, list[UsageSignat
                 usage_records += 1
 
     if histories == 0:
-        _fail(f"{snapshot_path}: no exportable agent histories")
+        _fail(f"{artifact}: no exportable agent histories")
     if histories != 1:
-        _fail(f"{snapshot_path}: accounting validation requires exactly one agent history")
+        _fail(f"{artifact}: accounting validation requires exactly one agent history")
     if messages == 0:
-        _fail(f"{snapshot_path}: agent histories are empty")
+        _fail(f"{artifact}: agent histories are empty")
     if usage_records == 0:
-        _fail(f"{snapshot_path}: no {FAST_AGENT_USAGE} records")
+        _fail(f"{artifact}: no {FAST_AGENT_USAGE} records")
 
     return (
         SessionReport(
-            session_id=snapshot.session_id,
+            session_id=session_id,
             agents=histories,
             messages=messages,
             usage_records=usage_records,

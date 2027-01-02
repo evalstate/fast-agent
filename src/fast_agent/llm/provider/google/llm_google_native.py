@@ -1426,10 +1426,13 @@ class GoogleNativeLLM(FastAgentLLM[types.Content, types.Content]):
                 raise ProviderAccessError(
                     f"Google Vertex API error: {e.code}", e.message or ""
                 ) from e
-            self.logger.error(f"Google API Error: {e.code} - {e.message}")
+            self.logger.error("Google API Error", data={"status": e.code})
             raise ProviderKeyError(f"Google API Error: {e.code}", e.message or "") from e
         except Exception as e:
-            self.logger.error(f"Error during Google generate_content call: {e}")
+            self.logger.error(
+                "Error during Google generate_content call",
+                data={"error_type": type(e).__name__},
+            )
             raise
 
         if not api_response.candidates:

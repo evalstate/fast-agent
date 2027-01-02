@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 import sys
+import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 from weakref import WeakKeyDictionary
@@ -21,6 +24,7 @@ from fast_agent.utils.async_utils import configure_uvloop, create_event_loop, en
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from contextlib import AsyncExitStack
 
     from .run_request import AgentRunRequest
 
@@ -36,6 +40,24 @@ def request_runner_ctrl_c_cancel(task: asyncio.Task[Any]) -> None:
     """Record a runner-owned Ctrl+C interrupt request and cancel ``task`` once."""
     _RUNNER_CTRL_C_PENDING[task] = _RUNNER_CTRL_C_PENDING.get(task, 0) + 1
     task.cancel(CTRL_C_CANCEL_MESSAGE)
+
+
+def listen_for_plain_repl_interrupts(stack: AsyncExitStack) -> None:
+    """Deliver cooked-terminal Ctrl+C to the input task at an event-loop boundary."""
+    if (
+        os.name != "posix"
+        or not sys.stdin.isatty()
+        or threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        return
+    # An asynchronous KeyboardInterrupt inside a finalizer can be discarded
+    # or interrupt reader registration, leaving the next prompt without input.
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert task is not None
+    loop.add_signal_handler(signal.SIGINT, request_runner_ctrl_c_cancel, task)
+    stack.callback(loop.remove_signal_handler, signal.SIGINT)
 
 
 def consume_runner_ctrl_c_cancel(task: asyncio.Task[Any] | None) -> bool:

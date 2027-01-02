@@ -97,6 +97,7 @@ class CompletionCandidate:
     match_spans: tuple[tuple[int, int], ...] = ()
     herdr_address: str = ""
     trail: str = ""
+    compact_display: str = ""
 
     @property
     def is_reference(self) -> bool:
@@ -129,7 +130,9 @@ def _format_connect_ghost_hint() -> str:
     return f"<target> {flags_hint}".strip()
 
 
-def derive_ghost_hint(line_before_cursor: str) -> str | None:
+def derive_ghost_hint(
+    line_before_cursor: str, *, candidates: Sequence[CompletionCandidate] | None = None
+) -> str | None:
     """Derive dimmed ghost argument slots from ``command_catalog`` & connect flag specs."""
     if not line_before_cursor.startswith("/") or not line_before_cursor.endswith(" "):
         return None
@@ -137,14 +140,15 @@ def derive_ghost_hint(line_before_cursor: str) -> str | None:
     if not tokens:
         return None
     cmd = tokens[0][1:].lower()
-    if cmd == "connect":
-        if len(tokens) == 1:
+    if cmd == "connect" or (cmd == "mcp" and len(tokens) >= 2 and tokens[1].lower() == "connect"):
+        offset = 1 if cmd == "connect" else 2
+        if len(tokens) == offset:
             return _format_connect_ghost_hint()
-        return _format_connect_flags_hint(tokens[1:])
-    if cmd == "mcp" and len(tokens) >= 2 and tokens[1].lower() == "connect":
-        if len(tokens) == 2:
-            return _format_connect_ghost_hint()
-        return _format_connect_flags_hint(tokens[2:])
+        if candidates is None:
+            return _format_connect_flags_hint(tokens[offset:])
+        # Dismissing the menu must not bring back inapplicable flags as a hint.
+        flags = [f"[{c.display}]" for c in candidates if c.display.startswith("--")]
+        return " ".join(flags[:5]) or None
     if cmd in ("image-gen", "imagegen"):
         return "[auto|off|status|<model>]" if len(tokens) == 1 else None
 
@@ -184,6 +188,8 @@ def derive_ghost_hint(line_before_cursor: str) -> str | None:
 
 def _display_label_for_width(cand: CompletionCandidate, *, label_budget: int) -> str:
     label = cand.display
+    if cand.compact_display and cell_len(label) > label_budget:
+        return cand.compact_display
     if cell_len(label) <= label_budget or (cand.kind != "file" and not cand.rel_path):
         return label
     prefix = ""
@@ -419,7 +425,6 @@ class CompletionAdapter:
             session_manager=session_manager,
             owner_loop=owner_loop,
             live_extra_commands=live_extra_commands,
-            live_mode=True,
         )
 
     @property
@@ -917,6 +922,7 @@ class CompletionAdapter:
                 CompletionCandidate(
                     text=final_text,
                     display=disp_clean,
+                    compact_display=comp.compact_display,
                     meta=meta,
                     start=rep_start,
                     end=len(full_before),
@@ -967,7 +973,7 @@ class CompletionAdapter:
                     )
 
         ghost = hint_from_completer or (
-            derive_ghost_hint(line_before) if line_offset == 0 else None
+            derive_ghost_hint(line_before, candidates=candidates) if line_offset == 0 else None
         )
         return (candidates, ghost)
 
@@ -1154,7 +1160,10 @@ class CompletionAdapter:
         if len(candidates) > 1 and selected_idx is None and not sel.is_reference:
             stripped_texts = [c.text.rstrip(" ") for c in candidates]
             lcp = _longest_common_prefix(stripped_texts)
-            if len(lcp) > len(current_slice):
+            # When the prefix is already the first command (/help vs /helpers),
+            # commit its trailing space too. Keep explicit selections independent.
+            whole_command = sel.kind == "command" and lcp == stripped_texts[0]
+            if len(lcp) > len(current_slice) and not whole_command:
                 return (start, end, lcp)
 
         return (start, end, sel.text)

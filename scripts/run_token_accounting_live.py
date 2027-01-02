@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from fast_agent.session.format import session_root
+
 try:
     from scripts.token_accounting_validation import validate_artifacts, validate_atif
 except ModuleNotFoundError:
@@ -76,7 +78,13 @@ def _run(command: list[str], *, cwd: Path, log_prefix: Path) -> None:
         log_prefix.with_suffix(".stdout.log").open("w", encoding="utf-8") as stdout,
         log_prefix.with_suffix(".stderr.log").open("w", encoding="utf-8") as stderr,
     ):
-        result = subprocess.run(command, cwd=cwd, stdout=stdout, stderr=stderr, check=False)
+        result = subprocess.run(
+            command,
+            cwd=cwd,
+            stdout=stdout,
+            stderr=stderr,
+            check=False,
+        )
     if result.returncode:
         raise RuntimeError(
             f"command failed with exit code {result.returncode}; "
@@ -85,9 +93,7 @@ def _run(command: list[str], *, cwd: Path, log_prefix: Path) -> None:
 
 
 def _latest_session(home: Path) -> Path:
-    sessions = [
-        path.parent for path in (home / "sessions").glob("*/session.json") if path.is_file()
-    ]
+    sessions = [path.parent for path in session_root(home).glob("*/session.json") if path.is_file()]
     if not sessions:
         raise RuntimeError(f"no persisted session below {home}")
     return max(sessions, key=lambda path: (path / "session.json").stat().st_mtime_ns)

@@ -474,7 +474,7 @@ class OpenAISettings(ResponsesProviderSettingsBase):
     )
     reasoning: ReasoningEffortSetting | str | int | bool | None = Field(
         default=None,
-        description="Unified reasoning setting (effort level or budget)",
+        description="Default reasoning setting, including persistent on Responses GPT-6.3 Astra.",
     )
     reasoning_effort: Literal["minimal", "low", "medium", "high"] = Field(
         default="medium",
@@ -508,6 +508,10 @@ class OpenResponsesSettings(_APIProviderSettingsBase):
 class CodexResponsesSettings(ResponsesProviderSettingsBase):
     """Settings for using Codex Responses via ChatGPT OAuth tokens."""
 
+    reasoning: ReasoningEffortSetting | str | int | bool | None = Field(
+        default=None,
+        description="Default reasoning level, including persistent on GPT-6.3 Astra.",
+    )
     api_key: str | None = Field(default=None, description="Codex Responses API key")
     base_url: str | None = Field(default=None, description="Override API endpoint")
     service_tier: Literal["fast", "ultrafast"] | None = Field(

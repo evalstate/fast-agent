@@ -34,6 +34,7 @@ from fast_agent.llm.model_overlays import (
     ModelOverlayManifest,
     ModelOverlayMetadata,
     ModelOverlayPicker,
+    model_url_fallback_output_tokens,
 )
 from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_types import Provider
@@ -258,7 +259,8 @@ def resolve_model_url_auth(
     1. Explicit `--model-auth <token>` (in-memory only, optional `Bearer ` prefix).
     2. Explicit `--model-api-key-env <VAR>` (fails closed if unset/empty).
     3. For `*.endpoints.huggingface.cloud`: `Provider.HUGGINGFACE` (requires `https://`),
-       using `HF_TOKEN` then `hf.api_key` in config/secrets (never `~/.cache/huggingface/token`).
+       using `HF_TOKEN` (unless a profile is selected) then `hf.api_key` in config/secrets.
+       Never forward cached Hub credentials, including named profiles, to custom endpoints.
     4. For non-HF hosts: `Provider.GENERIC`, using `GENERIC_API_KEY` only for `https://`
        or loopback (`localhost` / `127.0.0.1` / `::1`) URLs, else unauthenticated.
 
@@ -645,7 +647,7 @@ def build_model_url_runtime_model_parameters(
     elif base_params is not None:
         max_output_tokens = min(base_params.max_output_tokens, context_window)
     else:
-        max_output_tokens = min(context_window, 16384)
+        max_output_tokens = model_url_fallback_output_tokens(context_window)
 
     if discovered.tokenizes is not None:
         tokenizes = list(discovered.tokenizes)
@@ -740,6 +742,13 @@ def build_ephemeral_model_url_overlay(
     label = discovered.model_alias or model_leaf
     caps = discovered.chat_template_caps
     metadata = ModelOverlayMetadata(
+        model_url_defaults=(
+            "reported_context"
+            if discovered.effective_context_window is not None
+            else "profile_context"
+            if discovered.matched_database_model is not None
+            else "fallback_context"
+        ),
         context_window=runtime_params.context_window,
         max_output_tokens=(
             runtime_params.max_output_tokens
@@ -801,7 +810,6 @@ def build_ephemeral_model_url_overlay(
         override_api_key=override_api_key,
         preserve_wire_model_name=True,
         isolate_origin_headers=True,
-        default_plain_reasoning=use_responses,
         # Generated names are lookup keys, not user-facing aliases.
         display_name_override=None if overlay_name else model_leaf,
     )
@@ -821,7 +829,7 @@ def _format_unauthorized_error(
     if auth.is_hf_endpoint:
         return (
             f"Authentication failed (HTTP {status_code}) querying {url}. "
-            "Set HF_TOKEN, configure hf.api_key in fastagent.secrets.yaml, "
+            "Set HF_TOKEN (without a Hub profile), configure hf.api_key in fastagent.secrets.yaml, "
             f"pass --model-auth <token>, or pass --model-api-key-env <ENV_VAR>.{env_hint}"
         )
     return (

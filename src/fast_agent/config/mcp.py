@@ -4,7 +4,15 @@ import warnings
 from typing import Any, Literal
 
 from mcp_types import Implementation
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from fast_agent.mcp.provider_management import (
     normalize_access_token,
@@ -19,7 +27,8 @@ from fast_agent.mcp.server_declaration import (
     ZeroTtlPolicy,
     effective_server_view,
 )
-from fast_agent.utils.text import strip_casefold, strip_str_to_none
+from fast_agent.mcp.server_entry import McpEnvBinding
+from fast_agent.utils.text import strip_str_to_none
 from fast_agent.utils.transports import McpClientTransport
 
 from ._validation import _has_nonblank, _parse_duration_seconds, _reject_bool_integer_field
@@ -242,6 +251,8 @@ class MCPServerSettings(BaseModel):
     """
 
     _from_global_home: bool = PrivateAttr(default=False)
+    # Only retain references explicitly entered via /connect or F5, never reverse-map secrets.
+    _env_binding: McpEnvBinding | None = PrivateAttr(default=None)
 
     name: str | None = None
     """The name of the server."""
@@ -328,7 +339,10 @@ class MCPServerSettings(BaseModel):
     """Working directory for the executed server command."""
 
     load_on_start: bool = True
-    """Whether to connect to this server automatically when the agent starts."""
+    """Whether to connect to this server at startup when selected by an agent."""
+
+    auto_connect: bool = False
+    """Select this client server for the top-level interactive CLI agent at startup."""
 
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""
@@ -477,6 +491,26 @@ class MCPServerSettings(BaseModel):
             self.headers = normalized_server.headers
         return self
 
+    def _settings_input(self, key: str, *, resolved: bool = False) -> dict[str, Any]:
+        """Only a server already resolved in MCPSettings takes precedence over env defaults."""
+        fields = self.model_dump(exclude_unset=not resolved)
+        if self.connector_id and "transport" not in self.model_fields_set:
+            fields.pop("transport", None)
+        if self.name is None or self.name == key:
+            fields.pop("name", None)
+        # Never accept conflicting raw credentials. Only undo the header that
+        # this validated server generated from its own access_token.
+        headers = fields.get("headers")
+        if (
+            self.access_token
+            and headers
+            and headers.get("Authorization") == f"Bearer {self.access_token}"
+        ):
+            del headers["Authorization"]
+            if not headers:
+                del fields["headers"]
+        return fields
+
 
 class MCPSettings(BaseModel):
     """Configuration for all MCP servers."""
@@ -484,161 +518,75 @@ class MCPSettings(BaseModel):
     defaults: MCPDefaultsSettings = Field(default_factory=MCPDefaultsSettings)
     client: MCPClientSettings = Field(default_factory=MCPClientSettings)
     diagnostics: MCPDiagnosticsSettings = Field(default_factory=MCPDiagnosticsSettings)
-    servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
     server_declarations: dict[str, MCPServerDeclaration] = Field(
         default_factory=dict,
         exclude=True,
         repr=False,
     )
+    servers: dict[str, MCPServerSettings] = Field(default_factory=dict)
     model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
-
-    @staticmethod
-    def _serialize_resolved_target_settings(
-        settings: MCPServerSettings,
-    ) -> dict[str, Any]:
-        """Serialize shorthand target settings back to an idempotent raw payload."""
-        payload = settings.model_dump(mode="python")
-
-        # resolve_target_entry() already normalizes access_token into Authorization
-        # for client-managed URL servers. Strip that synthesized header here so the
-        # final MCPServerSettings validation only applies the normalization once.
-        if settings.management != "provider" and settings.access_token is not None:
-            headers = payload.get("headers")
-            if isinstance(headers, dict):
-                expected_authorization = f"Bearer {settings.access_token}"
-                filtered_headers = {
-                    key: value
-                    for key, value in headers.items()
-                    if not (
-                        isinstance(key, str)
-                        and strip_casefold(key) == "authorization"
-                        and value == expected_authorization
-                    )
-                }
-                payload["headers"] = filtered_headers or None
-
-        return payload
-
-    @classmethod
-    def _normalize_server_map_entries(
-        cls,
-        raw_servers: Any,
-        *,
-        warn_nested_names: bool = True,
-    ) -> tuple[dict[Any, Any] | None, dict[str, MCPServerDeclaration]]:
-        if raw_servers is None:
-            return {}, {}
-        if not isinstance(raw_servers, dict):
-            return None, {}
-
-        normalized_servers: dict[Any, Any] = {}
-        declarations: dict[str, MCPServerDeclaration] = {}
-        for server_key, raw_entry in raw_servers.items():
-            if not isinstance(raw_entry, dict):
-                normalized_servers[server_key] = raw_entry
-                continue
-
-            source_name = str(server_key)
-            declaration = MCPServerDeclaration.from_source(
-                name=source_name,
-                source=raw_entry,
-                source_path=f"mcp.servers.{source_name}",
-            )
-            declarations[source_name] = declaration
-            if "name" in raw_entry and warn_nested_names:
-                warnings.warn(
-                    f"`mcp.servers.{source_name}.name` is deprecated; the map key is the "
-                    "canonical server name.",
-                    DeprecationWarning,
-                    stacklevel=4,
-                )
-
-            if "target" not in raw_entry:
-                normalized_entry = dict(raw_entry)
-                normalized_entry.pop("name", None)
-                normalized_servers[server_key] = normalized_entry
-                continue
-
-            source_path = f"mcp.servers.{source_name}.target"
-            target_value = strip_str_to_none(raw_entry.get("target"))
-            if target_value is None:
-                raise ValueError(f"`{source_path}` must be a non-empty string")
-
-            settings = declaration.materialize(
-                source_path=f"mcp.servers.{source_name}",
-            )
-            payload = cls._serialize_resolved_target_settings(settings)
-            payload.pop("name", None)
-            for field in (
-                "protocol_mode",
-                "reconnect_on_disconnect",
-                "include_instructions",
-                "definition_cache",
-                "zero_ttl_policy",
-            ):
-                if field not in raw_entry:
-                    payload.pop(field, None)
-            normalized_servers[server_key] = payload
-
-        return normalized_servers, declarations
 
     @model_validator(mode="before")
     @classmethod
     def _normalize_server_targets(cls, values: Any) -> Any:
         if not isinstance(values, dict):
             return values
-
         if "targets" in values:
             raise ValueError(
                 "`mcp.targets` is no longer supported. Run `fast-agent config migrate-mcp` "
                 "to migrate it to `mcp.servers`."
             )
 
-        raw_servers = values.get("servers")
-        existing_declarations = values.get("server_declarations")
-        normalized_servers, declarations = cls._normalize_server_map_entries(
-            raw_servers,
-            warn_nested_names=not isinstance(existing_declarations, dict),
-        )
-
-        if normalized_servers is None:
+        servers = values.get("servers")
+        if servers is None:
+            return {**values, "servers": {}} if "servers" in values else values
+        if not isinstance(servers, dict):
             return values
 
-        normalized_values = dict(values)
-        normalized_values["servers"] = normalized_servers
-        normalized_values["server_declarations"] = (
-            existing_declarations
-            if isinstance(existing_declarations, dict)
-            and all(
-                isinstance(item, MCPServerDeclaration) for item in existing_declarations.values()
-            )
-            else declarations
-        )
-        return normalized_values
+        inputs: dict[str, Any] = {}
+        declarations: dict[str, MCPServerDeclaration] = {}
+        for key, entry in servers.items():
+            path = f"mcp.servers.{key}"
+            if isinstance(entry, MCPServerSettings):
+                entry = entry._settings_input(key)
+            if not isinstance(entry, dict):
+                inputs[key] = entry
+                continue
 
-    @model_validator(mode="after")
-    def _materialize_server_defaults_and_names(self) -> "MCPSettings":
-        defaults = self.defaults.model_dump()
-        canonical_servers: dict[str, MCPServerSettings] = {}
-        for server_name, server in self.servers.items():
-            if server.name is not None and server.name != server_name:
-                raise ValueError(
-                    f"`mcp.servers.{server_name}.name` must match its map key "
-                    f"'{server_name}', got {server.name!r}"
+            declaration = MCPServerDeclaration.from_source(
+                name=str(key), source=entry, source_path=path
+            )
+            declarations[key] = declaration
+            if "name" in entry:
+                warnings.warn(
+                    f"`{path}.name` is deprecated; the map key is the canonical server name.",
+                    DeprecationWarning,
+                    stacklevel=4,
                 )
+            if "target" in entry:
+                if strip_str_to_none(entry["target"]) is None:
+                    raise ValueError(f"`{path}.target` must be a non-empty string")
+                inputs[key] = declaration.server_input(source_path=path)
+            else:
+                inputs[key] = {**entry, "name": key}
 
-            updates: dict[str, Any] = {"name": server_name}
-            updates.update(
-                {
-                    field: value
-                    for field, value in defaults.items()
-                    if field not in server.model_fields_set
-                }
-            )
-            canonical_servers[server_name] = server.model_copy(update=updates)
+        return {**values, "servers": inputs, "server_declarations": declarations}
 
-        self.servers = canonical_servers
-        return self
+    @field_validator("servers", mode="before")
+    @classmethod
+    def _apply_server_defaults(cls, servers: Any, info: ValidationInfo) -> Any:
+        # Validate the combination once. Applying defaults afterwards with
+        # model_copy would bypass transport and management rules.
+        defaults = info.data.get("defaults")
+        if defaults is None or not defaults.model_fields_set or not isinstance(servers, dict):
+            return servers
+        inherited = defaults.model_dump(exclude_unset=True)
+        # Only omitted fields inherit. Explicit null on a shorthand target
+        # selects the built-in value even though expansion omits the null.
+        for key, declaration in info.data.get("server_declarations", {}).items():
+            for field in inherited.keys() - declaration.model_fields_set:
+                servers[key][field] = inherited[field]
+        return servers
 
     def source_server_view(self, *, redact: bool = True) -> dict[str, dict[str, Any]]:
         return {
@@ -688,8 +636,11 @@ def _migrate_legacy_mcp_settings_values(values: Any) -> Any:
     normalized = dict(values)
     raw_mcp = normalized.get("mcp")
     if isinstance(raw_mcp, MCPSettings):
-        mcp: dict[str, Any] = raw_mcp.model_dump(mode="python")
-        mcp["server_declarations"] = raw_mcp.server_declarations
+        mcp: dict[str, Any] = raw_mcp.model_dump(exclude={"servers"})
+        mcp["servers"] = {
+            key: server._settings_input(key, resolved=True)
+            for key, server in raw_mcp.servers.items()
+        }
     elif isinstance(raw_mcp, dict):
         mcp = dict(raw_mcp)
     else:

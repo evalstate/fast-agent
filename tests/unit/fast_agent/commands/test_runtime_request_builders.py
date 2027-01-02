@@ -484,12 +484,15 @@ def test_build_agent_run_request_no_home_keeps_explicit_cards_only() -> None:
     assert request.home is None
 
 
-def test_build_agent_run_request_no_home_forces_serve_permissions_off() -> None:
+@pytest.mark.parametrize(("transport", "expected"), [("acp", True), ("http", False)])
+def test_build_agent_run_request_no_home_preserves_permissions_only_for_acp(
+    transport: str, expected: bool
+) -> None:
     request = _make_agent_request(
-        mode="serve", transport="acp", instance_scope="connection", no_home=True
+        mode="serve", transport=transport, instance_scope="connection", no_home=True
     )
 
-    assert request.permissions_enabled is False
+    assert request.permissions_enabled is expected
 
 
 def test_build_command_run_request_rejects_no_home_with_env() -> None:

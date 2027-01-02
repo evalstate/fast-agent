@@ -125,6 +125,7 @@ async def test_connecting_mode_keybar_queue_and_no_premature_dispatch() -> None:
         # Dependent shortcuts and Ctrl+O mode switch are guarded
         app.action_stage_tools()
         app.action_open_model_picker()
+        app.action_open_harness()
         app.action_cycle_agent()
         app.action_cycle_reasoning()
         app.action_cycle_verbosity()

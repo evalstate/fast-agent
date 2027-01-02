@@ -1,4 +1,4 @@
-"""Tests for AgentCompleter sub-completion functionality."""
+"""Tests for CompletionEngine sub-completion functionality."""
 
 import asyncio
 import os
@@ -10,8 +10,6 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from mcp_types import Completion as MCPCompletion
 from mcp_types import ListToolsResult, ResourceTemplate, TextContent, Tool
-from prompt_toolkit.completion import CompleteEvent, Completion
-from prompt_toolkit.document import Document
 
 import fast_agent.config as config_module
 from fast_agent.cards.manager import InstalledCardPackSource, write_installed_card_pack_source
@@ -21,11 +19,9 @@ from fast_agent.commands.command_catalog import (
     get_command_action_spec,
     get_command_spec,
 )
-from fast_agent.commands.mcp_command_intents import (
-    MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
-)
 from fast_agent.config import (
     CardsSettings,
+    MCPServerAuthSettings,
     MCPServerSettings,
     MCPSettings,
     PluginsSettings,
@@ -48,8 +44,9 @@ from fast_agent.skills.models import (
 from fast_agent.skills.provenance import (
     write_installed_skill_source,
 )
-from fast_agent.ui.enhanced_prompt import AgentCompleter
 from fast_agent.ui.prompt import completion_sources
+from fast_agent.ui.prompt.completer import CompletionEngine
+from fast_agent.ui.prompt.completion_sources import Completion
 from fast_agent.utils.async_utils import run_in_thread
 
 if TYPE_CHECKING:
@@ -103,20 +100,20 @@ class _CapabilityLlmStub:
     web_fetch_enabled = False
 
 
-def _complete(text: str, completer: AgentCompleter | None = None) -> list[Completion]:
-    target = completer if completer is not None else AgentCompleter(agents=["agent1"])
-    return list(target.get_completions(Document(text, cursor_position=len(text)), None))
+def _complete(text: str, completer: CompletionEngine | None = None) -> list[Completion]:
+    target = completer if completer is not None else CompletionEngine(agents=["agent1"])
+    return list(target.complete(text))
 
 
-def _complete_names(text: str, completer: AgentCompleter | None = None) -> list[str]:
+def _complete_names(text: str, completer: CompletionEngine | None = None) -> list[str]:
     return [c.text for c in _complete(text, completer)]
 
 
-def _capability_completer(**llm_attrs: Any) -> AgentCompleter:
+def _capability_completer(**llm_attrs: Any) -> CompletionEngine:
     llm = _CapabilityLlmStub()
     for key, value in llm_attrs.items():
         setattr(llm, key, value)
-    return AgentCompleter(
+    return CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(SimpleNamespace(llm=llm))),
@@ -298,21 +295,9 @@ class _HistoryAgentStub:
         ]
 
 
-@pytest.mark.asyncio
-async def test_classic_completer_yields_native_toolkit_edits() -> None:
-    completer = AgentCompleter(agents=["reviewer"])
-    edits = [
-        edit async for edit in completer.get_completions_async(Document("@rev"), CompleteEvent())
-    ]
-    (edit,) = edits
-    assert isinstance(edit, Completion)
-    assert (edit.text, edit.start_position) == ("reviewer", -3)
-    assert (edit.display_text, edit.display_meta_text) == ("reviewer", "basic")
-
-
 def test_model_reasoning_values_prefer_adaptive_label_over_auto() -> None:
     agent = SimpleNamespace(llm=_ReasoningLlmStub())
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(agent)),
@@ -327,7 +312,7 @@ def test_model_reasoning_values_prefer_adaptive_label_over_auto() -> None:
 
 def test_model_completion_values_tolerate_missing_optional_attrs() -> None:
     agent = SimpleNamespace(llm=_MissingModelCompletionAttrsLlm())
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(agent)),
@@ -340,7 +325,7 @@ def test_model_completion_values_tolerate_missing_optional_attrs() -> None:
 
 def test_model_verbosity_completion_values_use_capability_resolver() -> None:
     agent = SimpleNamespace(llm=_VerbosityLlmStub())
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(agent)),
@@ -350,26 +335,16 @@ def test_model_verbosity_completion_values_use_capability_resolver() -> None:
 
 
 def test_tools_completion_lists_verbs_at_top_level_and_tools_under_view() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_ToolAgentStub())),
     )
 
-    top_level = list(
-        completer.get_completions(
-            Document("/tools "),
-            CompleteEvent(completion_requested=True),
-        )
-    )
+    top_level = list(completer.complete("/tools ", completion_requested=True))
     assert [completion.text for completion in top_level] == ["list", "view"]
 
-    view_completions = list(
-        completer.get_completions(
-            Document("/tools view "),
-            CompleteEvent(completion_requested=True),
-        )
-    )
+    view_completions = list(completer.complete("/tools view ", completion_requested=True))
     assert [completion.text for completion in view_completions] == [
         "search",
         "read_file",
@@ -379,25 +354,20 @@ def test_tools_completion_lists_verbs_at_top_level_and_tools_under_view() -> Non
 
 
 def test_tools_completion_filters_tool_names() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_ToolAgentStub())),
     )
 
-    completions = list(
-        completer.get_completions(
-            Document("/tools view RE"),
-            CompleteEvent(completion_requested=True),
-        )
-    )
+    completions = list(completer.complete("/tools view RE", completion_requested=True))
 
     assert [completion.text for completion in completions] == ["read_file"]
     assert completions[0].start_position == -2
 
 
 def test_human_input_hides_tool_commands() -> None:
-    completer = AgentCompleter(agents=["agent1"], is_human_input=True)
+    completer = CompletionEngine(agents=["agent1"], is_human_input=True)
 
     assert "tool" not in completer.commands
     assert "tools" not in completer.commands
@@ -413,7 +383,7 @@ def test_complete_history_files_finds_json_and_md(tmp_path: Path, monkeypatch: p
     (tmp_path / "other.txt").touch()
     (tmp_path / "data.py").touch()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     # Change to temp directory
     monkeypatch.chdir(tmp_path)
@@ -439,7 +409,7 @@ def test_complete_history_files_includes_directories(
     subdir.mkdir()
     (subdir / "nested.json").touch()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
@@ -451,7 +421,7 @@ def test_complete_history_files_includes_directories(
 
 
 def test_configured_mcp_server_target_uses_provider_base_url_only_for_provider_servers() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     provider_target = completer._configured_mcp_server_target(
         {
@@ -471,7 +441,7 @@ def test_configured_mcp_server_target_uses_provider_base_url_only_for_provider_s
 
 
 def test_configured_mcp_server_target_formats_typed_stdio_settings() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     target = completer._configured_mcp_server_target(
         MCPServerSettings(
@@ -486,7 +456,7 @@ def test_configured_mcp_server_target_formats_typed_stdio_settings() -> None:
 
 
 def test_configured_mcp_server_target_formats_dict_stdio_settings() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     target = completer._configured_mcp_server_target(
         {"command": "demo-server", "args": ["--root", "My Folder"]}
@@ -496,7 +466,7 @@ def test_configured_mcp_server_target_formats_dict_stdio_settings() -> None:
 
 
 def test_configured_mcp_server_target_ignores_unshaped_object() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     assert completer._configured_mcp_server_target(object()) is None
 
@@ -506,7 +476,7 @@ def test_complete_history_files_filters_by_prefix(tmp_path: Path, monkeypatch: p
     (tmp_path / "history.json").touch()
     (tmp_path / "other.md").touch()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
@@ -526,7 +496,7 @@ def test_complete_history_files_handles_subdirectory(
     (subdir / "history.json").touch()
     (subdir / "notes.md").touch()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
@@ -581,7 +551,7 @@ def test_get_completions_for_prompt_command_subcommands() -> None:
 
 
 def test_get_completions_for_agent_tool_actions() -> None:
-    completer = AgentCompleter(agents=["agent1", "reviewer"])
+    completer = CompletionEngine(agents=["agent1", "reviewer"])
 
     completions = _complete("/agent tool ", completer)
     names = [completion.text for completion in completions]
@@ -595,13 +565,12 @@ def test_get_completions_for_shell_path_prefix(tmp_path: Path, monkeypatch: pyte
     subdir = tmp_path / "data"
     subdir.mkdir()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
-    doc = Document("!./", cursor_position=len("!./"))
-    event = CompleteEvent(completion_requested=True)
-    completions = list(completer.get_completions(doc, event))
+    doc = "!./"
+    completions = list(completer.complete(doc, completion_requested=True))
     names = [c.text for c in completions]
 
     assert "./script.sh" in names
@@ -614,13 +583,12 @@ def test_get_completions_for_shell_path_prefix_with_current_dir_partial(
     """Ensure ./ prefix is preserved when completing in the current directory."""
     (tmp_path / "script.sh").touch()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
-    doc = Document("!./s", cursor_position=len("!./s"))
-    event = CompleteEvent(completion_requested=True)
-    completions = list(completer.get_completions(doc, event))
+    doc = "!./s"
+    completions = list(completer.complete(doc, completion_requested=True))
     names = [c.text for c in completions]
 
     assert "./script.sh" in names
@@ -630,13 +598,12 @@ def test_get_completions_for_shell_path_prefix_quotes_spaces() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         (Path(tmpdir) / "two words.sh").touch()
 
-        completer = AgentCompleter(agents=["agent1"])
+        completer = CompletionEngine(agents=["agent1"])
         original_cwd = os.getcwd()
         try:
             os.chdir(tmpdir)
-            doc = Document("!./two", cursor_position=len("!./two"))
-            event = CompleteEvent(completion_requested=True)
-            completions = list(completer.get_completions(doc, event))
+            doc = "!./two"
+            completions = list(completer.complete(doc, completion_requested=True))
         finally:
             os.chdir(original_cwd)
 
@@ -648,15 +615,12 @@ def test_get_completions_for_shell_path_uses_current_unquoted_token() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         (Path(tmpdir) / "two words.sh").touch()
 
-        completer = AgentCompleter(agents=["agent1"])
+        completer = CompletionEngine(agents=["agent1"])
         original_cwd = os.getcwd()
         try:
             os.chdir(tmpdir)
-            doc = Document(
-                '!echo "hello world" ./two', cursor_position=len('!echo "hello world" ./two')
-            )
-            event = CompleteEvent(completion_requested=True)
-            completions = list(completer.get_completions(doc, event))
+            doc = '!echo "hello world" ./two'
+            completions = list(completer.complete(doc, completion_requested=True))
         finally:
             os.chdir(original_cwd)
 
@@ -680,7 +644,7 @@ def test_get_completions_for_history_subcommands():
 
 
 def test_get_completions_for_history_detail_turns_not_limited_to_summary_window() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_HistoryAgentStub(turn_count=14))),
@@ -870,7 +834,7 @@ def test_get_completions_for_session_pin(tmp_path: Path, settings_override: Any)
     manager = SessionManager(home_override=home)
     manager.create_session()
 
-    completer = AgentCompleter(agents=["agent1"], session_manager=manager)
+    completer = CompletionEngine(agents=["agent1"], session_manager=manager)
     completions = _complete("/session pin ", completer)
     displays = [str(c.display_text) for c in completions]
 
@@ -914,7 +878,7 @@ def test_get_completions_for_session_export(tmp_path: Path, settings_override: A
     session = manager.create_session()
     (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
 
-    completer = AgentCompleter(agents=["agent1"], session_manager=manager)
+    completer = CompletionEngine(agents=["agent1"], session_manager=manager)
     completions = _complete("/session export ", completer)
     names = [c.text for c in completions]
 
@@ -923,12 +887,9 @@ def test_get_completions_for_session_export(tmp_path: Path, settings_override: A
 
 
 def test_get_completions_for_session_export_options() -> None:
-    completer = AgentCompleter(agents=["agent1"])
-    doc = Document(
-        "/session export latest --",
-        cursor_position=len("/session export latest --"),
-    )
-    completions = list(completer.get_completions(doc, None))
+    completer = CompletionEngine(agents=["agent1"])
+    doc = "/session export latest --"
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
 
     assert "--output" in names
@@ -941,7 +902,7 @@ def test_get_completions_for_session_export_options() -> None:
 
 
 def test_get_completions_for_session_export_privacy_filter_values() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     device_names = _complete_names("/session export latest --privacy-filter-device c", completer)
 
@@ -956,7 +917,7 @@ def test_no_home_session_completion_does_not_create_session_storage(
 ) -> None:
     home = tmp_path / "env"
     settings_override({"home": str(home)}, reset_session_mgr=True)
-    completer = AgentCompleter(agents=["agent1"], no_home_mode=True)
+    completer = CompletionEngine(agents=["agent1"], no_home_mode=True)
     completions = _complete("/resume ", completer)
 
     assert completions == []
@@ -965,7 +926,7 @@ def test_no_home_session_completion_does_not_create_session_storage(
 
 def test_live_resume_prefill_without_session_manager(settings_override: Any) -> None:
     settings_override({"session_history": False}, reset_session_mgr=True)
-    completer = AgentCompleter(agents=["agent1"], live_mode=True)
+    completer = CompletionEngine(agents=["agent1"])
     assert _complete("/resume 261201-1313-aa13", completer) == []
 
 
@@ -983,7 +944,7 @@ def test_session_completion_uses_shared_title_extraction(
         }
     )
 
-    completer = AgentCompleter(agents=["agent1"], session_manager=manager)
+    completer = CompletionEngine(agents=["agent1"], session_manager=manager)
     completions = list(completer._complete_session_ids(""))
 
     completion = next(item for item in completions if item.text == session.session_id)
@@ -993,7 +954,7 @@ def test_session_completion_uses_shared_title_extraction(
 
 
 def test_rename_alias_is_completed() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     completions = _complete("/ren", completer)
 
@@ -1011,7 +972,7 @@ def test_session_resume_completion_excludes_current_session(
     previous = manager.create_session(metadata={"title": "Previous"})
     current = manager.create_session(metadata={"title": "Current"})
 
-    completer = AgentCompleter(agents=["agent1"], session_manager=manager)
+    completer = CompletionEngine(agents=["agent1"], session_manager=manager)
     resume_names = _complete_names("/session resume ", completer)
 
     export_names = _complete_names("/session export ", completer)
@@ -1034,7 +995,7 @@ def test_session_resume_completion_preserves_long_title_for_wide_terminals(
     target = manager.create_session(metadata={"title": long_title})
     manager.create_session(metadata={"title": "current"})
 
-    completer = AgentCompleter(agents=["agent1"], session_manager=manager)
+    completer = CompletionEngine(agents=["agent1"], session_manager=manager)
     completions = list(completer._complete_session_ids("", include_current=False))
     item = next(c for c in completions if c.text == target.session_id)
     assert long_title in item.display_meta_text
@@ -1273,14 +1234,9 @@ def test_catalogued_command_aliases_complete_from_prefix(
     command_text: str,
     expected_alias: str,
 ) -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
-    completions = list(
-        completer.get_completions(
-            Document(command_text, cursor_position=len(command_text)),
-            None,
-        )
-    )
+    completions = list(completer.complete(command_text))
     metadata = {completion.text: completion.display_meta_text for completion in completions}
 
     assert expected_alias in metadata
@@ -1299,14 +1255,9 @@ def test_marketplace_add_completions_use_catalogued_options(
     command_text: str,
     expected_options: set[str],
 ) -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
-    completions = list(
-        completer.get_completions(
-            Document(command_text, cursor_position=len(command_text)),
-            None,
-        )
-    )
+    completions = list(completer.complete(command_text))
     names = {completion.text for completion in completions}
 
     assert expected_options <= names
@@ -1339,27 +1290,17 @@ def test_managed_command_completions_use_catalogued_options(
         for option_name in option.aliases
         if option_name.startswith("-") and not option_name.startswith("--")
     }
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     command_text = f"/{command_name} {action_name} --"
-    completions = list(
-        completer.get_completions(
-            Document(command_text, cursor_position=len(command_text)),
-            None,
-        )
-    )
+    completions = list(completer.complete(command_text))
     names = {completion.text for completion in completions}
 
     assert expected_long_options <= names
 
     if expected_short_options:
         command_text = f"/{command_name} {action_name} -"
-        completions = list(
-            completer.get_completions(
-                Document(command_text, cursor_position=len(command_text)),
-                None,
-            )
-        )
+        completions = list(completer.complete(command_text))
         names = {completion.text for completion in completions}
 
         assert expected_short_options <= names
@@ -1375,20 +1316,15 @@ def test_managed_command_completions_use_catalogued_options(
     ],
 )
 def test_process_command_completions(command_text: str, expected: set[str]) -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
-    completions = list(
-        completer.get_completions(
-            Document(command_text, cursor_position=len(command_text)),
-            None,
-        )
-    )
+    completions = list(completer.complete(command_text))
 
     assert {completion.text for completion in completions} == expected
 
 
 def test_command_completion_descriptions_avoid_parenthetical_plurals() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     assert all(
         description is None or "(s)" not in description
@@ -1397,7 +1333,7 @@ def test_command_completion_descriptions_avoid_parenthetical_plurals() -> None:
 
 
 def test_catalogued_command_completion_descriptions_use_catalog_actions() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     for command_name in (
         "model",
@@ -1428,57 +1364,37 @@ def test_catalogued_command_completion_descriptions_use_catalog_actions() -> Non
 
 
 def test_get_completions_for_subagents_actions() -> None:
-    completer = AgentCompleter(agents=["agent1"])
-    doc = Document("/subagents ", cursor_position=len("/subagents "))
+    completer = CompletionEngine(agents=["agent1"])
+    doc = "/subagents "
 
-    names = [completion.text for completion in completer.get_completions(doc, None)]
+    names = [completion.text for completion in completer.complete(doc)]
 
     assert names == ["list", "status", "on", "off", "toggle", "help"]
 
 
 def test_top_level_completion_includes_canonical_model_and_check() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
-    completions = list(
-        completer.get_completions(
-            Document("/mo", cursor_position=len("/mo")),
-            None,
-        )
-    )
+    completions = list(completer.complete("/mo"))
     names = [completion.text for completion in completions]
     assert "model" in names
     assert "models" not in names
 
-    completions = list(
-        completer.get_completions(
-            Document("/ch", cursor_position=len("/ch")),
-            None,
-        )
-    )
+    completions = list(completer.complete("/ch"))
     names = [completion.text for completion in completions]
     assert "check" in names
 
-    completions = list(
-        completer.get_completions(
-            Document("/co", cursor_position=len("/co")),
-            None,
-        )
-    )
+    completions = list(completer.complete("/co"))
     names = [completion.text for completion in completions]
     assert "commands" in names
 
-    completions = list(
-        completer.get_completions(
-            Document("/en", cursor_position=len("/en")),
-            None,
-        )
-    )
+    completions = list(completer.complete("/en"))
     names = [completion.text for completion in completions]
     assert "environment" in names
 
 
 def test_get_completions_for_model_subcommands() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     completions = _complete("/model ", completer)
     names = [c.text for c in completions]
@@ -1521,46 +1437,35 @@ def test_get_completions_for_model_command_include_help_aliases() -> None:
 
 
 def test_get_completions_for_model_catalog_provider_and_flag() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     completions = _complete("/model catalog a", completer)
     names = [c.text for c in completions]
     assert "anthropic" in names
 
-    doc = Document(
-        "/model catalog anthropic --", cursor_position=len("/model catalog anthropic --")
-    )
-    completions = list(completer.get_completions(doc, None))
+    doc = "/model catalog anthropic --"
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
     assert "--all" in names
 
 
 def test_get_completions_for_model_references_flags_and_target_values() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
-    doc = Document(
-        "/model references set $system.fast claude-haiku-4-5 --",
-        cursor_position=len("/model references set $system.fast claude-haiku-4-5 --"),
-    )
-    completions = list(completer.get_completions(doc, None))
+    doc = "/model references set $system.fast claude-haiku-4-5 --"
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
     assert "--dry-run" in names
     assert "--target" in names
 
-    doc = Document(
-        "/model references unset $system.fast --target ",
-        cursor_position=len("/model references unset $system.fast --target "),
-    )
-    completions = list(completer.get_completions(doc, None))
+    doc = "/model references unset $system.fast --target "
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
     assert "env" in names
     assert "project" in names
 
-    doc = Document(
-        "/model references unset $system.fast --target P",
-        cursor_position=len("/model references unset $system.fast --target P"),
-    )
-    completions = list(completer.get_completions(doc, None))
+    doc = "/model references unset $system.fast --target P"
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
     assert names == ["project"]
 
@@ -1584,22 +1489,23 @@ def test_get_completions_for_model_references_suppresses_duplicate_target_flag(
 
 
 def test_get_completions_for_mcp_subcommands() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     completions = _complete("/mcp ", completer)
     names = [c.text for c in completions]
 
-    assert names == list(MCP_TOP_LEVEL_ACTION_DESCRIPTIONS)
+    assert {"cache", "attach", "connect", "disconnect", "reconnect"} <= set(names)
+    assert not {"list", "status"}.intersection(names)
 
-    uppercase_doc = Document("/MCP ", cursor_position=len("/MCP "))
-    uppercase_completions = list(completer.get_completions(uppercase_doc, None))
+    uppercase_doc = "/MCP "
+    uppercase_completions = list(completer.complete(uppercase_doc))
     uppercase_names = [c.text for c in uppercase_completions]
 
     assert "connect" in uppercase_names
 
 
 def test_mcp_cache_completes_controls_modes_and_attached_servers() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_McpAgentStub(["docs"]))),
@@ -1611,7 +1517,7 @@ def test_mcp_cache_completes_controls_modes_and_attached_servers() -> None:
 
 def test_get_completions_for_mcp_disconnect_servers() -> None:
     provider = _ProviderStub(_McpAgentStub(["local", "docs"]))
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", provider),
@@ -1625,7 +1531,7 @@ def test_get_completions_for_mcp_disconnect_servers() -> None:
 
 def test_get_completions_for_mcp_reconnect_servers() -> None:
     provider = _ProviderStub(_McpAgentStub(["local", "docs"]))
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", provider),
@@ -1637,26 +1543,63 @@ def test_get_completions_for_mcp_reconnect_servers() -> None:
     assert "docs" in names
 
 
-def test_get_completions_for_mcp_connect_flags() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+def test_failed_target_completes_for_retry_or_dismissal_not_cache() -> None:
+    from tests.support.mcp_lifecycle import inventory_with_failure
 
-    doc = Document(
-        "/mcp connect npx demo-server --re",
-        cursor_position=len("/mcp connect npx demo-server --re"),
+    inventory = inventory_with_failure(attached="ready", failed="internal", name="broken")
+    agent = SimpleNamespace(
+        aggregator=SimpleNamespace(list_attached_servers=lambda: ["ready"]),
+        mcp_server_inventory=lambda: inventory,
     )
-    completions = list(completer.get_completions(doc, None))
+    completer = CompletionEngine(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=cast("AgentApp", _ProviderStub(agent)),
+    )
+    assert [c.text for c in _complete("/mcp reconnect b", completer)] == ["broken"]
+    assert [c.text for c in _complete("/mcp disconnect b", completer)] == ["broken"]
+    assert not _complete("/mcp cache clear b", completer)
+
+    inventory = inventory_with_failure(attached="docs", failed="card_docs", name="docs")
+    for action in ("disconnect", "reconnect"):
+        assert [c.text for c in _complete(f"/mcp {action} d", completer)] == [
+            "'docs [docs]'",
+            "'docs [card_docs]'",
+        ]
+    assert [c.text for c in _complete("/mcp cache clear d", completer)] == ["'docs [docs]'"]
+
+
+def test_attach_completion_round_trips_the_detached_label_not_the_active_alias() -> None:
+    from fast_agent.mcp.server_lifecycle import ServerLifecycle
+
+    servers = ServerLifecycle(["docs", "card_docs"])
+    servers.begin("card_docs", MCPServerSettings(name="docs", command="two"))
+    servers.attach("card_docs")
+    inventory = servers.inventory(lambda _: "docs")
+    agent = SimpleNamespace(mcp_server_inventory=lambda: inventory)
+    completer = CompletionEngine(
+        agents=["agent1"],
+        current_agent="agent1",
+        agent_provider=cast("AgentApp", _ProviderStub(agent)),
+    )
+    assert [c.text for c in _complete("/mcp attach d", completer)] == ["'docs [docs]'"]
+
+
+def test_get_completions_for_mcp_connect_flags() -> None:
+    completer = CompletionEngine(agents=["agent1"])
+
+    doc = "/mcp connect npx demo-server --re"
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
 
     assert "--reconnect" in names
 
 
 def test_get_completions_for_mcp_connect_flags_include_parser_aliases() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
-    doc = Document(
-        "/mcp connect npx demo-server ", cursor_position=len("/mcp connect npx demo-server ")
-    )
-    completions = list(completer.get_completions(doc, None))
+    doc = "/mcp connect npx demo-server "
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
 
     assert "-n" in names
@@ -1670,7 +1613,7 @@ def test_get_completions_for_mcp_connect_hides_flags_before_target() -> None:
 
 
 def test_mcp_connect_context_tracks_flag_values_and_targets() -> None:
-    context = AgentCompleter._mcp_connect_context("npx demo-server --name ")
+    context = CompletionEngine._mcp_connect_context("npx demo-server --name ")
 
     assert context.context == "flag_value"
     assert context.target_count == 2
@@ -1679,7 +1622,7 @@ def test_mcp_connect_context_tracks_flag_values_and_targets() -> None:
 
 @pytest.mark.parametrize("flag", ["--auth", "--timeout", "--name", "-n"])
 def test_mcp_connect_context_waits_for_value_flags(flag: str) -> None:
-    context = AgentCompleter._mcp_connect_context(f"npx demo-server {flag} ")
+    context = CompletionEngine._mcp_connect_context(f"npx demo-server {flag} ")
 
     assert context.context == "flag_value"
     assert context.target_count == 2
@@ -1687,7 +1630,7 @@ def test_mcp_connect_context_waits_for_value_flags(flag: str) -> None:
 
 @pytest.mark.parametrize("flag", ["--auth=token", "--name=docs", "--timeout=7"])
 def test_mcp_connect_context_ignores_inline_value_flags_as_target(flag: str) -> None:
-    context = AgentCompleter._mcp_connect_context(f"npx demo-server {flag} --")
+    context = CompletionEngine._mcp_connect_context(f"npx demo-server {flag} --")
 
     assert context.context == "flag"
     assert context.target_count == 2
@@ -1741,11 +1684,11 @@ def test_runtime_mcp_servers_does_not_swallow_registry_target_failures(
         raise RuntimeError("target formatting failed")
 
     monkeypatch.setattr(
-        AgentCompleter,
+        CompletionEngine,
         "_configured_mcp_server_target",
         staticmethod(fail_target),
     )
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(Agent())),
@@ -1771,13 +1714,13 @@ def test_settings_mcp_servers_does_not_swallow_registry_target_failures(
         raise RuntimeError("target formatting failed")
 
     monkeypatch.setattr(
-        AgentCompleter,
+        CompletionEngine,
         "_configured_mcp_server_target",
         staticmethod(fail_target),
     )
 
     with pytest.raises(RuntimeError, match="target formatting failed"):
-        AgentCompleter(agents=["agent1"])._settings_mcp_servers()
+        CompletionEngine(agents=["agent1"])._settings_mcp_servers()
 
 
 def test_get_completions_for_mcp_attach_configured_url_server_shows_url(monkeypatch) -> None:
@@ -1844,13 +1787,46 @@ def test_get_completions_for_connect_alias_shows_configured_servers(monkeypatch)
     assert docs_completion.display_meta_text == "echo"
 
 
-def test_get_completions_for_connect_alias_connect_flags() -> None:
-    completer = AgentCompleter(agents=["agent1"])
-
-    doc = Document(
-        "/connect npx demo-server --re", cursor_position=len("/connect npx demo-server --re")
+def test_connect_flag_menu_respects_the_selected_server_and_earlier_options(monkeypatch) -> None:
+    monkeypatch.delenv("FAST_AGENT_HOME", raising=False)
+    settings = Settings(
+        mcp=MCPSettings(
+            servers={
+                "west docs": MCPServerSettings(url="https://west.example.org/mcp"),
+                "local": MCPServerSettings(command="demo"),
+                "fixed": MCPServerSettings(
+                    url="https://example.org/mcp", auth=MCPServerAuthSettings(oauth=False)
+                ),
+            }
+        )
     )
-    completions = list(completer.get_completions(doc, None))
+    monkeypatch.setattr(config_module, "_settings", settings)
+
+    saved = "/connect 'west docs' "
+    flags = _complete_names(saved)
+    assert "--oauth" in flags and "--no-oauth" in flags
+    assert "--timeout" in flags and "--reconnect" in flags
+    assert not {"--auth", "--protocol", "--name", "-n"}.intersection(flags)
+    after = _complete_names(saved + "--timeout=5 --no-oauth ")
+    assert "--reconnect" in after and not {"--oauth", "--no-oauth", "--timeout"}.intersection(after)
+    for key in ("local", "fixed"):
+        flags = _complete_names(f"/connect {key} ")
+        assert "--timeout" in flags and "--oauth" not in flags and "--no-oauth" not in flags
+
+    # Ad-hoc connections still support naming, protocol and URL authentication.
+    url = "/connect https://example.org/mcp "
+    flags = _complete_names(url)
+    assert "--auth" in flags and "--protocol" in flags and "--name" in flags
+    assert "--name" not in _complete_names(url + "-n docs ")
+    assert "--oauth" not in _complete_names(url + "--auth ${TOKEN} ")
+    assert not _complete_names("/mcp connect uvx package -- --re")
+
+
+def test_get_completions_for_connect_alias_connect_flags() -> None:
+    completer = CompletionEngine(agents=["agent1"])
+
+    doc = "/connect npx demo-server --re"
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
 
     assert "--reconnect" in names
@@ -1974,7 +1950,7 @@ def test_get_completions_for_skills_registry_includes_mcp_registry() -> None:
     )
     update_global_settings(override)
     try:
-        completer = AgentCompleter(
+        completer = CompletionEngine(
             agents=["agent1"],
             current_agent="agent1",
             agent_provider=cast("AgentApp", _ProviderStub(_McpSkillRegistryAgentStub())),
@@ -1989,7 +1965,7 @@ def test_get_completions_for_skills_registry_includes_mcp_registry() -> None:
 
 
 def test_get_completions_for_skills_registry_completes_mcp_server_name() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_McpSkillRegistryAgentStub())),
@@ -2001,7 +1977,7 @@ def test_get_completions_for_skills_registry_completes_mcp_server_name() -> None
 
 
 def test_get_completions_for_skills_registry_completes_mcp_source_uri() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_McpSkillRegistryAgentStub())),
@@ -2251,7 +2227,7 @@ def test_get_completions_for_plugins_remove_uses_selected_scope_and_local_indice
     old_settings = get_settings()
     get_settings(config_path=str(config_path))
     try:
-        completer = AgentCompleter(agents=["agent1"])
+        completer = CompletionEngine(agents=["agent1"])
 
         default_names = _complete_names("/plugins remove ", completer)
         assert "global-b" in default_names
@@ -2293,7 +2269,7 @@ def test_get_completions_for_plugins_update_includes_global_and_disambiguates_na
     old_settings = get_settings()
     get_settings(config_path=str(config_path))
     try:
-        completer = AgentCompleter(agents=["agent1"])
+        completer = CompletionEngine(agents=["agent1"])
         completions = _complete("/plugins update ", completer)
         names = [completion.text for completion in completions]
 
@@ -2301,13 +2277,8 @@ def test_get_completions_for_plugins_update_includes_global_and_disambiguates_na
         assert "shared" not in names
         assert {"1", "2", "3"} <= set(names)
 
-        global_doc = Document(
-            "/plugins update --global ",
-            cursor_position=len("/plugins update --global "),
-        )
-        global_names = [
-            completion.text for completion in completer.get_completions(global_doc, None)
-        ]
+        global_doc = "/plugins update --global "
+        global_names = [completion.text for completion in completer.complete(global_doc)]
 
         assert "global-only" in global_names
         assert "shared" in global_names
@@ -2428,7 +2399,7 @@ def test_complete_agent_card_files_finds_md_and_yaml(
     (tmp_path / "agent.yml").touch()
     (tmp_path / "agent.txt").touch()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
@@ -2456,13 +2427,10 @@ def test_get_completions_for_card_command(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_get_completions_for_card_command_flags() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
-    doc = Document(
-        "/card load agent.md --",
-        cursor_position=len("/card load agent.md --"),
-    )
-    completions = list(completer.get_completions(doc, None))
+    doc = "/card load agent.md --"
+    completions = list(completer.complete(doc))
     names = [completion.text for completion in completions]
 
     assert names == ["--as-tool"]
@@ -2474,7 +2442,7 @@ def test_get_completions_skips_hidden_files(tmp_path: Path, monkeypatch: pytest.
     (tmp_path / ".hidden.json").touch()
     (tmp_path / "visible.json").touch()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
@@ -2492,7 +2460,7 @@ def test_completion_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     subdir = tmp_path / "subdir"
     subdir.mkdir()
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     monkeypatch.chdir(tmp_path)
 
@@ -2531,7 +2499,7 @@ def test_command_completions_normalize_case_without_stripping_buffer() -> None:
 
 def test_agent_completions_still_work():
     """Test that agent completions still work."""
-    completer = AgentCompleter(agents=["test_agent", "other_agent"])
+    completer = CompletionEngine(agents=["test_agent", "other_agent"])
 
     # Simulate typing "@test"
     completions = _complete("@TEST", completer)
@@ -2542,7 +2510,7 @@ def test_agent_completions_still_work():
 
 
 def test_resource_mention_server_completion() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionAgentStub())),
@@ -2554,7 +2522,7 @@ def test_resource_mention_server_completion() -> None:
 
 
 def test_resource_mention_server_completion_filters_connected_resource_servers() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionFilteredAgentStub())),
@@ -2570,7 +2538,7 @@ def test_resource_mention_server_completion_filters_connected_resource_servers()
 
 
 def test_resource_mention_builtin_attachment_server_completion_meta() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionFilteredAgentStub())),
@@ -2585,7 +2553,7 @@ def test_resource_mention_builtin_attachment_server_completion_meta() -> None:
 
 
 def test_resource_mention_resource_and_template_completion() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionAgentStub())),
@@ -2619,7 +2587,7 @@ def test_resource_mention_local_file_completion_uses_completer_cwd() -> None:
         (shell_base / "shell note.txt").write_text("shell", encoding="utf-8")
         (process_base / "process note.txt").write_text("process", encoding="utf-8")
 
-        completer = AgentCompleter(agents=["agent1"], cwd=shell_base)
+        completer = CompletionEngine(agents=["agent1"], cwd=shell_base)
         original_cwd = os.getcwd()
         try:
             os.chdir(process_base)
@@ -2642,9 +2610,9 @@ def test_resource_mention_url_completion_offers_http_schemes() -> None:
 
 
 def test_server_result_list_validates_result_shape() -> None:
-    assert AgentCompleter._server_result_list(object(), "demo") == []
-    assert AgentCompleter._server_result_list({"demo": "not-list"}, "demo") == []
-    assert AgentCompleter._server_result_list({"demo": ["one", 2]}, "demo") == ["one", 2]
+    assert CompletionEngine._server_result_list(object(), "demo") == []
+    assert CompletionEngine._server_result_list({"demo": "not-list"}, "demo") == []
+    assert CompletionEngine._server_result_list({"demo": ["one", 2]}, "demo") == ["one", 2]
 
 
 def test_attach_command_completion_offers_clear_and_paths() -> None:
@@ -2671,7 +2639,7 @@ def test_attach_command_completion_uses_completer_cwd() -> None:
         (shell_base / "two words.pdf").write_bytes(b"%PDF-1.4")
         (process_base / "temp.pdf").write_bytes(b"%PDF-1.4")
 
-        completer = AgentCompleter(agents=["agent1"], cwd=shell_base)
+        completer = CompletionEngine(agents=["agent1"], cwd=shell_base)
         original_cwd = os.getcwd()
         try:
             os.chdir(process_base)
@@ -2703,7 +2671,7 @@ def test_attach_command_completion_offers_clear_hint() -> None:
 def test_attach_command_completion_quotes_windows_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("fast_agent.utils.commandline.os.name", "nt")
 
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
     completion = Completion(
         r"C:\Program Files\Tool\tool.exe",
         start_position=0,
@@ -2726,23 +2694,21 @@ def test_attach_command_completion_quotes_windows_paths(monkeypatch: pytest.Monk
 
 
 def test_resource_mention_argument_value_completion() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionAgentStub())),
     )
 
-    doc = Document(
-        "^demo:repo://items/{id}{id=7", cursor_position=len("^demo:repo://items/{id}{id=7")
-    )
-    completions = list(completer.get_completions(doc, None))
+    doc = "^demo:repo://items/{id}{id=7"
+    completions = list(completer.complete(doc))
     names = [c.text for c in completions]
 
     assert "789" in names
 
 
 def test_resource_mention_template_uri_with_balanced_placeholders_still_completes() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionAgentStub())),
@@ -2755,7 +2721,7 @@ def test_resource_mention_template_uri_with_balanced_placeholders_still_complete
 
 
 def test_resource_mention_argument_name_completion_supports_camel_case_placeholders() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionAgentStub())),
@@ -2768,7 +2734,7 @@ def test_resource_mention_argument_name_completion_supports_camel_case_placehold
 
 
 def test_resource_mention_argument_name_completion_supports_rfc6570_path_expressions() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionAgentStub())),
@@ -2781,7 +2747,7 @@ def test_resource_mention_argument_name_completion_supports_rfc6570_path_express
 
 
 def test_resource_mention_argument_name_completion_for_later_segments() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(_MentionAgentStub())),
@@ -2796,7 +2762,7 @@ def test_resource_mention_argument_name_completion_for_later_segments() -> None:
 
 def test_resource_mention_argument_value_completion_receives_context_args() -> None:
     mention_agent = _MentionAgentStub()
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=cast("AgentApp", _ProviderStub(mention_agent)),
@@ -2825,7 +2791,7 @@ async def _async_identity(value):
 
 @pytest.mark.asyncio
 async def test_run_async_completion_uses_owner_loop_from_worker_thread() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     result = await run_in_thread(
         lambda: completer._run_async_completion(lambda: _async_identity("ok"))
@@ -2836,7 +2802,7 @@ async def test_run_async_completion_uses_owner_loop_from_worker_thread() -> None
 
 @pytest.mark.asyncio
 async def test_run_async_completion_on_owner_loop_does_not_create_coroutine() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
     calls = 0
 
     def create_awaitable():
@@ -2854,7 +2820,6 @@ async def test_run_async_completion_on_owner_loop_does_not_create_coroutine() ->
 async def test_lazy_agent_completer_preserves_owner_loop_across_worker_thread() -> None:
     from fast_agent.commands.context import StaticAgentProvider
     from fast_agent.tools.tool_surface import ToolSurface
-    from fast_agent.ui.prompt.input import build_lazy_agent_completer
     from tests.unit.fast_agent.ui.test_tool_mentions import _ToolAgent
 
     owner_loop = asyncio.get_running_loop()
@@ -2867,15 +2832,14 @@ async def test_lazy_agent_completer_preserves_owner_loop_across_worker_thread() 
             return await super().tool_surface()
 
     provider = StaticAgentProvider({"agent1": _LoopBoundAgent()})
-    lazy_completer = build_lazy_agent_completer(
+    completer = CompletionEngine(
+        owner_loop=asyncio.get_running_loop(),
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=provider,
     )
 
-    completions = await run_in_thread(
-        lambda: list(lazy_completer.get_completions(Document("/tools "), CompleteEvent()))
-    )
+    completions = await run_in_thread(lambda: list(completer.complete("/tools ")))
 
     assert observed_loops == [owner_loop]
     assert "select" in {completion.text for completion in completions}
@@ -2883,7 +2847,7 @@ async def test_lazy_agent_completer_preserves_owner_loop_across_worker_thread() 
 
 @pytest.mark.asyncio
 async def test_run_async_completion_without_owner_loop_times_out() -> None:
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
     completer._owner_loop = None
     completer._completion_wait_timeout_seconds = 0.05
 
@@ -2896,7 +2860,7 @@ async def test_run_async_completion_without_owner_loop_times_out() -> None:
 async def test_run_async_completion_does_not_migrate_when_owner_loop_stopped() -> None:
     stopped_loop = asyncio.new_event_loop()
     stopped_loop.close()
-    completer = AgentCompleter(agents=["agent1"], owner_loop=stopped_loop)
+    completer = CompletionEngine(agents=["agent1"], owner_loop=stopped_loop)
     calls = 0
 
     def create_awaitable():
@@ -2914,7 +2878,7 @@ async def test_run_async_completion_does_not_migrate_when_owner_loop_stopped() -
 async def test_plugin_completion_uses_owner_loop_from_worker_thread() -> None:
     owner_loop = asyncio.get_running_loop()
     observed_loops: list[asyncio.AbstractEventLoop] = []
-    completer = AgentCompleter(agents=["agent1"])
+    completer = CompletionEngine(agents=["agent1"])
 
     from fast_agent.command_actions.models import PluginCommandCompletion
 
@@ -2938,7 +2902,6 @@ async def test_tools_completion_uses_cached_surface_without_network_or_status_ca
     from fast_agent.commands.context import StaticAgentProvider
     from fast_agent.mcp.definition_tags import ServerToolCacheState
     from fast_agent.mcp.mcp_aggregator import NamespacedTool
-    from fast_agent.ui.prompt.input import build_lazy_agent_completer
 
     agent = McpAgent(config=AgentConfig(name="agent1", servers=["huggingface_co"]))
     forbidden_calls: list[str] = []
@@ -2962,22 +2925,23 @@ async def test_tools_completion_uses_cached_surface_without_network_or_status_ca
     agent._aggregator.collect_server_status = fail_status  # type: ignore[method-assign]
 
     provider = StaticAgentProvider({"agent1": agent})
-    lazy_completer = build_lazy_agent_completer(
+    completer = CompletionEngine(
+        owner_loop=asyncio.get_running_loop(),
         agents=["agent1"],
         current_agent="agent1",
         agent_provider=provider,
     )
 
     # Cold agent: zero load/refresh/status calls.
-    cold = await run_in_thread(
-        lambda: list(lazy_completer.get_completions(Document("/tools view "), CompleteEvent()))
-    )
+    cold = await run_in_thread(lambda: list(completer.complete("/tools view ")))
     assert cold == []
     assert forbidden_calls == []
 
     # Warmed bypass/partial server: returns cached tool name with zero refresh/status calls.
     tool = Tool(name="hf_jobs", description="Run HF jobs", input_schema={"type": "object"})
-    agent._aggregator._attached_server_names.append("huggingface_co")
+    from tests.support.mcp_lifecycle import seed_attachment
+
+    seed_attachment(agent._aggregator, "huggingface_co")
     agent._aggregator._server_cache_states["huggingface_co"] = ServerToolCacheState(
         server_name="huggingface_co",
         mode="bypass",
@@ -2989,9 +2953,7 @@ async def test_tools_completion_uses_cached_surface_without_network_or_status_ca
         namespaced_tool_name="huggingface_co__hf_jobs",
     )
 
-    warmed = await run_in_thread(
-        lambda: list(lazy_completer.get_completions(Document("/tools view hf"), CompleteEvent()))
-    )
+    warmed = await run_in_thread(lambda: list(completer.complete("/tools view hf")))
     assert "huggingface_co__hf_jobs" in {completion.text for completion in warmed}
     assert forbidden_calls == []
 
@@ -3074,27 +3036,22 @@ async def test_events_command_completions_subcommands_servers_events_args_and_id
     aggregator = _EventAggregator()
     agent = SimpleNamespace(aggregator=aggregator)
     provider = StaticAgentProvider({"main": agent})
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["main"],
         agent_provider=cast("AgentApp", provider),
         current_agent="main",
     )
 
     def _complete(text: str) -> list[str]:
-        return [
-            completion.text
-            for completion in completer.get_completions(Document(text), CompleteEvent())
-        ]
+        return [completion.text for completion in completer.complete(text)]
 
     # 1. Subcommands
-    assert set(_complete("/events ")) == {"list", "subscribe", "poll", "unsubscribe", "select"}
+    assert set(_complete("/events ")) == {"list", "subscribe", "poll", "unsubscribe"}
 
     # 2. Events-capable servers for list and subscribe (spaces quoted via shlex.quote)
     assert _complete("/events list ") == ["jobs", "'my jobs'"]
     assert _complete("/events subscribe ") == ["jobs", "'my jobs'"]
-    quoted_completions = list(
-        completer.get_completions(Document("/events subscribe 'my"), CompleteEvent())
-    )
+    quoted_completions = list(completer.complete("/events subscribe 'my"))
     assert [(c.text, c.start_position) for c in quoted_completions] == [("'my jobs'", -3)]
 
     # 3. Uncached descriptors: never blocks, schedules background fetch
@@ -3177,12 +3134,12 @@ def test_prompt_command_completes_mcp_prompts_alongside_subcommands() -> None:
                 ],
             }
 
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["agent"],
         current_agent="agent",
         agent_provider=cast("Any", _ProviderStub(_PromptAgent())),
     )
-    all_completions = list(completer.get_completions(Document("/prompt "), CompleteEvent()))
+    all_completions = list(completer.complete("/prompt "))
     assert [c.text for c in all_completions] == [
         "tasks_test_plan",
         "tasks-list",
@@ -3193,5 +3150,5 @@ def test_prompt_command_completes_mcp_prompts_alongside_subcommands() -> None:
     ]
     assert "tasks · Walk through MCP Tasks" in str(all_completions[0].display_meta_text)
 
-    filtered = list(completer.get_completions(Document("/prompt tas"), CompleteEvent()))
+    filtered = list(completer.complete("/prompt tas"))
     assert [c.text for c in filtered] == ["tasks_test_plan", "tasks-list"]

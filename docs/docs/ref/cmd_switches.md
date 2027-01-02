@@ -24,7 +24,6 @@ When running a **fast-agent** application (typically `uv run agent.py`), you hav
 | `-m, --message MESSAGE` | Send a single message to the agent and exit | `--message "Hello world"` |
 | `-p, --prompt-file <path-or-uri>` | Load and apply a prompt file from a path, HTTP(S) URL, `file://` URI, or `hf://` URI | `--prompt-file conversation.txt` |
 | `--quiet` | Disable progress display, tool and message logging | `--quiet` |
-| `--tui` | Use the classic interactive interface (removed in 0.12.0) | `--tui` |
 | `--version` | Show version and exit | `--version` |
 | `--transport {http,stdio,acp,a2a}` | Transport protocol; enabling it also turns on server mode | `--transport http` |
 | `--port PORT` | Port for HTTP server (default: 8000) | `--port 8080` |
@@ -87,17 +86,17 @@ This is particularly useful when:
 - Building GUI applications where command line arguments aren't relevant
 - Creating applications with custom argument parsing requirements
 
-For the classic prompt from Python during 0.11.x, call
-`await agent.interactive(live=False)` on the agent app.
-
+To start in scrollback from Python on a POSIX terminal, call
+`await agent.interactive(live_mode="scrollback")` on the agent app.
 
 ## fast-agent go Command
 
 The `fast-agent go` command runs interactive agents and one-shot prompts
-without creating a Python file. On a capable interactive terminal it defaults
-to Live fullscreen; use `--live-mode scrollback` for native terminal history
-or `--tui` for the classic interactive interface during 0.11.x. See the
-[`go` terminal display options](go_command.md#terminal-display).
+without creating a Python file. [Omit `go` when passing run options](go_command.md#usage),
+for example `fast-agent -m "Hello"`. With no arguments, `fast-agent` shows the
+command overview. On a capable interactive terminal `go` defaults
+to Live fullscreen. On POSIX, use `--live-mode scrollback` for native terminal history.
+See the [`go` terminal display options](go_command.md#terminal-display).
 
 For ephemeral runs with no implicit home side effects, use `--no-home`.
 
@@ -170,15 +169,16 @@ fast-agent session prune --empty
 This preserves sessions with history, titles, previews, or pins and skips
 sessions currently owned by another fast-agent process.
 
-Fork the latest committed checkpoint without stopping its active owner:
+Set `SESSION_ID` to the source session ID to fork its latest committed checkpoint
+without stopping the active owner. Omit `--title` if you don't need a custom title.
 
 ```bash
-fast-agent session fork <session-id> [--title "Branch title"]
+fast-agent session fork "$SESSION_ID" --title "Branch title"
 ```
 
 Resuming an active session fails with owner details rather than opening a
 second writer. Wait for the owner to exit or fork its latest committed
-checkpoint. Do not delete files under `sessions/.locks/`; lock-file presence
+checkpoint. Do not delete files under `sessions-v9/.locks/`; lock-file presence
 alone does not mean a session is active.
 
 ## fast-agent check Command
@@ -198,28 +198,21 @@ fast-agent check show --secrets
 
 ## fast-agent model Command
 
-Use `fast-agent model` for interactive model onboarding flows:
+To choose a model for one chat, run
+[`fast-agent go --model`](../models/index.md#selecting-a-model).
+The `model` commands manage saved names and model definitions.
 
-```bash
-# Configure or update namespaced model references
-fast-agent model setup
+| Command | Result |
+| --- | --- |
+| [`fast-agent model setup`](../models/index.md#set-a-model-reference) | Pick a reference, then assign a model. Use `--dry-run` for a preview. |
+| `fast-agent model doctor` | Inspect readiness and unresolved references. |
+| [`fast-agent model export --dry-run`](../models/model_overlays.md#export-a-catalog-entry) | Search the built-in catalog and preview an overlay. Omit `--dry-run` to save. |
+| [`fast-agent model llamacpp`](../models/providers/llamacpp.md#persisted-and-remote-overlays) | Choose a server model and save its connection as an overlay. |
+| `fast-agent model llamacpp list` | Show discovered models. Use `--url http://localhost:9931` to select a server. |
 
-# Inspect reference resolution and onboarding readiness
-fast-agent model doctor
-
-# Connect directly to a running local llama.cpp server (probes :9931 then :8080)
-fast-agent local
-fast-agent --local --attach screenshot.png -m "Describe this image"
-
-# Interactively discover llama.cpp models (probes LLAMA_ARG_HOST/PORT, :9931, :8080 when --url is omitted)
-fast-agent model llamacpp
-
-# List discovered llama.cpp models (auto-probes local ports, or pass --url)
-fast-agent model llamacpp list
-fast-agent model llamacpp list --url http://localhost:9931
-```
-
-For overlay manifests and llama.cpp import details, see [Model Overlays](../models/model_overlays/).
+Use [`fast-agent local --model`](../models/providers/llamacpp.md#everyday-usage)
+to pick a llama.cpp model just for this run. In scripts, pass a name directly
+or use `fast-agent model llamacpp list --json` for discovery.
 
 ## fast-agent scaffold Command
 

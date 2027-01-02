@@ -8,8 +8,11 @@ ptc:
   direct_tools: []
   nested_tools: []
   tool_format: 'auto'
+  literal_blocks: 'auto'
+  literal_example: 'file'
   inherit_env: []
   type_check: true
+  function_persistence: 'auto'
   output_guidance: 'auto'
   max_duration_seconds: 30.0
   max_memory_mb: 256

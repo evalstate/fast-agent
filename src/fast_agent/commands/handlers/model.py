@@ -55,6 +55,7 @@ from fast_agent.core.exceptions import (
     ModelConfigError,
     format_fast_agent_error,
 )
+from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
     ReasoningEffortLevel,
     ReasoningEffortSetting,
@@ -375,14 +376,28 @@ def _add_reasoning_set_message(
     outcome: CommandOutcome,
     llm: "FastAgentLLMProtocol",
 ) -> None:
+    setting = resolve_reasoning_effort(llm)
     outcome.add_message(
         styled_set_line(
             REASONING_LABEL,
-            format_reasoning_setting(resolve_reasoning_effort(llm)),
+            format_reasoning_setting(setting),
         ),
         channel="system",
         right_info="model",
     )
+    if setting is not None and setting.value == "persistent":
+        budget = (
+            "OpenAI API billing applies. The service sets a 24-hour deadline per turn."
+            if llm.provider is Provider.RESPONSES
+            else "Codex subscription usage applies with a rolling 24-hour budget."
+        )
+        outcome.add_message(
+            f"{budget} Persistent reasoning can use more tokens. "
+            "Send a message to steer when available, otherwise it queues. Use /stop to stop. "
+            "Use /model reasoning high to leave persistent mode.",
+            channel="system",
+            right_info="model",
+        )
 
 
 def _add_invalid_reasoning_message(
@@ -640,7 +655,17 @@ async def handle_model_reasoning(
     if setting is None:
         return outcome
 
+    previous = llm.reasoning_effort
     _set_reasoning_command_setting(outcome, llm, setting=setting, spec=spec)
+    if ctx.sessions_enabled and llm.reasoning_effort != previous:
+        manager = ctx.resolve_session_manager()
+        session = (
+            manager.get_owned_session(ctx.acp_session_id)
+            if ctx.acp_session_id
+            else manager.current_session
+        )
+        if session is not None:
+            session.remember_reasoning(agent_name, llm)
     return outcome
 
 

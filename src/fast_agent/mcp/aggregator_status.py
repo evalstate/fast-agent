@@ -6,7 +6,6 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 
 from mcp_types import ServerCapabilities
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,11 +13,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from fast_agent.config import MCPServerSettings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.app_integrations import AppServerConfig
+from fast_agent.mcp.connect_targets import display_mcp_endpoint
 from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_extension import server_supports_mcp_events
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
 from fast_agent.mcp.mcp_connection_manager import ServerConnection
-from fast_agent.mcp.server_selectors import ServerSelectors
+from fast_agent.mcp.server_lifecycle import ServerInventory, StartupFailure
 from fast_agent.mcp.tasks_extension import server_supports_tasks
 from fast_agent.mcp.tasks_manager import TaskServerSnapshot
 from fast_agent.mcp.transport_tracking import TransportSnapshot
@@ -112,12 +112,14 @@ class ServerStatus(BaseModel):
     transport: str | None = None
     endpoint: str | None = None
     auth_mode: str | None = None
+    oauth_succeeded: bool = False
     is_connected: bool | None = None
     last_call_at: datetime | None = None
     last_error_at: datetime | None = None
     staleness_seconds: float | None = None
     call_counts: dict[str, int] = Field(default_factory=dict)
     error_message: str | None = None
+    startup_failure: StartupFailure | None = None
     instructions_available: bool | None = None
     instructions_enabled: bool | None = None
     instructions_included: bool | None = None
@@ -275,22 +277,46 @@ async def get_server_instructions(
     return instructions
 
 
-def visible_server_status(statuses: Mapping[str, ServerStatus]) -> dict[str, ServerStatus]:
-    """Present local snapshots by label, keeping their keys for inspector actions."""
-    selectors = ServerSelectors({key: status.server_name for key, status in statuses.items()})
-    visible: dict[str, ServerStatus] = {}
-    for key, status in statuses.items():
-        label = selectors.label(key)
-        visible[label] = status.model_copy(update={"server_name": label, "server_key": key})
-    return visible
+def visible_server_status(
+    statuses: Mapping[str, ServerStatus], inventory: ServerInventory
+) -> dict[str, ServerStatus]:
+    """Use the same labels as commands even if the snapshot omits cold clients."""
+    return {
+        inventory.label(key): status.model_copy(
+            update={"server_name": inventory.label(key), "server_key": key}
+        )
+        for key, status in statuses.items()
+    }
+
+
+def _failed_statuses(
+    aggregator: "MCPAggregator", inventory: ServerInventory
+) -> dict[str, ServerStatus]:
+    """Failed targets have no live session. Inspection never probes or retries them."""
+    statuses: dict[str, ServerStatus] = {}
+    for server in inventory.servers:
+        if (failure := server.failure) is None:
+            continue
+        config = aggregator._server_config(server.key)
+        statuses[server.key] = ServerStatus(
+            server_name=server.name,
+            server_key=server.key,
+            transport=config.transport if config else None,
+            protocol_mode=config.protocol_mode if config else "auto",
+            is_connected=False,
+            last_error_at=failure.occurred_at,
+            error_message=failure.summary,
+            startup_failure=failure,
+        )
+    return statuses
 
 
 def cached_server_status(aggregator: "MCPAggregator") -> dict[str, ServerStatus]:
-    """Snapshot local attachments on the owner loop without loading servers or timelines."""
+    """Snapshot local attachment health without loading servers or timelines."""
     now = datetime.now(timezone.utc)
     manager = aggregator._persistent_connection_manager
     statuses: dict[str, ServerStatus] = {}
-    for key in aggregator._attached_server_names:
+    for key in aggregator.attached_server_keys:
         status = server_status_from_stats(aggregator, key, now, include_disk=False)
         conn = manager.running_servers.get(key) if manager is not None else None
         if conn is not None:
@@ -304,7 +330,9 @@ def cached_server_status(aggregator: "MCPAggregator") -> dict[str, ServerStatus]
             status.transport = config.transport
             status.server_name = config.name or key
         statuses[key] = status
-    return visible_server_status(statuses)
+    inventory = aggregator.mcp_server_inventory()
+    statuses.update(_failed_statuses(aggregator, inventory))
+    return visible_server_status(statuses, inventory)
 
 
 async def collect_server_status(
@@ -342,6 +370,7 @@ async def collect_server_status(
         status.mcp_tasks_summary = aggregator.task_server_snapshot(server_name)
         status_map[server_name] = status
 
+    status_map.update(_failed_statuses(aggregator, aggregator.mcp_server_inventory()))
     return status_map
 
 
@@ -597,13 +626,7 @@ def server_config_for_status(
     aggregator: "MCPAggregator",
     server_name: str,
 ) -> MCPServerSettings | None:
-    server_registry = aggregator.context.server_registry if aggregator.context else None
-    if server_registry is None:
-        return None
-    try:
-        return server_registry.get_server_config(server_name)
-    except Exception:
-        return None
+    return aggregator._server_config(server_name)
 
 
 def apply_config_status(
@@ -612,7 +635,8 @@ def apply_config_status(
     server_cfg: MCPServerSettings | None,
     server_conn: ServerConnection | None,
 ) -> None:
-    del server_conn
+    if server_conn and status.is_connected:
+        status.oauth_succeeded = server_conn.oauth_succeeded
     if server_cfg is None:
         status.sampling_mode = status.sampling_mode or auto_sampling_mode(aggregator)
         return
@@ -644,11 +668,7 @@ def apply_config_status(
 
     if status.endpoint is None:
         if server_cfg.url:
-            with suppress(ValueError):
-                parsed = urlsplit(server_cfg.url.strip())
-                if parsed.scheme and parsed.hostname:
-                    port_sfx = f":{parsed.port}" if parsed.port else ""
-                    status.endpoint = f"{parsed.scheme}://{parsed.hostname}{port_sfx}{parsed.path}"
+            status.endpoint = display_mcp_endpoint(server_cfg.url)
         elif server_cfg.command:
             first_arg = ""
             if server_cfg.args:
@@ -661,13 +681,10 @@ def apply_config_status(
                     first_arg = f" {cand}"
             status.endpoint = f"{server_cfg.command}{first_arg}"
 
-    if status.auth_mode is None:
-        if server_cfg.auth is not None and server_cfg.auth.oauth:
-            status.auth_mode = "oauth · hf" if server_cfg.auth.forward == "huggingface" else "oauth"
-        elif server_cfg.access_token:
-            status.auth_mode = "bearer"
-        elif server_cfg.headers and any(k.lower() == "authorization" for k in server_cfg.headers):
-            status.auth_mode = "header"
+    if status.auth_mode is None and server_cfg.url:
+        from fast_agent.mcp.server_config import display_auth_mode
+
+        status.auth_mode = display_auth_mode(server_cfg, server_conn)
 
 
 def apply_config_session_id(

@@ -10,6 +10,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.human_input.elicitation_validation import (
     ElicitationFieldSpec as ElicitationFieldSpec,  # noqa: TC001
 )
+from fast_agent.llm.turn_summary import DelegatedReceiptEntry as DelegatedReceiptEntry  # noqa: TC001
 from fast_agent.ptc.transcript import ToolSearchSummary as ToolSearchSummary  # noqa: TC001
 from fast_agent.ui.live.hc_parser import (
     HcCommandKind as HcCommandKind,
@@ -28,11 +29,20 @@ if TYPE_CHECKING:
 
     from rich.text import Text
 
+    from fast_agent.llm.provider_types import Provider
+    from fast_agent.llm.reasoning_effort import ReasoningEffortSetting
     from fast_agent.llm.response_telemetry import RequestTimingCapture
+    from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.mcp.background_wake import BackgroundWake
+    from fast_agent.mcp.stdio_startup import StdioStartupProgress
+    from fast_agent.ptc.helper_history import HelperSummary
     from fast_agent.ui.live.keymap_spec import InspectorTab
 
+type SteeringChoice = Literal["steer", "queue"]
+
 type TurnKind = Literal["user", "command", "wake", "peer"]
+
+type SheetKind = Literal["user", "nested", "blocking"]
 
 type LivePhase = Literal[
     "idle",
@@ -177,6 +187,7 @@ class SandboxCellItem:
     agent_name: str = "agent"
     state: SandboxCellState = "streaming_code"
     code: str = ""
+    literal_rows: tuple[str, ...] = ()
     previous_code: str | None = None
     retry_of_cell_number: int | None = None
     retry_diff_lines: list[str] = field(default_factory=list)
@@ -440,8 +451,9 @@ class LifecycleNoticeItem:
     count: int = 1
     timestamp: float = field(default_factory=time.time)
     compaction: CompactionDelta | None = None
-    expanded: bool = False
+    expanded: bool | None = None  # Follow the view mode until explicitly toggled.
     compact_message: str | None = None
+    rich_text: Text | None = None
 
 
 @dataclass(slots=True)
@@ -486,23 +498,6 @@ class ImageBlockItem:
     width: int | str | None = None
     height: int | str | None = None
     role: Literal["user", "assistant"] = "assistant"
-
-
-@dataclass(frozen=True, slots=True)
-class DelegatedReceiptEntry:
-    """Per-worker or subagent attribution row for the end-of-turn receipt."""
-
-    kind: Literal["subagent", "hc"]
-    name: str
-    cost_usd: float | None = None
-    cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
-    cost_is_approx: bool = False
-    input_tokens: int = 0
-    output_tokens: int = 0
-    running: bool = False
-    count: int = 1
-    calls: int = 0
-    cached_input_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -597,6 +592,7 @@ class TurnRecord:
     receipt: TurnReceiptItem | None = None
     exit_code: int = 0
     sealed_revision: int = 0
+    accepts_mid_turn_input: bool = False
 
     def sealed_item_identity(self) -> tuple[int, ...]:
         """Key both the widget budget and receipt-only sync, including late updates."""
@@ -613,13 +609,41 @@ class MCPServerHealth:
 
     server_name: str
     state: Literal[
-        "connected", "degraded", "reconnecting", "auth_expired", "disconnected", "on-demand"
+        "connected",
+        "degraded",
+        "reconnecting",
+        "auth_expired",
+        "disconnected",
+        "failed",
+        "on-demand",
     ]
     transport: str | None = None
     tool_count: int | None = None
     tool_call_count: int = 0
     operation_count: int = 0
     error_message: str | None = None
+
+    @classmethod
+    def from_status(cls, name: str, status: ServerStatus) -> MCPServerHealth:
+        if status.startup_failure:
+            state = "failed"
+        elif status.is_connected is None:
+            state = "on-demand"
+        else:
+            state = "connected" if status.is_connected else "disconnected"
+        return cls(
+            server_name=name,
+            state=state,
+            transport=status.transport,
+            tool_count=status.tools_count,
+            tool_call_count=status.tool_call_count,
+            operation_count=status.operation_count,
+            error_message=status.error_message,
+        )
+
+    @property
+    def unavailable(self) -> bool:
+        return self.state in ("disconnected", "failed", "auth_expired")
 
 
 @dataclass(slots=True)
@@ -676,6 +700,18 @@ class QueuedInputMessage:
     payload: Any = None
     new_turn_only: bool = False
     compact_text: str | None = None
+    steer_pending: bool = False
+
+    def __post_init__(self) -> None:
+        from fast_agent.ui.live.queue_state import is_plain_steer
+
+        # Classify once, not on every composer redraw or tool continuation.
+        if (
+            self.source == "mcp_wake"
+            or (self.payload is not None and not isinstance(self.payload, str))
+            or (self.source == "user" and not is_plain_steer(self.text))
+        ):
+            self.new_turn_only = True
 
 
 @dataclass(slots=True)
@@ -719,6 +755,7 @@ class WorldStateSnapshot:
     version: str = ""
     latest_version: str = ""
     update_command: str = ""
+    show_support_link: bool = False
     service_tier: str | None = None
     service_tier_supported: bool = False
     web_search_supported: bool = False
@@ -733,11 +770,13 @@ class WorldStateSnapshot:
     phase_detail: str = ""
     phase_started_at: float = field(default_factory=time.monotonic)
     mcp_servers: dict[str, MCPServerHealth] = field(default_factory=dict)
+    stdio_startups: tuple[StdioStartupProgress, ...] = ()
     background_tasks: dict[str, BackgroundTaskSnapshot] = field(default_factory=dict)
     background_watches: list[BackgroundWatchSnapshot] = field(default_factory=list)
     wake_paused: bool = False
     ptc_enabled: bool = False
     sandbox_stored_keys: list[str] = field(default_factory=list)
+    sandbox_helpers: tuple[HelperSummary, ...] = ()
     context_tokens_used: int = 0
     context_window_max: int | None = None
     context_used_pct: float | None = None
@@ -750,6 +789,7 @@ class WorldStateSnapshot:
     total_cost_status: Literal["priced", "partial", "unpriced", "free"] = "unpriced"
     total_cost_is_approx: bool = False
     unpriced_calls: int = 0
+    worker_totals: tuple[DelegatedReceiptEntry, ...] = ()
     cache_warm_remaining_s: float | None = None
     cache_warm_state: Literal["off", "active", "failed"] = "off"
     cache_warm_lapses_at: float | None = None
@@ -771,6 +811,15 @@ class WorldStateSnapshot:
     last_compaction_pct: tuple[int, int] | None = None
 
     @property
+    def session_label(self) -> str | None:
+        if self.session_id is None:
+            return None
+
+        from fast_agent.session import display_session_name
+
+        return display_session_name(self.session_id)
+
+    @property
     def running_processes(self) -> int:
         return sum(
             task.kind == "shell_process" and task.state == "running"
@@ -786,6 +835,7 @@ class SessionActivityStore:
         self.turns: list[TurnRecord] = []
         self.pre_turn_notices: list[LifecycleNoticeItem] = []
         self.queued_inputs: list[QueuedInputMessage] = []
+        self.steering_enabled = True
         self.active_elicitation: ElicitationSheetRequest | None = None
         self.inspector_open: bool = False
         self.inspector_tab: InspectorTab = "inference"
@@ -793,12 +843,39 @@ class SessionActivityStore:
         self.inference_rows: dict[str, tuple[int, bool, list[Text]]] = {}
         self.discovered_tools: set[str] = set()
         self.recent_models: list[str] = []
+        # Shared across Live view switches, scoped to session, agent and model route.
+        self.effort_before_persistent: dict[
+            tuple[str | None, str, Provider, str | None], ReasoningEffortSetting
+        ] = {}
         self.next_sandbox_number: int = 1
         self.startup_dismissed: bool = False
         self.version: int = 0
         self.stream_rollbacks: int = 0
         self._items_by_id: dict[str, TranscriptItem] = {}
         self._listeners: list[Callable[[int], None]] = []
+
+    @property
+    def input_targets_active_turn(self) -> bool:
+        return self.active_turn is None or self.active_turn.agent_name == self.world.agent_name
+
+    @property
+    def mid_turn_input_blocked(self) -> bool:
+        """New updates cannot overtake an input that must wait for turn retirement."""
+        return not self.input_targets_active_turn or any(
+            item.new_turn_only for item in self.queued_inputs
+        )
+
+    @property
+    def steering_choice(self) -> SteeringChoice | None:
+        """A turn can take updates even when no model response is streaming."""
+        turn = self.active_turn
+        if turn is None or not turn.accepts_mid_turn_input or self.mid_turn_input_blocked:
+            return None
+        return "steer" if self.steering_enabled else "queue"
+
+    @property
+    def can_steer(self) -> bool:
+        return self.steering_choice == "steer"
 
     @property
     def queue_rail_items(self) -> Sequence[QueuedInputMessage]:

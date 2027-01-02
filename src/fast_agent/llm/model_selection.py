@@ -19,6 +19,7 @@ from fast_agent.llm.provider_key_manager import ProviderKeyManager
 from fast_agent.llm.provider_model_catalog import ProviderModelCatalogRegistry
 from fast_agent.llm.provider_types import Provider
 from fast_agent.utils.collections import unique_preserve_order
+from fast_agent.utils.huggingface_hub import get_huggingface_hub_token, get_huggingface_profile
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -79,7 +80,10 @@ class ModelSelectionCatalog:
 
     CATALOG_ENTRIES_BY_PROVIDER: ClassVar[dict[Provider, tuple[CatalogModelEntry, ...]]] = {
         Provider.RESPONSES: (
-            _builtin_entry("gpt-6.3-astra"),
+            _builtin_entry(
+                "gpt-6.3-astra",
+                description="Optional Persistent beta: 24h deadline, metered OpenAI API usage.",
+            ),
             _builtin_entry("gpt-6.2-sol"),
             _builtin_entry("gpt-6.2-astra", current=False),
             _builtin_entry("gpt-6-astra", current=False),
@@ -107,7 +111,7 @@ class ModelSelectionCatalog:
             _builtin_entry("gpt-4.1"),
             _builtin_entry("gpt-4o"),
             _builtin_entry("gpt-4.1-mini", fast=True),
-            _builtin_entry("gpt-4.1-nano", fast=True),
+            _builtin_entry("gpt-4.1-nano", current=False, fast=True),
         ),
         Provider.ANTHROPIC: (
             _builtin_entry("fable"),
@@ -180,6 +184,7 @@ class ModelSelectionCatalog:
                 alias="gemini3.1flashlite",
                 display_label="Gemini 3.1 Flash Lite",
                 model="google.gemini-3.1-flash-lite-preview",
+                current=False,
                 fast=True,
             ),
             CatalogModelEntry(
@@ -201,7 +206,11 @@ class ModelSelectionCatalog:
             _google_vertex_entry("gemini3flash", "Gemini 3 Flash"),
         ),
         Provider.COPILOT: tuple(
-            CatalogModelEntry(alias=spec.model_id, model=f"copilot.{spec.model_id}")
+            CatalogModelEntry(
+                alias=spec.model_id,
+                model=f"copilot.{spec.model_id}",
+                current=spec.model_id not in {"gemini-4-argon", "grok-4.6"},
+            )
             for spec in COPILOT_PICKER_MODELS
         ),
         Provider.XAI: (
@@ -217,7 +226,7 @@ class ModelSelectionCatalog:
         ),
         Provider.META_AI: (
             _builtin_entry("Muse Spark 1.3"),
-            _builtin_entry("Muse Spark 1.3 (Contributor)"),
+            _builtin_entry("Muse Spark 1.3 (Contributor)", current=False),
             _builtin_entry("Muse Spark 1.1"),
         ),
         Provider.DEEPSEEK: (
@@ -242,8 +251,9 @@ class ModelSelectionCatalog:
         ),
         Provider.OPENROUTER: (),
         Provider.ALIYUN: (
-            _builtin_entry("qwen-turbo", fast=True),
-            _builtin_entry("qwen3-max"),
+            _builtin_entry("qwen3.8-flash", display_label="Qwen 3.8 Flash", fast=True),
+            _builtin_entry("qwen-turbo", current=False, fast=True),
+            _builtin_entry("qwen3-max", current=False),
         ),
         Provider.HUGGINGFACE: (
             _builtin_entry(
@@ -356,6 +366,11 @@ class ModelSelectionCatalog:
         ),
         Provider.CODEX_RESPONSES: (
             _builtin_entry("astra", display_label="GPT-6.3-Astra"),
+            _builtin_entry(
+                "persistent",
+                display_label="GPT-6.3-Astra (Persistent)",
+                description="Rolling 24-hour budget for sustained work. Can use more tokens.",
+            ),
             _builtin_entry("sol", display_label="GPT-6.2-Sol"),
             _builtin_entry("astra62", display_label="GPT-6.2-Astra", current=False),
             _builtin_entry("astra6", display_label="GPT-6-Astra", current=False),
@@ -379,8 +394,9 @@ class ModelSelectionCatalog:
             ),
         ),
         Provider.GROQ: (
+            _builtin_entry("groq-gpt-oss", display_label="GPT-OSS 120B", fast=True),
             _builtin_entry("qwen3.6-27b", fast=True),
-            _builtin_entry("qwen3-32b", fast=True),
+            _builtin_entry("qwen3-32b", current=False, fast=True),
         ),
         Provider.FAST_AGENT: (
             _builtin_entry("passthrough"),
@@ -667,10 +683,14 @@ class ModelSelectionCatalog:
                 providers.append(provider)
                 continue
 
-            # OAuth / external credential stores are valid runtime sources for
-            # providers that intentionally support them. Keep this narrow so
-            # fallbacks like generic/ollama or optional HF hub tokens do not
-            # mark every local provider "configured".
+            # A named profile is an explicit selection. An incidental cached
+            # Hub login still shouldn't make HF a default recommendation.
+            if provider is Provider.HUGGINGFACE and get_huggingface_profile():
+                if get_huggingface_hub_token():
+                    providers.append(provider)
+                continue
+
+            # Keep OAuth fallback narrow: generic/ollama isn't a configured key.
             if provider in {Provider.CODEX_RESPONSES, Provider.XAI}:
                 if ProviderKeyManager._provider_specific_fallback_key(provider_name):
                     providers.append(provider)

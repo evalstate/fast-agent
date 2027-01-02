@@ -97,10 +97,9 @@ replays plain reasoning text and item IDs alongside tool calls and results,
 even for models outside the catalog. A matched or explicitly selected
 profile can require encrypted reasoning instead.
 
-fast-agent never switches APIs after an error. For examples of different
-reasoning defaults and a vLLM 0.36.0 template issue, see
-[NemoChonk Nano](huggingface.md#nemochonk-nano-on-a-dedicated-endpoint)
-and [Muse Glimmer 1.5](huggingface.md#muse-glimmer-15-on-a-dedicated-endpoint).
+fast-agent never switches APIs after an error. See the examples for
+[NemoChonk Nano](#nemochonk-nano) and [Muse Glimmer 1.5](#muse-glimmer-15)
+for differences in reasoning defaults and chat templates.
 
 If your server doesn't list models, specify the model and `--base-url`
 instead. The provider prefix selects the protocol:
@@ -123,10 +122,57 @@ Without either flag, the host determines which credentials fast-agent uses:
 
 - **Hugging Face Inference Endpoints** (`*.endpoints.huggingface.cloud`)
   require HTTPS, which is assumed if the scheme is omitted. fast-agent
-  checks `HF_TOKEN`, then `hf.api_key` in the merged settings. It doesn't
-  read `~/.cache/huggingface/token`.
+  checks `HF_TOKEN`, then `hf.api_key` in the merged settings. When a
+  [Hub profile](huggingface.md#choosing-a-hub-identity) is selected, fast-agent
+  skips the implicit `HF_TOKEN` lookup. It never forwards cached login or
+  profile tokens. Use `--model-api-key-env` to opt into a specific environment variable.
 - **Other hosts** use `GENERIC_API_KEY` only over HTTPS or on loopback
   (`localhost`, `127.0.0.1`, `::1`). Otherwise the request is unauthenticated.
 
 For flag combinations and separate MCP authentication, see
 [`fast-agent go --model-url`](../../ref/go_command.md#connecting-directly-to-a-model-endpoint-model-url).
+
+## Dedicated model examples
+
+### NemoChonk Nano
+
+If vLLM lists a local path or alias, supply the catalog ID as the
+[model profile](../index.md#model-profiles-model-profile-profile):
+
+```bash
+fast-agent go --model-url http://localhost:8000 \
+  --model-profile mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --model '?reasoning=high'
+```
+
+Omit `--model '?reasoning=high'` to use the server default.
+[Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview)
+documents `low`, while the HF `:mistral` route advertises `high`.
+
+### Muse Glimmer 1.5
+
+Use the ID advertised by the endpoint. The `glimmer` alias selects the
+original 30B checkpoint, not 1.5.
+
+```bash
+fast-agent go --model-url http://localhost:8000 --model-api chat \
+  --model 'meta-models/Muse-Glimmer-1.5-30B?reasoning=high'
+```
+
+On vLLM 0.36.0, prefer Chat Completions: the Responses API can
+[duplicate the beginning-of-sequence token](https://github.com/vllm-project/vllm/pull/72260)
+when the template already includes it. For the quantized checkpoint, use
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4` if that's the ID your server lists.
+
+### Nemotron Labs Cascade 3
+
+The `cascade3` preset sets sampling defaults; it doesn't provision a server.
+Unlike `--model-url`, `hf.base_url` uses your HF provider credentials.
+Only point it at a trusted endpoint. Set it to the deployment's
+OpenAI-compatible `/v1` URL and serve the model as
+`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`. Set `context_window` to the deployed
+limit, for example `fast-agent --model 'cascade3?context_window=128k'`.
+
+For vLLM 0.35, use the checkpoint's `nano_v3` reasoning plugin and
+`qwen3_coder` tool parser. `--enable-prefix-caching` also enables aligned
+Mamba caching; omit the [removed `--mamba-cache-mode` flag](https://github.com/vllm-project/vllm/pull/63830).

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from prompt_toolkit.completion import CompleteEvent
-from prompt_toolkit.document import Document
 from typer.testing import CliRunner
 
-from fast_agent.cli import main as cli_main
+from fast_agent.cli import __main__ as cli_main
 from fast_agent.cli.commands import discover as discover_cli
 from fast_agent.cli.plugin_offer import offer_recommended_plugins
 from fast_agent.commands.command_catalog import get_command_action_spec, get_command_spec
@@ -40,7 +40,7 @@ from fast_agent.discovery.models import (
     ProbeRecord,
 )
 from fast_agent.ui.command_payloads import DiscoverCommand, is_command_payload
-from fast_agent.ui.prompt.completer import AgentCompleter
+from fast_agent.ui.prompt.completer import CompletionEngine
 from fast_agent.ui.prompt.parser import parse_special_input
 
 if TYPE_CHECKING:
@@ -52,12 +52,11 @@ class _NullIO(NonInteractiveCommandIOBase):
         del message
 
 
-def _complete(completer: AgentCompleter, text: str) -> list[tuple[str, str]]:
-    doc = Document(text=text, cursor_position=len(text))
-    event = CompleteEvent(completion_requested=True)
+def _complete(completer: CompletionEngine, text: str) -> list[tuple[str, str]]:
+    doc = text
     return [
         (c.text, c.display_meta_text if hasattr(c, "display_meta_text") else str(c.display_meta))
-        for c in completer.get_completions(doc, event)
+        for c in completer.complete(doc, completion_requested=True)
     ]
 
 
@@ -116,7 +115,7 @@ def test_completer_discover_first_token_and_subcommands(monkeypatch: pytest.Monk
     )
     monkeypatch.setattr("fast_agent.ui.prompt.completer.get_settings", lambda: settings)
 
-    completer = AgentCompleter(agents=["default"])
+    completer = CompletionEngine(agents=["default"])
 
     top_level = _complete(completer, "/dis")
     assert any(text == "discover" for text, _ in top_level)
@@ -204,7 +203,7 @@ async def test_payload_routes_dispatches_discover(monkeypatch: pytest.MonkeyPatc
         outcome = await dispatch_standard_command_payload(
             DiscoverCommand(argument="huggingface.co", preset_kind="mcp"),
             context=ctx,
-            prompt_provider="provider-sentinel",
+            prompt_provider=SimpleNamespace(mcp_runtime="runtime-sentinel"),
             current_agent="main",
         )
         assert outcome is not None
@@ -212,13 +211,13 @@ async def test_payload_routes_dispatches_discover(monkeypatch: pytest.MonkeyPatc
             "agent_name": "main",
             "argument": "huggingface.co",
             "preset_kind": "mcp",
-            "manager": "provider-sentinel",
+            "manager": "runtime-sentinel",
         }
 
         err_outcome = await dispatch_standard_command_payload(
             DiscoverCommand(error="bad discover input"),
             context=ctx,
-            prompt_provider="provider-sentinel",
+            prompt_provider=SimpleNamespace(mcp_runtime="runtime-sentinel"),
             current_agent="main",
         )
         assert err_outcome is not None
@@ -297,9 +296,25 @@ def test_plugin_offer_skips_prompt_when_only_discover_is_in_bundle(tmp_path: Pat
 # --- 5. Native CLI tests ---
 
 
-def test_lazy_subcommand_registration() -> None:
-    assert cli_main.LAZY_SUBCOMMANDS["discover"] == "fast_agent.cli.commands.discover:app"
-    assert "discover" in cli_main.LAZY_SUBCOMMAND_HELP
+@pytest.mark.parametrize(
+    "value", ["--serve", "--live=off", "-xx", "--image-gen=a", "--local", "--model"]
+)
+def test_console_preserves_discover_query_values(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    queries = []
+
+    async def execute(options: DiscoverCommandOptions, **kwargs: Any) -> DiscoverySnapshot:
+        queries.append(options.query)
+        return DiscoverySnapshot(mode="search", target="https://registry.example", query=value)
+
+    monkeypatch.setattr(discover_cli, "execute_discover_options", execute)
+    monkeypatch.setattr(sys, "argv", ["fast-agent", "discover", "--query", value, "--json"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli_main.main()
+
+    assert exit_info.value.code == 0
+    assert queries == [value]
 
 
 def test_cli_discover_json_mode_and_options_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:

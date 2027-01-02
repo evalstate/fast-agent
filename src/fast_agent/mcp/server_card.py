@@ -58,6 +58,17 @@ def _substitute(template: str, variables: Mapping[str, Any]) -> str:
     return re.sub(r"\{([^{}]+)\}", substitute, template)
 
 
+def is_safe_header_name(name: str) -> bool:
+    """Allow HTTP field names, but not routing, framing or proxy credentials."""
+    return bool(re.fullmatch(r"[!#$%&'*+.^_`|~a-zA-Z0-9-]+", name)) and name.lower() not in {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "proxy-authorization",
+    }
+
+
 def _headers(remote: Mapping[str, Any], variables: Mapping[str, Any]) -> dict[str, str]:
     headers: dict[str, str] = {}
     entries = remote.get("headers", [])
@@ -66,13 +77,7 @@ def _headers(remote: Mapping[str, Any], variables: Mapping[str, Any]) -> dict[st
     for entry in entries:
         if not isinstance(entry, dict) or not (name := _text(entry.get("name"))):
             raise ValueError("MCP Server Card header is missing its name.")
-        if not re.fullmatch(r"[!#$%&'*+.^_`|~a-zA-Z0-9-]+", name) or name.lower() in {
-            "host",
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "proxy-authorization",
-        }:
+        if not is_safe_header_name(name):
             raise ValueError(f"Invalid MCP Server Card header name: {name!r}.")
         required = entry.get("isRequired") is True or entry.get("is_required") is True
         if entry.get("isSecret") is True or entry.get("is_secret") is True:

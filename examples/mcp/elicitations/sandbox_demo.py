@@ -22,11 +22,9 @@ console = Console()
 )
 async def main() -> None:
     async with fast.run() as agent:
-        console.print("\n[bold cyan]MCP Elicitation Quickstart[/bold cyan]\n")
-        console.print("[bold]Request:[/bold] Start t4-small sandbox at $0.40 per hour?")
         console.print(
-            "[dim]The active tool request pauses for the region, duration, and maximum budget. "
-            "Accept, decline, or cancel the elicitation to continue.[/dim]\n"
+            "[bold cyan]Local simulation[/bold cyan] · No resources or charges. "
+            "Use Tab to move between fields and Ctrl+S to submit."
         )
 
         sandbox = cast("McpAgent", agent.sandbox)
@@ -35,7 +33,7 @@ async def main() -> None:
         console.print(
             Panel(
                 result_text or "No result returned",
-                title="Provisioning result",
+                title="Simulation result",
                 border_style="green",
                 expand=False,
             )

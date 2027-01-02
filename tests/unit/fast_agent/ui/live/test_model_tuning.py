@@ -2,17 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from fast_agent.config import CompactionSettings, Settings
 from fast_agent.llm.model_factory import ModelFactory
-from fast_agent.ui.live import model_tuning
 from fast_agent.ui.live.model_tuning import ModelTuning, cycle_effort
 from fast_agent.ui.live.sheet_host import KeyEvent, PasteEvent, TextEvent, layout_frame
 from fast_agent.ui.model_picker_common import model_capabilities
-
-
-@pytest.fixture(autouse=True)
-def _default_compaction(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(model_tuning, "get_settings", Settings)
 
 
 def test_cycle_wraps_and_preserves_qualified_spelling_and_exact_other_query() -> None:
@@ -90,13 +83,11 @@ def test_tune_validates_context_and_compaction_and_cancels() -> None:
     assert cancelled is not None and cancelled.done and cancelled.result is None
 
 
-def test_tune_clears_compaction_override_and_uses_configured_auto_threshold(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    settings = Settings(compaction=CompactionSettings(threshold=0.8))
-    monkeypatch.setattr(model_tuning, "get_settings", lambda: settings)
+def test_tune_clears_compaction_override_and_uses_configured_auto_threshold() -> None:
     raw = "gpt54?compact_at=40%25&context_window=200k"
-    tune = ModelTuning(raw, model_capabilities(raw))
+    tune = ModelTuning(
+        raw, model_capabilities(raw), config_payload={"compaction": {"threshold": 0.8}}
+    )
 
     assert tune.frame().echo == raw
     assert "80,000 tokens" in tune.frame().status

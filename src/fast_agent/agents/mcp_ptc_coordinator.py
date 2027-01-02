@@ -24,10 +24,11 @@ from fast_agent.constants import (
     EVENTS_TOOL_NAME,
 )
 from fast_agent.context import Context
-from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.exceptions import AgentConfigError, ModelConfigError
 from fast_agent.core.logging.logger import Logger
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.model_database import ModelParameters
+from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.resolved_model import ResolvedModelSpec
 from fast_agent.mcp.common import get_server_name, is_namespaced_name
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
@@ -45,6 +46,7 @@ from fast_agent.ptc.catalog import (
     ToolRoute,
 )
 from fast_agent.ptc.context_blocks import (
+    helpers_announced,
     notice_target_index,
     recent_ptc_messages,
     shown_definitions,
@@ -56,6 +58,7 @@ from fast_agent.ptc.definitions import (
 )
 from fast_agent.ptc.mentions import render_tool_definitions
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME, ToolSearchResult
+from fast_agent.ptc.session_helpers import HELPER_NOTICE_META
 from fast_agent.ptc.store import SandboxStore
 from fast_agent.ptc.vocabulary import (
     PtcFunctionNames,
@@ -120,6 +123,8 @@ class PtcDecision:
 
     enabled: bool
     function_names: PtcFunctionNames
+    literal_blocks_default: bool = True
+    session_helpers_default: bool = True
 
     @property
     def canonical(self) -> bool:
@@ -142,6 +147,7 @@ class McpPtcCoordinator:
         call_unrouted_tool: UnroutedToolExecutor,
         llm_provider: Callable[[], FastAgentLLMProtocol | None] | None = None,
         environment_supported: Callable[[], bool] | None = None,
+        allow_direct_file_io: Callable[[], bool] | None = None,
         on_canonical_changed: CanonicalPtcSync | None = None,
         working_directory_provider: Callable[[], str] | None = None,
         display_provider: Callable[[], ConsoleDisplay] | None = None,
@@ -163,6 +169,7 @@ class McpPtcCoordinator:
             if environment_supported is not None
             else self._local_environment_supported
         )
+        self._allow_direct_file_io = allow_direct_file_io
         self._on_canonical_changed = on_canonical_changed
         self._working_directory_provider: Callable[[], str] = (
             working_directory_provider
@@ -209,7 +216,9 @@ class McpPtcCoordinator:
     ) -> PtcSelection:
         """Resolve the PTC policy and whether a user setting, not a model default, chose it."""
         assert self._context is not None and self._context.config is not None
-        if self._restored_ptc is not None and not for_new_session:
+        # The Windows banner promises that --no-ptc works even on resume.
+        cli_override = os.name == "nt" and self._context.ptc_enabled is not None
+        if self._restored_ptc is not None and not for_new_session and not cli_override:
             # Not explicit: an environment that cannot serve it falls back to direct tools.
             return PtcSelection(self._restored_ptc, explicit=False)
         if self._context.ptc_enabled is not None:
@@ -267,18 +276,45 @@ class McpPtcCoordinator:
         if not self._context or not self._context.config:
             return PtcDecision(enabled=False, function_names="canonical")
         selection = self._selection(llm, for_new_session=for_new_session)
-        decision = PtcDecision(selection.enabled, self._function_names(llm))
+        decision = PtcDecision(
+            selection.enabled,
+            self._function_names(llm),
+            literal_blocks_default=selection.enabled and self._literal_default(llm),
+            session_helpers_default=selection.enabled and self._session_helpers_default(llm),
+        )
         if not selection.enabled or self._environment_supported():
             return decision
         if not selection.explicit:
             # A model default must not break environments PTC cannot serve yet.
             return replace(decision, enabled=False)
         raise AgentConfigError(
-            "PTC currently supports local POSIX execution only",
+            "PTC requires local POSIX or native Windows execution"
+            if os.name == "nt"
+            else "PTC currently supports local POSIX execution only",
             "Use --no-ptc, ptc=off or ptc.enabled: false for ACP-owned, remote, Docker or "
             "custom environments until filesystem adapters are available. "
             "Host-local file access was not enabled.",
         )
+
+    def _session_helpers_default(self, llm: FastAgentLLMProtocol | None) -> bool:
+        try:
+            resolved = self._resolved_model(llm)
+        except ModelConfigError:
+            # Explicit PTC can list tools before the model is known.
+            return True
+        params = resolved.model_params if resolved else None
+        return params is None or params.ptc_function_persistence
+
+    def _literal_default(self, llm: FastAgentLLMProtocol | None) -> bool:
+        # Bedrock can fall back to a schema that drops the map. An explicit PTC
+        # selection also supports listing tools for an as-yet unresolved model.
+        if llm is not None:
+            return llm.provider != Provider.BEDROCK
+        try:
+            resolved = self._resolved_model(None)
+        except ModelConfigError:
+            return True
+        return resolved is None or resolved.provider != Provider.BEDROCK
 
     def _sync_canonical(self, llm: FastAgentLLMProtocol | None, decision: PtcDecision) -> None:
         if llm is not None and self._on_canonical_changed is not None:
@@ -303,9 +339,11 @@ class McpPtcCoordinator:
         return self.decision.canonical
 
     def on_llm_attached(self, llm: FastAgentLLMProtocol) -> PtcDecision:
+        self._decision = self.decide(llm)
         if self._runtime is not None:
             self._runtime.reset_description_baseline()
-        self._decision = self.decide(llm)
+            if self._runtime.helper_preview:
+                self._runtime.set_helper_provider(llm.provider.config_name)
         self._sync_canonical(llm, self._decision)
         return self._decision
 
@@ -342,8 +380,15 @@ class McpPtcCoordinator:
             return None
         assert self._context is not None and self._context.config is not None
         if self._runtime is None:
-            self._runtime = ProgrammaticToolRuntime(self._context.config.ptc, ledger=self._names)
+            self._runtime = ProgrammaticToolRuntime(
+                self._context.config.ptc,
+                ledger=self._names,
+                allow_direct_file_io=self._allow_direct_file_io,
+            )
+            if self._runtime.helper_preview and (llm := self._llm_provider()):
+                self._runtime.set_helper_provider(llm.provider.config_name)
         self._runtime.function_names = self.decision.function_names
+        self._runtime.session_helpers_default = self.decision.session_helpers_default
         self._runtime.search_enabled = self._search_setting()
         self._runtime.search_forced = self._context.ptc_search_forced
         return self._runtime
@@ -422,7 +467,9 @@ class McpPtcCoordinator:
 
     def sandbox_file_reads(self, *, shell_runtime_enabled: bool) -> SandboxFileReads | None:
         """Sandbox ``open()`` access when it replaces ``read_text_file``."""
-        if not shell_runtime_enabled or not self.canonical:
+        if os.name != "posix" or not shell_runtime_enabled or not self.canonical:
+            return None
+        if self._allow_direct_file_io is not None and not self._allow_direct_file_io():
             return None
         assert self._context is not None and self._context.config is not None
         if any(
@@ -700,6 +747,7 @@ class McpPtcCoordinator:
 
         return runtime.model_tools(
             merged_tools,
+            literal_blocks_default=self.decision.literal_blocks_default,
             sources=self.function_sources(
                 routes,
                 card_tool_names=card_tool_names,
@@ -765,6 +813,10 @@ class McpPtcCoordinator:
         notices: list[TextContent] = []
         catalog = runtime.catalog
 
+        if use_history and (reminder := runtime.helper_notice()):
+            assert reminder.meta is not None
+            if not helpers_announced(context, reminder.meta[HELPER_NOTICE_META]):
+                notices.append(reminder)
         upfront = runtime.description_versions(use_history=use_history)
         shown = shown_definitions(context)
         announced = _last_tool_sources_fingerprint(context)
@@ -862,6 +914,8 @@ class McpPtcCoordinator:
         # Local import: the fast_agent.acp package is only needed on this path.
         from fast_agent.acp.tool_call_context import acp_tool_call_context
 
+        # Capture the input contract before even the first (ACP notification) await.
+        catalog = runtime.catalog
         tool_handler = (
             self._tool_handler_lookup(request_params)
             if self._tool_handler_lookup is not None
@@ -876,7 +930,6 @@ class McpPtcCoordinator:
         )
 
         # Use the same snapshot for dispatch and display, even if the tool roster refreshes.
-        catalog = runtime.catalog
         display = self._display_provider()
         transcript = display.ptc_tool_display(self._name)
 
@@ -971,10 +1024,12 @@ class McpPtcCoordinator:
                 search_arguments, result, name=self._name, tool_call_id=call_id
             )
 
+        llm = self._llm_provider()
         try:
             result = await runtime.execute(
                 arguments,
                 dispatch,
+                model_name=llm.model_name if llm is not None else None,
                 catalog=catalog,
                 parent_call_id=tool_use_id,
                 parent_call_started_at=parent_call_started_at,

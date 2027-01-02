@@ -2,181 +2,26 @@
 
 from __future__ import annotations
 
-import errno
 import json
-import os
-import select
 import signal
-import subprocess
-import sys
-import time
-from contextlib import contextmanager
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import pytest
 
 from fast_agent.ui.live.stream_renderer import strip_ansi
+from tests.integration.cli.terminal import ALT_ENTER, ALT_LEAVE
+from tests.integration.cli.terminal import cli as _cli  # noqa: F401
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-    from pathlib import Path
+    from tests.integration.cli.terminal import _Cli, _Terminal
 
 pytestmark = pytest.mark.integration
 
-TIMEOUT = 20
-ALT_ENTER = b"\x1b[?1049h"
-ALT_LEAVE = b"\x1b[?1049l"
 PASTE_ENABLE = b"\x1b[?2004h"
 PROMPT_READY = b"\x1b]133;B\x07"
 ANSWER = "offline-display-answer"
 FIXED = f"***FIXED_RESPONSE {ANSWER}"
 MARKDOWN_FIXED = f"***FIXED_RESPONSE **{ANSWER}**"
-
-
-@pytest.fixture
-def cli(tmp_path: Path) -> _Cli:
-    home = tmp_path / "home"
-    home.mkdir()
-    # Allowlist rather than inheriting provider credentials or TUI__* overrides.
-    env = {
-        "PATH": os.environ["PATH"],
-        "HOME": str(home),
-        "USERPROFILE": str(home),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_CACHE_HOME": str(home / ".cache"),
-        "TERM": "xterm-256color",
-        "CI": "1",
-        "FAST_AGENT_AUTH_FILE": str(home / "auth.json"),
-        "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring",
-        "PYTHONUTF8": "1",
-    }
-    return _Cli(tmp_path, env)
-
-
-@dataclass
-class _Cli:
-    cwd: Path
-    env: dict[str, str]
-
-    def argv(
-        self, *args: str, pick_model: bool = False, session_home: Path | None = None
-    ) -> list[str]:
-        return [
-            sys.executable,
-            "-m",
-            "fast_agent.cli",
-            "--no-update-check",
-            *(("--home", str(session_home)) if session_home is not None else ()),
-            *args,
-            *(("--model", "passthrough") if not pick_model else ()),
-            "--no-shell",
-            "--no-subagents",
-            *(("--no-home",) if session_home is None else ()),
-        ]
-
-    def pipe(
-        self, *args: str, terminal: str = "xterm-256color", input_data: bytes | None = None
-    ) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
-            self.argv(*args),
-            cwd=self.cwd,
-            env={**self.env, "TERM": terminal},
-            check=False,
-            capture_output=True,
-            stdin=subprocess.DEVNULL if input_data is None else None,
-            input=input_data,
-            timeout=TIMEOUT,
-        )
-
-    @contextmanager
-    def terminal(
-        self,
-        *args: str,
-        interactive: bool = True,
-        terminal: str = "xterm-256color",
-        pick_model: bool = False,
-        session_home: Path | None = None,
-    ) -> Generator[_Terminal]:
-        pty = pytest.importorskip("pty")
-        termios = pytest.importorskip("termios")
-        if not hasattr(termios, "tcsetwinsize"):
-            pytest.skip("PTY window sizing requires termios.tcsetwinsize")
-        master, slave = pty.openpty()
-        try:
-            termios.tcsetwinsize(slave, (30, 100))
-            initial_attrs = termios.tcgetattr(slave)
-            proc = subprocess.Popen(
-                self.argv(*args, pick_model=pick_model, session_home=session_home),
-                cwd=self.cwd,
-                env={**self.env, "TERM": terminal},
-                stdin=slave if interactive else subprocess.DEVNULL,
-                stdout=slave,
-                stderr=slave,
-                start_new_session=True,
-            )
-            with proc:
-                tty = _Terminal(proc, master)
-                try:
-                    yield tty
-                    assert termios.tcgetattr(slave) == initial_attrs, tty.tail()
-                finally:
-                    if proc.poll() is None:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                        proc.wait(timeout=TIMEOUT)
-        finally:
-            os.close(slave)
-            os.close(master)
-
-
-@dataclass
-class _Terminal:
-    proc: subprocess.Popen[bytes]
-    master: int
-    output: bytearray = field(default_factory=bytearray)
-
-    def tail(self) -> str:
-        return repr(bytes(self.output[-2400:]))
-
-    def read(self, timeout: float) -> bool:
-        if not select.select([self.master], [], [], timeout)[0]:
-            return False
-        try:
-            chunk = os.read(self.master, 65536)
-        except OSError as exc:
-            if exc.errno != errno.EIO:
-                raise
-            return False
-        self.output.extend(chunk)
-        return bool(chunk)
-
-    def send(self, data: bytes) -> None:
-        os.write(self.master, data)
-
-    def expect(self, marker: bytes, *, start: int = 0) -> None:
-        deadline = time.monotonic() + TIMEOUT
-        while self.output.find(marker, start) < 0 and self.proc.poll() is None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            self.read(min(remaining, 0.1))
-        assert self.output.find(marker, start) >= 0, f"Expected {marker!r}; PTY tail: {self.tail()}"
-
-    def finish(self, code: int = 0) -> None:
-        deadline = time.monotonic() + TIMEOUT
-        while self.proc.poll() is None and time.monotonic() < deadline:
-            self.read(0.05)
-        while self.read(0):
-            pass
-        assert self.proc.poll() == code, self.tail()
-
-    def visible(self) -> str:
-        return strip_ansi(self.output.decode("utf-8", errors="replace"))
-
-    def assert_primary_screen(self) -> None:
-        assert ALT_ENTER not in self.output and ALT_LEAVE not in self.output, self.tail()
-        if b"\x1b[?25l" in self.output:
-            assert self.output.rfind(b"\x1b[?25h") > self.output.rfind(b"\x1b[?25l"), self.tail()
 
 
 def _response_lines(tty: _Terminal) -> list[str]:
@@ -216,6 +61,20 @@ def test_go_fullscreen_repl(
         assert tty.output.count(ALT_ENTER) == tty.output.count(ALT_LEAVE) == 1, tty.tail()
 
 
+@pytest.mark.parametrize("mode", ["fullscreen", "scrollback"])
+def test_repl_shows_connected_server_summary_at_startup(cli: _Cli, mode: str) -> None:
+    from pathlib import Path
+
+    server = Path(__file__).parents[1] / "api" / "mcp_tools_server.py"
+    with cli.terminal("--live-mode", mode, "--stdio", f'python "{server}"') as tty:
+        tty.expect(b" prompt")
+        visible = tty.visible()
+        assert "python connected · 3 tools · 1 prompt" in visible
+        assert "● python connected" not in visible
+        tty.send(b"/exit\r")
+        tty.finish()
+
+
 def test_go_startup_picker_hands_off_to_default_fullscreen_repl(cli: _Cli) -> None:
     with cli.terminal(pick_model=True) as tty:
         tty.expect(b"Choose a model")
@@ -251,59 +110,147 @@ def test_fullscreen_exit_prints_reply_before_resume_command(cli: _Cli) -> None:
         assert after_exit.index(ANSWER) < after_exit.index("fast-agent --resume ")
 
 
-@pytest.mark.parametrize(
-    ("args", "config", "legacy"),
-    [
-        pytest.param(("--tui",), "", True, id="legacy"),
-        pytest.param(("go", "--quiet"), "", True, id="quiet"),
-        pytest.param(("go",), "tui:\n  live: false\n", True, id="configured-opt-out"),
-        pytest.param(
-            ("go", "--live-mode", "scrollback"),
-            "tui:\n  live: false\n",
-            False,
-            id="explicit-scrollback-overrides-config",
-        ),
-    ],
-)
-def test_go_primary_screen_repl(
-    cli: _Cli, args: tuple[str, ...], config: str, legacy: bool
-) -> None:
-    if config:
-        (cli.cwd / "fastagent.config.yaml").write_text(config, encoding="utf-8")
+@pytest.mark.parametrize("args", [("go", "--live-mode", "scrollback"), ("--live=stream",)])
+def test_go_primary_screen_repl(cli: _Cli, args: tuple[str, ...]) -> None:
     with cli.terminal(*args) as tty:
-        if legacy:
-            tty.expect(PASTE_ENABLE)
-            tty.send(b"\x04")  # Legacy prompt accepts EOF on empty input.
-        else:
-            tty.expect(PROMPT_READY)
-            tty.send(b"\x1bOR")
-            tty.expect(b"View Mode: Compact")
-            start = len(tty.output)
-            tty.send(b"\x1b[1;2R")
-            tty.expect(b"View Mode: Clean", start=start)
-            tty.send(b"/exit\r")
+        tty.expect(PROMPT_READY)
+        tty.send(b"\x1bOR")
+        tty.expect(b"View Mode: Compact")
+        start = len(tty.output)
+        tty.send(b"\x1b[1;2R")
+        tty.expect(b"View Mode: Clean", start=start)
+        tty.send(b"/exit\r")
         tty.finish()
         tty.assert_primary_screen()
 
 
-def test_classic_multiline_stays_on_until_toggled_off(cli: _Cli) -> None:
-    cli.env["PROMPT_TOOLKIT_NO_CPR"] = "1"
-    with cli.terminal("--tui") as tty:
-        tty.expect(b"NRM")
-        tty.send(b"\x14")  # Ctrl+T
-        tty.expect(b"MLT")
-
+def test_ctrl_o_round_trip_preserves_drafts_and_single_history(cli: _Cli) -> None:
+    idle = b"\x1b]7501;state=idle"
+    working = b"\x1b]7501;state=working"
+    with cli.terminal("go", "--live-mode", "scrollback", "--results", "history.json") as tty:
+        tty.expect(PROMPT_READY)
+        tty.send(b"***FIXED_RESPONSE first-")
+        tty.expect(b"first-")
+        tty.send(b"\x0f")
+        tty.expect(ALT_ENTER)
+        tty.expect(b"first-", start=tty.output.index(ALT_ENTER))
         start = len(tty.output)
-        tty.send(b"first\rsecond\n")  # Enter inserts a newline; Ctrl+J submits.
-        prompt_start = b"\x1b]133;A"
-        tty.expect(prompt_start, start=start)
-        tty.expect(b"MLT", start=tty.output.index(prompt_start, start))
+        tty.send(b"answer\r")
+        tty.expect(working, start=start)
+        tty.expect(idle, start=tty.output.index(working, start))
 
+        tty.send(b"***FIXED_RESPONSE second-")
+        tty.expect(b"second-")
+        tty.send(b"\x0f")
+        tty.expect(ALT_LEAVE)
+        tty.expect(b"second-", start=tty.output.index(ALT_LEAVE))
         start = len(tty.output)
-        tty.send(b"\x14")
-        tty.expect(b"NRM", start=start)
+        tty.send(b"answer\r")
+        tty.expect(working, start=start)
+        tty.expect(idle, start=tty.output.index(working, start))
+        tty.send(b"/exit\r")
+        tty.finish()
+        assert tty.output.count(ALT_ENTER) == tty.output.count(ALT_LEAVE) == 1, tty.tail()
+
+    messages = json.loads((cli.cwd / "history.json").read_bytes())["messages"]
+    assert [(m["role"], m["content"][0]["text"]) for m in messages] == [
+        ("user", "***FIXED_RESPONSE first-answer"),
+        ("assistant", "first-answer"),
+        ("user", "***FIXED_RESPONSE second-answer"),
+        ("assistant", "second-answer"),
+    ]
+
+
+@pytest.mark.parametrize("args,term", [(("--quiet",), "xterm-256color"), ((), "dumb")])
+def test_plain_repl_on_terminal(cli: _Cli, args: tuple[str, ...], term: str) -> None:
+    with cli.terminal("go", *args, terminal=term) as tty:
+        tty.expect(b"> ")
+        tty.send(b"hello\r")
+        tty.expect(b"hello", start=len(tty.output))
+        tty.send(b"/exit\r")
+        tty.finish()
+        tty.assert_primary_screen()
+        assert PASTE_ENABLE not in tty.output
+        assert tty.output.count(b"hello") == 2, tty.tail()
+
+
+@pytest.mark.parametrize("args,term", [(("--quiet",), "xterm-256color"), ((), "dumb")])
+def test_plain_repl_after_interrupt_reads_next_line_once(
+    cli: _Cli, args: tuple[str, ...], term: str
+) -> None:
+    with cli.terminal("go", *args, terminal=term) as tty:
+        tty.expect(b"> ")
+        start = len(tty.output)
+        tty.proc.send_signal(signal.SIGINT)
+        tty.expect(b"> ", start=start)
+        start = len(tty.output)
+        tty.send(FIXED.encode() + b"\r")
+        tty.expect(b"> ", start=start)
         tty.send(b"\x04")
         tty.finish()
+        tty.assert_primary_screen()
+        assert tty.output.count(ANSWER.encode()) == 2, tty.tail()
+
+
+@pytest.mark.parametrize("args", [(), ("--quiet",)])
+def test_piped_repl_reads_until_exit_or_eof(cli: _Cli, args: tuple[str, ...]) -> None:
+    result = cli.pipe("go", *args, input_data=b"first\n/unknown-command\nsecond\n/exit\nignored\n")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"first\nsecond\n"
+    assert b"Unknown command" in result.stderr
+    result = cli.pipe("go", *args, input_data=b"third")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"third\n"
+
+
+@pytest.mark.parametrize("terminal", [False, True], ids=["pipe", "tty"])
+def test_plain_repl_stages_attachments_for_one_message(cli: _Cli, *, terminal: bool) -> None:
+    (cli.cwd / "one.txt").write_text("first document", encoding="utf-8")
+    (cli.cwd / "two.txt").write_text("second document", encoding="utf-8")
+    args = ("go", "--quiet", "--results", "history.json")
+    lines = (
+        b"/attach two.txt\n/attach clear\n/attach one.txt\n/status\n"
+        b"/attach two.txt\n\nSummarize this\nNext message\n/exit\n"
+    )
+    if terminal:
+        with cli.terminal(*args) as tty:
+            tty.expect(b"> ")
+            tty.send(lines.replace(b"\n", b"\r"))
+            tty.finish()
+    else:
+        result = cli.pipe(*args, input_data=lines)
+        assert result.returncode == 0, result.stderr
+
+    messages = json.loads((cli.cwd / "history.json").read_bytes())["messages"]
+    first, second = [m["content"] for m in messages if m["role"] == "user"]
+    assert first[0]["text"] == "Summarize this"
+    assert [block["resource"]["text"] for block in first[1:]] == [
+        "first document",
+        "second document",
+    ]
+    assert len(second) == 1 and second[0]["text"] == "Next message"
+
+
+def test_piped_repl_rejects_draft_commands_and_reports_bad_mentions(cli: _Cli) -> None:
+    result = cli.pipe(
+        "go",
+        "--quiet",
+        input_data=b"/attach\n!!!touch should-not-run\nCheck ^url:wrong\n",
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (cli.cwd / "should-not-run").exists()
+    assert result.stdout == b"Check ^url:wrong\n"
+    assert b"Usage: /attach" in result.stderr
+    assert b"Live editor" in result.stderr
+    assert b"Malformed resource mention '^url:wrong'" in result.stderr
+
+
+def test_piped_commands_only_advertise_available_controls(cli: _Cli) -> None:
+    result = cli.pipe("go", input_data=b"/help\n/inspector\n/exit\n")
+    assert result.returncode == 0, result.stderr
+    assert b"/exit" in result.stdout and b"/status" in result.stdout
+    assert b"Ctrl+" not in result.stdout and b"/inspector" not in result.stdout
+    assert b"/inspector requires an interactive Live terminal" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -337,7 +284,7 @@ def test_workbench_resume_reports_unknown_session(cli: _Cli, resume: str, pick_m
             assert tty.output.rfind(ALT_LEAVE) > tty.output.rfind(ALT_ENTER), tty.tail()
             assert tty.output.rfind(b"Session not found:") > tty.output.rfind(ALT_LEAVE), tty.tail()
 
-    assert not list((session_home / "sessions").glob("*/session.json"))
+    assert not list((session_home / "sessions-v9").glob("*/session.json"))
 
 
 @pytest.mark.parametrize("prompt_file", [False, True], ids=["implicit-message", "explicit-file"])

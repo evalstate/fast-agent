@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import time
 import uuid
 from contextlib import AsyncExitStack, suppress
+from copy import copy
+from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -33,7 +34,7 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
 from fast_agent.ui.startup_screen import restore_startup_screen, startup_screen
 from fast_agent.utils.commandline import join_commandline
-from fast_agent.utils.text import strip_casefold
+from fast_agent.utils.text import strip_casefold, strip_to_none
 from fast_agent.utils.transports import uses_mcp_remote_transport, uses_protocol_stdio
 
 from .harness_startup import (
@@ -45,9 +46,6 @@ from .model_bootstrap import (
 )
 from .model_bootstrap import (
     explicit_agent_cards_define_startup_model as _explicit_agent_cards_define_startup_model,
-)
-from .model_bootstrap import (
-    generic_model_prompt_default as _generic_model_prompt_default,
 )
 from .model_bootstrap import (
     last_used_model_reference as _last_used_model_reference,
@@ -86,7 +84,7 @@ from .output_paths import (
 )
 from .output_paths import split_requested_models
 from .request_builders import resolve_default_instruction
-from .runner import consume_runner_ctrl_c_cancel
+from .runner import consume_runner_ctrl_c_cancel, listen_for_plain_repl_interrupts
 from .session_resume import (
     find_last_assistant_text as _find_last_assistant_text,
 )
@@ -124,7 +122,6 @@ __all__ = [
     "_agent_config_defines_startup_model",
     "_build_result_file_with_suffix",
     "_find_last_assistant_text",
-    "_generic_model_prompt_default",
     "_last_used_model_reference",
 ]
 
@@ -865,6 +862,18 @@ async def _run_cli_flow(
     if harness_session is None:
         await _resume_session_if_requested(agent_app, request)
 
+    # Warn once, after resume has resolved the actual agent and PTC policy.
+    if os.name == "nt" and not request.quiet:
+        targets = fan_out_agent_names or [request.target_agent_name]
+        if any(getattr(agent_app.resolve_agent(name), "ptc_enabled", False) for name in targets):
+            warning = "PTC is experimental on Windows. Use --no-ptc to disable it."
+            if request.is_repl and not cli_runtime_quiet(request):
+                from fast_agent.ui.startup_notices import queue_startup_warning
+
+                queue_startup_warning(warning)
+            else:
+                typer.echo(f"Warning: {warning}", err=True)
+
     default_name = "parallel" if fan_out_agent_names is not None else request.agent_name or "agent"
     transient_messages_by_agent = None
     one_shot_response = None
@@ -893,6 +902,15 @@ async def _run_cli_flow(
                 if isinstance(manager, ConcreteSessionManager):
                     stack.enter_context(manager.advertise_trace(capture.context))
             if request.is_repl:
+                if cli_runtime_quiet(request):
+                    listen_for_plain_repl_interrupts(stack)
+                elif request.server_list:
+                    from fast_agent.commands.handlers.mcp_runtime import startup_connect_summaries
+                    from fast_agent.ui.startup_notices import queue_startup_notice
+
+                    agent = agent_app._agent(request.target_agent_name)
+                    for summary in await startup_connect_summaries(agent, request.server_list):
+                        queue_startup_notice(summary)
                 # A normal UI exit must not mark the run failed or mask a writer error.
                 with suppress(PromptExitError):
                     await _run_interactive_with_interrupt_recovery(
@@ -900,7 +918,6 @@ async def _run_cli_flow(
                         request,
                         session_manager=session_manager,
                         harness_session=harness_session,
-                        parallel=fan_out_agent_names is not None,
                     )
             elif fan_out_agent_names is not None:
                 transient_messages_by_agent = await _run_parallel_one_shot(agent_app, request)
@@ -959,7 +976,6 @@ async def _run_interactive_with_interrupt_recovery(
     *,
     session_manager: "SessionManager | None" = None,
     harness_session: "HarnessSession | None" = None,
-    parallel: bool = False,
 ) -> None:
     ctrl_c_exit_window_seconds = 2.0
     ctrl_c_deadline: float | None = None
@@ -967,20 +983,12 @@ async def _run_interactive_with_interrupt_recovery(
     while True:
         try:
             write_interactive_trace("cli.interactive.enter", agent=request.target_agent_name)
-            live_kwargs: dict[str, Any] = {}
-            if parallel:
-                live_kwargs["pretty_print_parallel"] = True
-            if request.quiet:
-                live_kwargs["live"] = False
-            elif request.live is not None:
-                live_kwargs["live"] = request.live
-            if request.live_mode is not None:
-                live_kwargs["live_mode"] = request.live_mode
             await agent_app.interactive(
                 agent_name=request.target_agent_name,
                 session_manager=session_manager,
                 harness_session=harness_session,
-                **live_kwargs,
+                live=request.live,
+                live_mode=request.live_mode,
             )
             task = asyncio.current_task()
             if task is not None and task.cancelling() > 0:
@@ -1050,10 +1058,14 @@ async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> s
         initial_model_spec=initial.model_spec,
     )
     if isinstance(choice, StartupSession):
-        # Resume exactly what was shown, even if a newer session has appeared.
+        # Pin the displayed journal so a reused ID cannot redirect resume.
         request.force_model_picker = False
         request.resume = choice.session_id
+        request.resume_instance = choice.instance
         request.model = await _resume_bootstrap_model(request)
+        if request.model is None and request.resume_instance is not None:
+            # Older imports had no route. The pinned picker offers models only.
+            return await _pick_startup_model(request, settings)
         return "session resumption"
 
     request.model = choice
@@ -1061,15 +1073,14 @@ async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> s
     return "model picker"
 
 
-async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | None:
+class _StartupAction(Enum):
+    ACP_SETUP = "acp_setup"
+
+
+async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | _StartupAction | None:
     if request.force_model_picker:
         settings = _load_request_settings(request)
-        can_prompt_for_model = _should_prompt_for_model_picker(
-            request,
-            stdin_is_tty=sys.stdin.isatty(),
-            stdout_is_tty=sys.stdout.isatty(),
-        )
-        if not can_prompt_for_model:
+        if not _should_prompt_for_model_picker(request):
             raise AgentConfigError(
                 "Interactive model picker requires a terminal.",
                 "Pass an explicit model with --model <model> when running non-interactively.",
@@ -1083,30 +1094,16 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         request.model = await _resume_bootstrap_model(request)
         if request.resume_model_override:
             return None  # The CLI supplied the replacement, not the snapshot.
-        # Resuming a session: the persisted session snapshot owns the model
-        # (restored by session hydration during run). Showing the startup
-        # picker here is both misleading and ineffective -- its selection is
-        # set on ``request.model`` before the agents are initialized, yet
-        # hydration overrides it with the snapshot model afterward, so the
-        # "Model selected via model picker" notice would fire while the
-        # resumed model stays active. Surface a distinctive source instead so
-        # the startup status notice names session resumption as the source,
-        # mirroring the notices shown for other model sources.
-        return "session resumption"
+        # A saved model wins at hydration. Older imports without one still
+        # need the normal configured default or an interactive picker.
+        if request.model is not None or request.resume_instance is None:
+            return "session resumption"
 
     from fast_agent.integrations.hc_children import is_hc_child_terminal
 
     settings = _load_request_settings(request)
     hc_child = await asyncio.to_thread(is_hc_child_terminal)
-    can_prompt_for_model = (
-        False
-        if hc_child
-        else _should_prompt_for_model_picker(
-            request,
-            stdin_is_tty=sys.stdin.isatty(),
-            stdout_is_tty=sys.stdout.isatty(),
-        )
-    )
+    can_prompt_for_model = not hc_child and _should_prompt_for_model_picker(request)
     startup_model_defined_by_card = _explicit_agent_cards_define_startup_model(
         request,
         model_references=settings.model_references,
@@ -1145,6 +1142,25 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
     if can_prompt_for_model:
         return await _pick_startup_model(request, settings)
 
+    if request.resume_instance is not None:
+        raise AgentConfigError(
+            "This session has no saved model. Resume in a terminal to choose one, "
+            "or add --model <model>."
+        )
+
+    # Only an absent model starts setup. An unresolved reference or a broken
+    # card must still go through normal validation, not look like a clean start.
+    if (
+        request.mode == "serve"
+        and request.transport == "acp"
+        and not request.agent_cards
+        and not request.card_tools
+        and not request.model_base_url
+        and strip_to_none(settings.default_model) is None
+        and strip_to_none(os.getenv("FAST_AGENT_MODEL")) is None
+    ):
+        return _StartupAction.ACP_SETUP
+
     return None
 
 
@@ -1174,7 +1190,9 @@ async def _resolve_hc_child_fallback_model(
 
 
 def _serve_permissions_enabled(request: AgentRunRequest) -> bool:
-    return request.permissions_enabled and not (request.no_home and request.mode == "serve")
+    return request.permissions_enabled and not (
+        request.no_home and request.mode == "serve" and request.transport != "acp"
+    )
 
 
 def _request_instruction(request: AgentRunRequest) -> str | None:
@@ -1253,6 +1271,13 @@ def _build_fast_agent(request: AgentRunRequest):
         no_home=request.no_home,
         isolated=request.isolated,
     )
+    if request.atif2_output is not None:
+        # Set this before Core.initialize can create a manager or install history hooks.
+        fast._settings.session_history = request.atif2_with_session
+    if request.resume is not None and request.allow_sessions and not fast._settings.session_history:
+        raise AgentConfigError(
+            "Cannot resume with session history disabled. Set session_history: true to resume."
+        )
     if request.mode == "serve" or request.isolated:
         fast._settings._herdr_override = False
     else:
@@ -1261,7 +1286,13 @@ def _build_fast_agent(request: AgentRunRequest):
         fast._settings._herdr_override = request.herdr if request.is_repl else bool(request.herdr)
         fast._settings._herdr_worker_parent = request.herdr_worker_parent
 
-    fast._settings._parallel_stdio_startup = request.mode == "interactive" and not request.is_repl
+    # Both CLI modes can overlap stdio handshakes. Only a live REPL can offer retry.
+    if request.mode == "interactive" and not request.is_repl:
+        fast._settings._mcp_startup_mode = "one-shot"
+    elif request.mode == "interactive" and not runtime_quiet:
+        fast._settings._mcp_startup_mode = "interactive"
+    else:
+        fast._settings._mcp_startup_mode = "strict"
     if not request.is_repl and not runtime_quiet and fast._settings.logger.show_chat:
         # Scrollback installs its own event-bus listener. Prevent the Rich dock
         # from painting during Core.initialize before scrollback owns stdout.
@@ -1269,13 +1300,13 @@ def _build_fast_agent(request: AgentRunRequest):
 
     # --resume and explicit models skip the picker. Resolve the display before
     # Core.initialize starts Rich progress, using the instance's actual config.
+    from fast_agent.ui.terminal_streams import supports_interactive_live
+
     screen = startup_screen.get()
     if (
         screen is not None
         and request.repl_live_mode(fast._settings.tui) == "fullscreen"
-        and sys.stdin.isatty()
-        and sys.stdout.isatty()
-        and os.environ.get("TERM", "").lower() != "dumb"
+        and supports_interactive_live()
     ):
         screen.expecting_workbench = True
 
@@ -1352,6 +1383,23 @@ async def _add_cli_servers(fast: Any, request: AgentRunRequest) -> None:
             request.startup_mcp_servers,
             owner=_cli_startup_owner(request),
         )
+
+
+def _with_auto_connect_servers(request: AgentRunRequest, settings: Settings) -> AgentRunRequest:
+    """Extend the CLI selection for this run, not the reusable request or resume command."""
+    if settings.mcp is None:
+        return request
+    names = [
+        name
+        for name, server in settings.mcp.servers.items()
+        if server.management == "client" and server.auto_connect and server.load_on_start
+    ]
+    if not names:
+        return request
+
+    selected = copy(request)
+    selected.server_list = list(dict.fromkeys((request.server_list or []) + names))
+    return selected
 
 
 def _cli_startup_owner(request: AgentRunRequest) -> str:
@@ -1788,12 +1836,13 @@ def _classify_cli_mcp_failure(
     )
 
 
-async def _apply_herdr_template_role(request: AgentRunRequest) -> None:
+async def _apply_herdr_template_role(request: AgentRunRequest) -> bool:
+    """Apply worker restrictions and report whether this is a top-level terminal."""
     # Templates own their command line; hc records the worker role on the terminal.
     from fast_agent.integrations.hc_children import hc_environment, read_hc_self_info
 
     if hc_environment() is None:
-        return
+        return True
     info = await asyncio.to_thread(read_hc_self_info)
     if info is None:
         info = await asyncio.to_thread(read_hc_self_info)
@@ -1804,9 +1853,10 @@ async def _apply_herdr_template_role(request: AgentRunRequest) -> None:
     elif info.delegated_worker:
         request.herdr_worker_parent = info.parent
     else:
-        return
+        return info.parent is None
     request.subagents = False
     request.subagent_model = None
+    return False
 
 
 async def run_agent_request(request: AgentRunRequest) -> None:
@@ -1822,21 +1872,21 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         configure_program_resume,
     )
 
-    if request.live is True:
-        if (
-            not (sys.stdin.isatty() and sys.stdout.isatty())
-            or os.environ.get("TERM", "").lower() == "dumb"
-        ):
+    if request.live:
+        from fast_agent.ui.terminal_streams import supports_interactive_live
+
+        if not supports_interactive_live():
             typer.echo(
                 "--live requires an interactive TTY (non-dumb TERM with TTY stdin/stdout).",
                 err=True,
             )
             raise SystemExit(1)
 
+    top_level_repl = False
     if request.mode == "interactive" and request.is_repl and not request.herdr_worker_parent:
-        await _apply_herdr_template_role(request)
+        top_level_repl = await _apply_herdr_template_role(request)
 
-    if request.mode == "interactive" and request.is_repl and not request.no_home:
+    if request.mode == "interactive" and request.is_repl and request.allow_sessions:
         configure_program_resume(lambda session_id: build_cli_resume_command(request, session_id))
     else:
         configure_program_resume(None)
@@ -1853,10 +1903,15 @@ async def run_agent_request(request: AgentRunRequest) -> None:
         restore_startup_screen()
         typer.echo(str(exc), err=True)
         raise SystemExit(1) from exc
+    _configure_stdio_server_console(request)
+    if startup_model_source_override is _StartupAction.ACP_SETUP:
+        from fast_agent.acp.server.setup import run_acp_setup
+
+        await run_acp_setup()
+        return
+
     serve_permissions_enabled = _serve_permissions_enabled(request)
     instruction = _request_instruction(request)
-    _configure_stdio_server_console(request)
-
     fast = _build_fast_agent(request)
     if (status := exit_status.get()) is not None:
         settings = fast._settings
@@ -1884,9 +1939,13 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     try:
         await _add_cli_servers(fast, request)
         registering_startup_servers = False
+        # Multi-model fanout would attach the selection to every branch.
+        startup_request = request
+        if top_level_repl and not request.isolated and not (request.model and "," in request.model):
+            startup_request = _with_auto_connect_servers(request, fast._settings)
         await _run_initialized_agent_request(
             fast,
-            request,
+            startup_request,
             instruction=instruction,
             serve_permissions_enabled=serve_permissions_enabled,
         )

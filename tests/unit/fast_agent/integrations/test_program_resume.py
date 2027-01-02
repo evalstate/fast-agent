@@ -5,6 +5,7 @@ import hashlib
 import io
 import re
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, cast
@@ -265,11 +266,11 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
         "sess-42",
     )
 
-    # Multi-model fan-out is preserved; bare -r is stripped.
+    # Multi-model fan-out is preserved; bare --resume is stripped.
     multi = build_cli_resume_command(
         req,
         "sess-42",
-        raw_argv=("fast-agent", "go", "--model", "sonnet,opus", "-r"),
+        raw_argv=("fast-agent", "go", "--model", "sonnet,opus", "--resume"),
         cwd=tmp_path,
     )
     assert multi is not None
@@ -294,6 +295,9 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
         ("fast-agent", "go", "--model-url", "https://host.example", "--model-api-key-env", "KEY"),
         ("fast-agent", "go", "--model-auth", "secret"),
         ("fast-agent", "go", "--auth", "bearer-secret"),
+        ("fast-agent", "--home", "local", "-xx", "--auth=bearer-secret"),
+        ("fast-agent", "--resume", "--model-auth=bearer-secret"),
+        ("fast-agent", "--unknown", "--auth", "bearer-secret"),
     ):
         assert build_cli_resume_command(req, "sess-42", raw_argv=bad_argv, cwd=tmp_path) is None
 
@@ -311,6 +315,48 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
     )
 
 
+def test_import_handoff_replays_only_the_new_journal(tmp_path: Path) -> None:
+    command = build_cli_resume_command(
+        _make_request(workspace=tmp_path),
+        "new-id",
+        raw_argv=("fast-agent", "--home", "here", "session", "journal", "import", "old", "--start"),
+        cwd=tmp_path,
+    )
+    assert command is not None
+    assert command.argv[1:] == ("--home", "here", "go", "--resume", "new-id")
+
+
+def test_resume_replay_keeps_root_options_and_flag_like_values(tmp_path: Path) -> None:
+    command = build_cli_resume_command(
+        _make_request(workspace=tmp_path),
+        "sess-42",
+        raw_argv=(
+            "fast-agent",
+            "--home",
+            "local",
+            "--no-update-check",
+            "--instruction",
+            "--model",
+            "--resume",
+            "-xx",
+            "--model=original",
+        ),
+        cwd=tmp_path,
+    )
+    assert command is not None
+    assert command.argv[1:] == (
+        "--home",
+        "local",
+        "--no-update-check",
+        "go",
+        "--instruction",
+        "--model",
+        "-xx",
+        "--resume",
+        "sess-42",
+    )
+
+
 def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_deactivate(
     monkeypatch: pytest.MonkeyPatch,
     resume_terminal: TtyStream,
@@ -324,11 +370,13 @@ def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_d
     request = _make_request(shell_enabled=True, workspace=tmp_path)
     program_resume.configure_program_resume(lambda sid: build_cli_resume_command(request, sid))
 
+    instance = "1" * 32
     now = datetime.now(timezone.utc)
     empty_session = cast(
         "Session",
         SimpleNamespace(
             session_id="empty-1",
+            journal=SimpleNamespace(view=SimpleNamespace(instance=instance)),
             snapshot=SessionSnapshot(session_id="empty-1", created_at=now, last_activity=now),
         ),
     )
@@ -336,12 +384,13 @@ def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_d
         "Session",
         SimpleNamespace(
             session_id="2611260946-abc123",
+            journal=SimpleNamespace(view=SimpleNamespace(instance=instance)),
             snapshot=SessionSnapshot(
                 session_id="2611260946-abc123",
                 created_at=now,
                 last_activity=now,
                 continuation=SessionContinuationSnapshot(
-                    agents={"agent": SessionAgentSnapshot(history_file="history_agent.json")}
+                    agents={"agent": SessionAgentSnapshot(journal=True)}
                 ),
             ),
         ),
@@ -357,7 +406,7 @@ def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_d
     records = _parse_7577(resume_terminal.getvalue())
     assert len(records) == 1
     decoded = _decode_argv(records[0]["argv"])
-    assert decoded[1:] == ["go", "--shell", "--resume", "2611260946-abc123"]
+    assert decoded[-4:] == ["go", "--shell", "--resume", f"journal-v9/{instance}/2611260946-abc123"]
     assert "--model" not in decoded
 
     # SIGCONT refresh re-emits the current command.
@@ -383,6 +432,74 @@ def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_d
     assert records[4].get("clear") == "1"
 
 
+@pytest.mark.asyncio
+async def test_terminal_resume_pins_v9_instance_without_format_override(
+    monkeypatch: pytest.MonkeyPatch,
+    resume_terminal: TtyStream,
+    tmp_path: Path,
+) -> None:
+    from pathlib import Path
+
+    from typer import BadParameter
+
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.tool_agent import ToolAgent
+    from fast_agent.cli.runtime.harness_startup import (
+        initial_harness_session_id,
+        resume_bootstrap_model,
+    )
+    from fast_agent.core.exceptions import AgentConfigError
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.session import SessionManager
+    from tests.support.legacy_session import write_legacy_session
+
+    monkeypatch.chdir(tmp_path)
+    legacy = write_legacy_session(tmp_path, tmp_path, "same") / "session.json"
+    original_legacy = legacy.read_bytes()
+    monkeypatch.setenv(PROGRAM_RESUME_TOKEN_ENV, "secret-token-0123456789abcdef")
+    program_resume.capture_program_resume_token()
+    request = _make_request(workspace=tmp_path)
+    capture_cli_invocation(("fast-agent", "go"), cwd=tmp_path)
+    program_resume.configure_program_resume(lambda sid: build_cli_resume_command(request, sid))
+
+    agent = ToolAgent(AgentConfig("agent"))
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path)
+    try:
+        agent.load_message_history([Prompt.user("saved")])
+        session = manager.create_session_with_id("same")
+        await session.save_history(agent)
+        herdr_session.report_session(session)
+        instance = session.journal.view.instance
+    finally:
+        manager.close()
+        await agent.shutdown()
+
+    (journal,) = _parse_7577(resume_terminal.getvalue())
+    executable, go, flag, address = _decode_argv(journal["argv"])
+    assert Path(executable).stem == "fast-agent"
+    assert (go, flag, address) == ("go", "--resume", f"journal-v9/{instance}/same")
+    with pytest.raises(BadParameter, match="Invalid journal address"):
+        replace(request, home=tmp_path, resume=f"{address}/extra")
+    replay = replace(request, home=tmp_path, resume=address)
+    assert initial_harness_session_id(replay) == "same"
+    assert replay.resume_instance == instance
+
+    # An old OSC record cannot adopt a later journal with the same ID.
+    manager = SessionManager(home_override=tmp_path)
+    try:
+        assert manager.delete_session("same")
+        replacement = manager.create_session_with_id("same")
+        replacement.set_title("replacement")
+        manifest = replacement.directory / "session.json"
+    finally:
+        manager.close()
+    before = manifest.read_bytes()
+    with pytest.raises(AgentConfigError, match="removed or replaced"):
+        await resume_bootstrap_model(replay)
+    assert manifest.read_bytes() == before
+    assert legacy.read_bytes() == original_legacy
+
+
 def test_disable_env_suppresses_output_while_still_stripping_token(
     monkeypatch: pytest.MonkeyPatch,
     resume_terminal: TtyStream,
@@ -397,7 +514,7 @@ def test_disable_env_suppresses_output_while_still_stripping_token(
             ProgramResumeCommand(argv=("fast-agent", "go", "--resume", sid)) if sid else None
         )
     )
-    program_resume.report_program_resume_session("sess-1")
+    program_resume.report_program_resume_session("sess-1", session_instance="1" * 32)
     assert resume_terminal.getvalue() == ""
 
 
@@ -407,13 +524,11 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
     resume_terminal: TtyStream,
     tmp_path: Path,
 ) -> None:
-    from types import SimpleNamespace
     from typing import cast
 
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.core.agent_app import AgentApp
-    from fast_agent.ui.interactive_prompt import InteractivePrompt
 
     monkeypatch.setenv(PROGRAM_RESUME_TOKEN_ENV, "secret-token-0123456789abcdef")
     program_resume.capture_program_resume_token()
@@ -425,9 +540,11 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
         )
     )
 
+    instance = "1" * 32
     now = datetime.now(timezone.utc)
     session = SimpleNamespace(
         session_id="2612011743-turn1",
+        journal=SimpleNamespace(view=SimpleNamespace(instance=instance)),
         snapshot=SessionSnapshot(
             session_id="2612011743-turn1",
             created_at=now,
@@ -444,24 +561,22 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
         agent_name,
         *,
         request_params=None,
-        show_usage=True,
+        record_turn=True,
         session_manager=None,
-        reraise_turn_failure: bool = False,
+        harness_session=None,
     ) -> str:
-        del message, agent_name, request_params, show_usage, session_manager, reraise_turn_failure
+        del message, agent_name, request_params, record_turn, session_manager, harness_session
         # Simulate harness persistence writing history during Turn 1 without invoking
         # save_session_history's report_session call.
-        session.snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
-            history_file="history_agent.json"
-        )
+        session.snapshot.continuation.agents["agent"] = SessionAgentSnapshot(journal=True)
         return "ok"
 
-    async def _fake_prompt_loop(self, *, send_func, **kwargs) -> str:
-        del self, kwargs
+    async def _fake_prompt_loop(*, send_func, **kwargs) -> str:
+        del kwargs
         return await send_func("hello", "agent")
 
     monkeypatch.setattr(app, "_send_interactive_message", _fake_send_interactive_message)
-    monkeypatch.setattr(InteractivePrompt, "prompt_loop", _fake_prompt_loop)
+    monkeypatch.setattr("fast_agent.ui.live.runner.run_live_interactive", _fake_prompt_loop)
 
     await app.interactive(
         agent_name="agent",
@@ -470,4 +585,5 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
 
     records = _parse_7577(resume_terminal.getvalue())
     assert len(records) == 1
-    assert _decode_argv(records[0]["argv"]) == ["fast-agent", "go", "--resume", "2612011743-turn1"]
+    argv = _decode_argv(records[0]["argv"])
+    assert argv == ["fast-agent", "go", "--resume", f"journal-v9/{instance}/2612011743-turn1"]

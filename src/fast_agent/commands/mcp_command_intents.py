@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
+from fast_agent.utils.commandline import join_commandline
 from fast_agent.utils.text import strip_to_none
 
 if TYPE_CHECKING:
@@ -12,7 +13,7 @@ if TYPE_CHECKING:
 
 
 McpTopLevelAction = Literal[
-    "list", "status", "cache", "attach", "connect", "disconnect", "reconnect", "discover"
+    "list", "status", "cache", "config", "attach", "connect", "disconnect", "reconnect", "discover"
 ]
 McpServerNameAction = Literal["attach", "disconnect", "reconnect"]
 
@@ -20,6 +21,7 @@ MCP_TOP_LEVEL_ACTIONS: tuple[McpTopLevelAction, ...] = (
     "list",
     "status",
     "cache",
+    "config",
     "attach",
     "connect",
     "disconnect",
@@ -35,12 +37,39 @@ MCP_TOP_LEVEL_ACTION_DESCRIPTIONS: dict[str, str] = {
     "list": "List configured and attached MCP servers",
     "status": "Show detailed MCP server status",
     "cache": "Inspect or manage MCP tool catalog caches",
+    "config": "Inspect server metadata or edit its description for this agent",
     "attach": "Attach a configured MCP server",
     "connect": "Connect an ad-hoc MCP target",
-    "disconnect": "Disconnect an attached MCP server",
-    "reconnect": "Reconnect an attached MCP server",
+    "disconnect": "Disconnect an MCP server or dismiss a failed connection",
+    "reconnect": "Reconnect an MCP server or retry a failed connection",
     "discover": "Discover remote MCP servers from websites and ARD registries",
 }
+
+
+MCP_CONFIG_USAGE = '/mcp config <server-name> [--description "<text>"|--reset]'
+MCP_CONFIG_FLAGS = {
+    "--description": "Set a description for this agent only",
+    "--reset": "Restore the configured description",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class McpConfigQuery:
+    server_name: str
+    description: str | None = None  # None reads, empty resets.
+
+
+def parse_mcp_config_tokens(tokens: list[str]) -> McpConfigQuery:
+    """Accept one unambiguous selector, never arbitrary MCP settings."""
+    if len(tokens) >= 2 and tokens[1].strip():
+        match tokens[2:]:
+            case []:
+                return McpConfigQuery(tokens[1])
+            case ["--description", text]:
+                return McpConfigQuery(tokens[1], text)
+            case ["--reset"]:
+                return McpConfigQuery(tokens[1], "")
+    raise ValueError(f"Usage: {MCP_CONFIG_USAGE}")
 
 
 _CACHE_CONTROLS = "refresh [<server>]|clear [<server>]|mode <optimistic|ttl|bypass> [<server>]"
@@ -91,6 +120,16 @@ class McpServerNameIntent:
 @dataclass(frozen=True, slots=True)
 class McpNoArgsIntent:
     error: str | None
+
+
+def configured_connect_command(key: str) -> str:
+    """Unlike /mcp attach, /connect takes the exact registry key, not a display label."""
+    return join_commandline(["/connect", key], syntax="posix")
+
+
+def mcp_server_command(action: McpServerNameAction, server_name: str) -> str:
+    """Round-trip a display label through the slash-command parser as one argument."""
+    return join_commandline(["/mcp", action, server_name], syntax="posix")
 
 
 def is_mcp_top_level_action(action: str) -> bool:

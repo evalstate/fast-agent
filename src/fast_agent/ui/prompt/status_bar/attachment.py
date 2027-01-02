@@ -10,15 +10,10 @@ from fast_agent.llm.model_info import ModelInfo
 from fast_agent.mcp.helpers.content_helpers import resource_link
 from fast_agent.mcp.mime_utils import guess_mime_type
 from fast_agent.ptc.mentions import TOOL_MENTION_SERVER, tool_mention_names
-from fast_agent.ui.binary_indicator import render_glyph_indicator
 
 if TYPE_CHECKING:
     from fast_agent.llm.provider_types import Provider
 
-ATTACHMENT_GLYPH = "▲"
-ATTACHMENT_SUPPORTED_COLOR = "ansigreen"
-ATTACHMENT_QUESTIONABLE_COLOR = "ansired"
-ATTACHMENT_IDLE_COLOR = "ansibrightblack"
 UNKNOWN_ATTACHMENT_MIME = "application/octet-stream"
 
 
@@ -123,21 +118,3 @@ def summarize_draft_attachments(
         mime_types=tuple(mime_types),
         any_questionable=any_questionable,
     )
-
-
-def render_attachment_indicator(summary: DraftAttachmentSummary | None) -> str | None:
-    if summary is None or summary.count <= 0:
-        return render_glyph_indicator(
-            glyph=f" {ATTACHMENT_GLYPH} ",
-            color=ATTACHMENT_IDLE_COLOR,
-        )
-
-    color = (
-        ATTACHMENT_QUESTIONABLE_COLOR if summary.any_questionable else ATTACHMENT_SUPPORTED_COLOR
-    )
-    return render_glyph_indicator(glyph=_attachment_count_label(summary.count), color=color)
-
-
-def _attachment_count_label(count: int) -> str:
-    suffix = "+" if count >= 10 else str(count)
-    return f" {ATTACHMENT_GLYPH}{suffix}"

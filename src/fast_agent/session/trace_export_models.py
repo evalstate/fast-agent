@@ -47,10 +47,11 @@ class ResolvedSessionExport:
     """Resolved session export payload ready for a format writer."""
 
     session_id: str
-    session_dir: Path
+    # Path-free sources have no legacy archives or child directories to discover.
+    session_dir: Path | None
     snapshot: SessionSnapshot
     agent_name: str
-    history_path: Path
+    history_path: Path | None
     history: list[PromptMessageExtended]
     message_timestamps: tuple[datetime | None, ...]
 

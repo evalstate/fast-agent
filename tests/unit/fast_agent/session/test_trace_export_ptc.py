@@ -15,6 +15,7 @@ from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages, save_json
 from fast_agent.privacy.sanitizer import PrivacyFilterModelInfo, RedactionSpan, SanitizedText
 from fast_agent.ptc import ProgrammaticToolRuntime
+from fast_agent.ptc.session_helpers import HELPERS_META
 from fast_agent.session.trace_export_atif import (
     AtifRunSource,
     _sanitize_trajectory,
@@ -188,3 +189,138 @@ def test_ptc_arguments_use_the_same_privacy_filter_as_ordinary_arguments(tmp_pat
     assert record["id"] == "secret-id"
     assert record["tool"] == "secret-tool"
     assert "/secret/file" in (tmp_path / "history.json").read_text()
+
+
+@pytest.mark.asyncio
+async def test_helper_metadata_distinguishes_saving_from_availability(tmp_path: Path) -> None:
+    pytest.importorskip("pydantic_monty")
+
+    async def dispatch(name: str, arguments: dict[str, Any], call_id: str) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text="filtered")])
+
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, function_persistence="session")
+    )
+    runtime.model_tools([Tool(name="report", input_schema={"type": "object", "properties": {}})])
+    code = "@persist\nasync def work():\n    return await report()"
+    revision = None
+    try:
+        for index, source in enumerate([code, "if False: await work()", "await work()"]):
+            result = await runtime.execute({"code": source}, dispatch, parent_call_id="parent")
+            assert not result.is_error
+            [step] = _export(source, result, tmp_path / "history.json").steps
+            assert step.observation and step.tool_calls
+            assert step.tool_calls[0].arguments == {"code": source}
+            [item] = step.observation.results
+            assert item.extra
+            assert len(item.extra["ptc_calls"]) == (1 if index == 2 else 0)
+            metadata = item.extra["ptc_helpers"]
+            if not index:
+                revision = metadata["saved"]["work"]
+            assert metadata == {
+                "version": 1,
+                "saved": {"work": revision} if not index else {},
+                "available": {"work": revision},
+                "entered": {"work": 1} if index == 2 else {},
+                "forgotten": [],
+            }
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_native_helper_entries_are_action_scoped_in_v2(tmp_path: Path) -> None:
+    pytest.importorskip("pydantic_monty")
+    from fast_agent import trace
+
+    async def dispatch(*args: object) -> CallToolResult:
+        pytest.fail("A counter is not a tool dispatch")
+
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, function_persistence="session")
+    )
+    runtime.model_tools([])
+    path = tmp_path / "helpers.atif.jsonl"
+    scripts = [
+        '@persist\ndef ratio(x: int, note="not metadata"):\n    return 42 / x',
+        "if False: ratio(0)",
+        "ratio(2) + ratio(3)",
+        "ratio(0)",
+    ]
+    try:
+        async with trace.capture_run(path):
+            with trace.invocation("agent", ["test"]):
+                for index, code in enumerate(scripts):
+                    call = f"cell-{index}"
+                    request = CallToolRequest(
+                        params=CallToolRequestParams(name="exec_sandbox", arguments={"code": code})
+                    )
+                    trace.model_returned(
+                        PromptMessageExtended(
+                            role="assistant", content=[], tool_calls={call: request}
+                        )
+                    )
+                    with trace.action(call, "exec_sandbox") as receipt:
+                        result = await runtime.execute(
+                            {"code": code}, dispatch, parent_call_id=call
+                        )
+                        receipt(result)
+                        assert bool(result.is_error) == (index == 3)
+    finally:
+        await runtime.close()
+
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    actions = [
+        a for row in records if row["type"] == "step" for a in row["step"].get("actions", [])
+    ]
+    notes = [
+        r["extension"]["data"]
+        for r in records
+        if r["type"] == "extension" and r["extension"]["data"]["kind"] == "ptc.helpers"
+    ]
+    assert [n["action_id"] for n in notes] == [a["action_id"] for a in actions]
+    assert [n["entered"] for n in notes] == [{}, {}, {"ratio": 2}, {"ratio": 1}]
+    assert [n["cell_ok"] for n in notes] == [True, True, True, False]
+    assert notes[0]["saved"] == notes[-1]["available"]
+    assert all(not n["saved"] for n in notes[1:])
+    assert [a["arguments"]["code"] for a in actions] == scripts
+    assert "not metadata" not in json.dumps(notes)
+    assert "ptcEntries" not in path.read_text()
+
+
+@pytest.mark.parametrize(
+    "invalid", [{"hidden": 1}, {"run": True}, {"run": -1}, {"run": 2**63}, "def run(): pass"]
+)
+def test_untrusted_entry_counts_must_match_available_helpers(
+    tmp_path: Path, invalid: object
+) -> None:
+    meta = {
+        "version": 1,
+        "available": {"run": "0123456789"},
+        "entered": invalid,
+        "saved": {},
+        "forgotten": [],
+    }
+    result = CallToolResult(content=[], meta={HELPERS_META: meta})
+    [step] = _export("pass", result, tmp_path / "history.json").steps
+    assert step.observation
+    [item] = step.observation.results
+    assert "ptc_helpers" not in (item.extra or {})
+
+
+def test_invalid_helper_metadata_cannot_export_source(tmp_path: Path) -> None:
+    result = CallToolResult(
+        content=[TextContent(type="text", text="ok")],
+        meta={
+            HELPERS_META: {
+                "version": 1,
+                "available": {},
+                "saved": {"run": "def run(): return 42"},
+                "forgotten": [],
+            }
+        },
+    )
+    [step] = _export("pass", result, tmp_path / "history.json").steps
+    assert step.observation
+    [item] = step.observation.results
+    assert "ptc_helpers" not in (item.extra or {})

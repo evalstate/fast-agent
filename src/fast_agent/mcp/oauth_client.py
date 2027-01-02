@@ -749,16 +749,25 @@ def _convert_previous_credentials(
     )
 
 
-def keyring_token_present(identity: str, service: str = "fast-agent-mcp") -> bool:
-    """Return True when a stored OAuth token exists for the given identity."""
+def keyring_token_status(
+    identities: tuple[str, ...], service: str = "fast-agent-mcp"
+) -> Literal["saved", "missing", "unavailable"]:
+    """Check only the requested token slots, without a write probe or token exchange."""
     try:
         maybe_print_keyring_access_notice(purpose="checking MCP OAuth tokens")
         import keyring
 
-        token_key = f"oauth:tokens:{identity}"
-        return keyring.get_password(service, token_key) is not None
+        for identity in identities:
+            if keyring.get_password(service, f"oauth:tokens:{identity}"):
+                return "saved"
+        return "missing"
     except Exception:
-        return False
+        return "unavailable"
+
+
+def keyring_token_present(identity: str, service: str = "fast-agent-mcp") -> bool:
+    """Return True when a stored OAuth token exists for the given identity."""
+    return keyring_token_status((identity,), service) == "saved"
 
 
 async def _print_authorization_link(
@@ -1200,9 +1209,8 @@ async def _capture_pasted_oauth_callback(
         else:
             if context.emit_console_output:
                 _safe_stderr_write("Paste the full callback URL after authorization:")
-            from fast_agent.ui.prompt.turn_input import suspend_turn_input
 
-            with herdr_blocked(kind="auth"), suspend_turn_input():
+            with herdr_blocked(kind="auth"):
                 callback_url = (
                     await run_in_thread(
                         _read_callback_url_with_abort,

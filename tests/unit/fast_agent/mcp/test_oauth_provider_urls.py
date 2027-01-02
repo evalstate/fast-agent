@@ -343,17 +343,20 @@ async def test_space_proxy_and_mcp_oauth_are_independent(
         client = connection.client
         await client.list_tools()
         await client.call_tool("read")
+        assert connection.oauth_succeeded is required
         if not required:
             assert all(auth is None for _, auth in calls)
             assert memory_keyring.reads == 0
             with suppress_interactive_oauth(), pytest.raises(AuthorizationRequiredError):
                 await client.call_tool("write")
             assert not world.authorizations
+            assert not connection.oauth_succeeded
         else:
             assert calls[-1] == ("read", "Bearer access-1")
         calls.clear()
         await client.call_tool("write")
         assert calls == ([("write", None)] if not required else []) + [("write", "Bearer access-1")]
+        assert connection.oauth_succeeded
         await client.call_tool("write")
         assert calls[-2:] == [("write", "Bearer access-1")] * 2
         assert not manager.should_retry_server_with_oauth("sample", RuntimeError("unrelated"))

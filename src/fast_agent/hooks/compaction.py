@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from fast_agent.context import get_current_context
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.turn_scope import managed_turn, use_history
 from fast_agent.history.compaction import (
     MID_TURN_RECENT_TOOL_EXCHANGES,
     CompactionSkipped,
@@ -39,10 +40,7 @@ def _resolve_compaction_settings(ctx: "HookContext") -> "CompactionSettings | No
 
 
 def _effective_use_history(ctx: "HookContext") -> bool:
-    request_params = ctx.request_params
-    if request_params is not None:
-        return request_params.use_history
-    return ctx.agent.config.use_history
+    return use_history(ctx.request_params, default=ctx.agent.config.use_history)
 
 
 def _projected_context_tokens(ctx: "HookContext", *, mid_turn: bool) -> int | None:
@@ -85,6 +83,9 @@ async def _auto_compact_history(ctx: "HookContext", *, mid_turn: bool) -> None:
         return
 
     agent = ctx.agent
+    turn = managed_turn(agent)
+    if turn is not None and turn.compaction_deferred:
+        return
     usage = ctx.usage
     window = usage.context_window_size if usage else None
     if in_request_compaction_trigger(agent.llm, settings) is not None:
@@ -118,6 +119,8 @@ async def _auto_compact_history(ctx: "HookContext", *, mid_turn: bool) -> None:
             style="cyan",
         )
 
+    from fast_agent.session.journal.pressure import RECOVERY_HINT, is_disk_pressure
+
     try:
         result = await compact_conversation(
             agent,
@@ -131,6 +134,16 @@ async def _auto_compact_history(ctx: "HookContext", *, mid_turn: bool) -> None:
         logger.info("Auto-compaction skipped", data={"reason": str(exc)})
         return
     except Exception as exc:
+        if is_disk_pressure(exc):
+            if turn is not None:
+                turn.compaction_deferred = True
+            show_hook_message(
+                ctx,
+                f"Could not save journal compaction. {RECOVERY_HINT}",
+                hook_name=_HOOK_NAME,
+                style="yellow",
+            )
+            return
         show_hook_failure(ctx, hook_name=_HOOK_NAME, error=exc)
         logger.exception("Auto-compaction failed; history unchanged")
         return

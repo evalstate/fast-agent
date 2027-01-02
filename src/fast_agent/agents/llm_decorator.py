@@ -50,7 +50,6 @@ from pydantic import BaseModel
 import fast_agent.trace as run_trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.constants import (
-    CONTROL_MESSAGE_SAVE_HISTORY,
     FAST_AGENT_ALERT_CHANNEL,
     FAST_AGENT_ERROR_CHANNEL,
     FAST_AGENT_REMOVED_METADATA_CHANNEL,
@@ -62,6 +61,10 @@ from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.model_resolution import get_context_model_references, resolve_model_reference
+from fast_agent.core.queued_input import capture_steering
+from fast_agent.core.turn_scope import invocation, is_isolated_turn
+from fast_agent.history.history_exporter import history_export_target
+from fast_agent.history.turns import merged_tool_result_channels
 from fast_agent.hooks.hook_messages import show_hook_failure
 from fast_agent.interfaces import (
     AgentProtocol,
@@ -189,7 +192,6 @@ class RemovedContentSummary:
 class _CallContext:
     """Internal helper for assembling an LLM call."""
 
-    full_history: list[PromptMessageExtended]
     call_params: RequestParams | None
     persist_history: bool
     sanitized_messages: list[PromptMessageExtended]
@@ -729,6 +731,10 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             return
 
         for turn in source_usage.turns:
+            if isinstance(turn, TurnUsage) and turn.merged_subagent:
+                # A detached tool clone can itself have run built-in subagents.
+                target_usage.add_subagent_turn(turn, self._subagent_usage_accumulator)
+                continue
             try:
                 target_usage.add_turn(turn.model_copy(deep=True))
             except AttributeError:
@@ -739,12 +745,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """Merge child usage into totals while retaining a delegated subtotal."""
 
         source_usage = other.usage_accumulator
-        if source_usage is None:
+        target_usage = self.usage_accumulator
+        if source_usage is None or target_usage is None:
             return
 
-        self.merge_usage_from(other)
         for turn in source_usage.turns:
-            self._subagent_usage_accumulator.add_turn(turn.model_copy(deep=True))
+            target_usage.add_subagent_turn(turn, self._subagent_usage_accumulator)
 
     @property
     def subagent_usage_accumulator(self) -> UsageAccumulator:
@@ -841,14 +847,47 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             The LLM's response as a PromptMessageExtended
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
-
-        with (
-            self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"),
-            run_trace.invocation(self.name, multipart_messages),
+        if (
+            multipart_messages
+            and (target := history_export_target(multipart_messages[-1])) is not None
         ):
-            result = await self.generate_impl(multipart_messages, final_request_params, tools)
-            _trace_outcome(result)
-            return result
+            # Export is local I/O, not a model turn. Don't admit it to the journal
+            # or let it run inference hooks.
+            use_history = (
+                final_request_params.use_history
+                if final_request_params is not None
+                else self.config.use_history
+            )
+            return self._save_history_control(
+                multipart_messages[:-1], target, use_history=use_history
+            )
+
+        with self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"):
+            async with invocation(self, multipart_messages, final_request_params):
+                result = await self.generate_impl(multipart_messages, final_request_params, tools)
+                _trace_outcome(result)
+                return result
+
+    def _save_history_control(
+        self, messages: list[PromptMessageExtended], target: str, *, use_history: bool
+    ) -> PromptMessageExtended:
+        from fast_agent.mcp.prompt_serialization import save_messages
+        from fast_agent.session.format import in_journal_store
+
+        filename = target or f"{datetime.now():%y_%m_%d_%H_%M}-conversation.json"
+        output_path = Path(filename).expanduser()
+        if in_journal_store(output_path):
+            raise ValueError("History export destination must be outside the journal store.")
+        manager = self.context.session_manager if self.context else None
+        if manager and output_path.resolve().is_relative_to(
+            (manager.home_dir / "sessions").resolve()
+        ):
+            raise ValueError("History export destination must be outside the legacy session store.")
+        history = self._message_history if use_history else self._template_prefix_messages()
+        save_messages([*history, *messages], str(output_path))
+        return PromptMessageExtended(
+            role="assistant", content=[text_content(f"History saved to {filename}")]
+        )
 
     async def generate_impl(
         self,
@@ -871,11 +910,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         Returns:
             The LLM's response as a PromptMessageExtended
         """
-        response, _ = await self._with_reactive_compaction(
-            messages,
-            request_params,
-            lambda: self._generate_with_summary(messages, request_params, tools),
-        )
+        response, _ = await self._generate_with_summary(messages, request_params, tools)
         return response
 
     async def apply_prompt_template(
@@ -928,7 +963,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 return await self.apply_prompt_template(prompt, namespaced_name)
 
             messages = PromptMessageExtended.from_get_prompt_result(prompt)
-            with run_trace.invocation(self.name, messages):
+            async with invocation(self, messages, None):
                 response = await self.generate_impl(messages, None)
                 _trace_outcome(response)
                 return response.first_text()
@@ -980,13 +1015,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with (
-            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"),
-            run_trace.invocation(self.name, multipart_messages),
-        ):
-            result = await self.structured_impl(multipart_messages, model, final_request_params)
-            _trace_outcome(result[1])
-            return result
+        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"):
+            async with invocation(self, multipart_messages, final_request_params, direct=True):
+                result = await self.structured_impl(multipart_messages, model, final_request_params)
+                _trace_outcome(result[1])
+                return result
 
     async def structured_schema(
         self,
@@ -1002,17 +1035,17 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with (
-            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"),
-            run_trace.invocation(self.name, multipart_messages),
-        ):
-            result = await self.structured_schema_impl(
-                multipart_messages,
-                schema,
-                final_request_params,
-            )
-            _trace_outcome(result[1])
-            return result
+        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"):
+            async with invocation(
+                self, multipart_messages, final_request_params, structured_schema=True
+            ):
+                result = await self.structured_schema_impl(
+                    multipart_messages,
+                    schema,
+                    final_request_params,
+                )
+                _trace_outcome(result[1])
+                return result
 
     async def structured_impl(
         self,
@@ -1065,12 +1098,17 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         messages: list[PromptMessageExtended],
         request_params: RequestParams | None,
         op: Callable[[], Awaitable[_ReactiveResultT]],
+        *,
+        steered: Sequence[PromptMessageExtended] = (),
     ) -> _ReactiveResultT:
         """Run an LLM operation with one-shot reactive compaction recovery on overflow."""
         try:
             return await op()
         except Exception as exc:
-            if not await self._try_reactive_compaction(exc, messages, request_params):
+            if is_isolated_turn(self):
+                raise
+            pending = [*messages, *steered]
+            if not await self._try_reactive_compaction(exc, pending, request_params):
                 raise
             return await op()
 
@@ -1213,10 +1251,25 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         llm = self._require_llm()
         call_ctx = self._prepare_llm_call(messages, request_params)
 
-        response = await llm.generate(call_ctx.full_history, call_ctx.call_params, tools)
+        # One ledger for the logical step. Only expose it during provider attempts,
+        # never to the auxiliary compaction request on the same LLM.
+        steered: list[PromptMessageExtended] = []
 
-        if call_ctx.persist_history:
-            self._persist_history(call_ctx.sanitized_messages, response)
+        async def attempt() -> PromptMessageExtended:
+            history = self._history_for_call(call_ctx)
+            with capture_steering(self if call_ctx.persist_history else None, llm, steered):
+                return await llm.generate(history, call_ctx.call_params, tools)
+
+        response = None
+        try:
+            response = await self._with_reactive_compaction(
+                messages, request_params, attempt, steered=steered
+            )
+        finally:
+            # An applied steer has already left the queue. Keep the completed
+            # prefix resumable even if compaction or the successor is cancelled.
+            if call_ctx.persist_history and (response is not None or steered):
+                self._persist_history(call_ctx.sanitized_messages, response, steered=steered)
 
         return response, call_ctx.summary
 
@@ -1229,7 +1282,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         llm = self._require_llm()
         call_ctx = self._prepare_llm_call(messages, request_params)
 
-        structured_result = await llm.structured(call_ctx.full_history, model, call_ctx.call_params)
+        structured_result = await llm.structured(
+            self._history_for_call(call_ctx), model, call_ctx.call_params
+        )
 
         if call_ctx.persist_history:
             try:
@@ -1253,7 +1308,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         )
 
         response = await llm.generate(
-            call_ctx.full_history,
+            self._history_for_call(call_ctx),
             call_params,
         )
         structured_result = llm.parse_structured_schema_response(
@@ -1283,13 +1338,12 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         this never overlaps a request of the agent's own.
         """
         call_ctx = self._prepare_llm_call([], request_params)
-        if not any(message.role == "assistant" for message in call_ctx.full_history):
+        history = self._history_for_call(call_ctx)
+        if not any(message.role == "assistant" for message in history):
             raise PromptCacheWarmError("Nothing to keep warm: the conversation is empty.")
         if tools is None:
             tools = (await self._list_cached_tools()).tools
-        return await self._require_llm().warm_cache(
-            call_ctx.full_history, call_ctx.call_params, tools
-        )
+        return await self._require_llm().warm_cache(history, call_ctx.call_params, tools)
 
     def _prepare_llm_call(
         self, messages: list[PromptMessageExtended], request_params: RequestParams | None = None
@@ -1307,31 +1361,34 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         if call_params and not call_params.use_history:
             call_params.use_history = True
 
-        base_history = self._message_history if use_history else self._template_prefix_messages()
-        full_history = [copy_for_inference(msg) for msg in base_history]
-        full_history.extend(sanitized_messages)
-        full_history = self._merge_trailing_tool_result_turn(full_history)
-
         if capability_removals:
             record_capability_removals(capability_removals)
 
         return _CallContext(
-            full_history=full_history,
             call_params=call_params,
             persist_history=use_history,
             sanitized_messages=sanitized_messages,
             summary=summary,
         )
 
+    def _history_for_call(self, call_ctx: _CallContext) -> list[PromptMessageExtended]:
+        """Use current (possibly compacted) history with the original pending input."""
+        base = (
+            self._message_history if call_ctx.persist_history else self._template_prefix_messages()
+        )
+        return self._merge_trailing_tool_result_turn([*base, *call_ctx.sanitized_messages])
+
     @staticmethod
     def _merge_trailing_tool_result_turn(
         messages: list[PromptMessageExtended],
     ) -> list[PromptMessageExtended]:
-        """Fold a resumed tool-result turn into the next user prompt for provider calls."""
-        if len(messages) < 2:
-            return messages
-
+        """Copy once per attempt, then fold a resumed tool result into the next user prompt."""
+        # Providers must not mutate either committed history or the pending
+        # input needed for persistence and reactive compaction retries.
         merged_messages = [copy_for_inference(msg) for msg in messages]
+        if len(merged_messages) < 2:
+            return merged_messages
+
         previous = merged_messages[-2]
         current = merged_messages[-1]
         if (
@@ -1342,18 +1399,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         ):
             return merged_messages
 
-        merged_channels: dict[str, list[ContentBlock]] = {}
-        for source in (previous.channels, current.channels):
-            if not source:
-                continue
-            for channel_name, blocks in source.items():
-                merged_channels.setdefault(channel_name, []).extend(blocks)
-
         merged_messages[-2] = PromptMessageExtended(
             role="user",
             content=list(current.content),
             tool_results=previous.tool_results,
-            channels=merged_channels or None,
+            channels=merged_tool_result_channels(previous, current),
             phase=current.phase or previous.phase,
             is_template=previous.is_template and current.is_template,
         )
@@ -1363,20 +1413,16 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
     def _persist_history(
         self,
         sanitized_messages: list[PromptMessageExtended],
-        assistant_message: PromptMessageExtended,
+        assistant_message: PromptMessageExtended | None,
+        *,
+        steered: Sequence[PromptMessageExtended] = (),
     ) -> None:
-        """Persist the last turn unless explicitly disabled by control text."""
-        # Provider-requested follow-ups have no new user/tool input, but their
-        # assistant response must still be retained for subsequent inference.
-        if sanitized_messages and sanitized_messages[-1].first_text().startswith(
-            CONTROL_MESSAGE_SAVE_HISTORY
-        ):
-            return
-
+        """Persist the last turn, including input-free provider follow-ups."""
         history_messages = [self._strip_removed_metadata(msg) for msg in sanitized_messages]
-        assistant_message.ensure_timestamp()
+        history_messages.extend(self._strip_removed_metadata(msg) for msg in steered)
+        if assistant_message is not None:
+            history_messages.append(assistant_message.ensure_timestamp())
         self._message_history.extend(history_messages)
-        self._message_history.append(assistant_message)
         self._history_commit_count += 1
 
     @staticmethod

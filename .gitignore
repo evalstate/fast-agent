@@ -155,6 +155,7 @@ dmypy.json
 cython_debug/
 
 # Make sure secrets files aren't added
+/persist.key
 *.secrets.yaml
 examples/**/*.secrets.yaml
 

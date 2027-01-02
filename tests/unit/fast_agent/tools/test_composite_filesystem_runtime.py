@@ -81,18 +81,25 @@ async def test_composite_runtime_reports_unsupported_tool() -> None:
 
 
 @pytest.mark.asyncio
-async def test_composite_runtime_does_not_fallback_for_acp_owned_read_write() -> None:
-    primary = _Runtime("read_text_file", runtime_type="acp_filesystem")
-    fallback = _Runtime("read_text_file", "write_text_file")
-    runtime = CompositeFilesystemRuntime(
-        primary=primary,
-        fallback=fallback,
-    )
+@pytest.mark.parametrize(
+    ("enabled", "disabled"),
+    [("read_text_file", "write_text_file"), ("write_text_file", "read_text_file")],
+)
+@pytest.mark.parametrize("nested", [False, True])
+async def test_composite_runtime_does_not_advertise_or_fallback_for_disabled_acp_tool(
+    enabled: str, disabled: str, nested: bool
+) -> None:
+    primary = _Runtime(enabled, runtime_type="acp_filesystem")
+    fallback = _Runtime("read_text_file", "write_text_file", "edit_file", "apply_patch")
+    runtime = CompositeFilesystemRuntime(primary=primary, fallback=fallback)
+    if nested:
+        runtime = CompositeFilesystemRuntime(primary=runtime, fallback=fallback)
 
-    result = await runtime.call_tool("write_text_file", {"path": "x", "content": "y"})
+    assert [tool.name for tool in runtime.tools] == [enabled, "edit_file", "apply_patch"]
+    result = await runtime.call_tool(disabled, {"path": "x", "content": "y"})
 
     assert result.is_error is True
-    assert fatal_tool_error(result) == ("Error: unsupported filesystem tool 'write_text_file'")
+    assert fatal_tool_error(result) == f"Error: unsupported filesystem tool '{disabled}'"
     assert primary.calls == []
     assert fallback.calls == []
 

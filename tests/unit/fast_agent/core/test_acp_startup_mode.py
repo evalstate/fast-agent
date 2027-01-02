@@ -6,10 +6,15 @@ import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
+from fast_agent.acp.acp_context import ACPContext
 from fast_agent.agents.agent_types import AgentConfig, AgentType
+from fast_agent.agents.mcp_agent import McpAgent
+from fast_agent.config import Settings
+from fast_agent.context import Context
 from fast_agent.core.agent_app import AgentApp, AgentRefreshResult
 from fast_agent.core.fastagent import (
     AgentInstance,
@@ -19,7 +24,9 @@ from fast_agent.core.fastagent import (
     RunSettings,
 )
 from fast_agent.core.server_runtime import ServerRuntimeContext, run_mcp_server
-from fast_agent.mcp.mcp_aggregator import MCPAttachResult, MCPDetachResult
+from fast_agent.mcp.mcp_aggregator import MCPAttachResult
+from fast_agent.mcp_server_registry import ServerRegistry
+from fast_agent.session.context import attach_session_manager
 from fast_agent.session.session_manager import ResumeSessionAgentsResult, SessionManager
 from fast_agent.tools.execution_environment import (
     ShellExecution,
@@ -29,12 +36,17 @@ from fast_agent.tools.execution_environment import (
     ShellExecutionResult,
     ShellRuntimeInfo,
 )
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from acp.agent.connection import AgentSideConnection
+
+    from fast_agent.config import MCPServerSettings
     from fast_agent.core.fastagent import RuntimeCallbacks
     from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol, LLMFactoryProtocol
+    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
     from fast_agent.mcp.server.harness_app_server import HarnessMCPAppRuntimeOptions
 
 
@@ -407,26 +419,41 @@ async def test_refresh_finalizes_partial_rebuild_before_session_hydration(
 
 
 @pytest.mark.asyncio
-async def test_runtime_callback_instances_inherit_mcp_runtime_callbacks(
+async def test_runtime_instance_mcp_management_is_isolated_from_primary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    config = Settings()
+    monkeypatch.setattr(FastAgent, "_load_instance_settings", lambda self: config)
+    monkeypatch.setattr("fast_agent.core.managed_runtime.config.get_settings", lambda: config)
     fast = FastAgent("TestAgent", parse_cli_args=False)
-    agent = cast("AgentProtocol", _Agent("main"))
-    wrapper = AgentApp({"main": agent})
-    state = ManagedRunState(
-        runtime=RunRuntime(
-            model_factory_func=_unused_model_factory,
-            global_prompt_context=None,
-            is_acp_server_mode=True,
-            no_home_mode=False,
-            managed_instances=[],
-            instance_lock=asyncio.Lock(),
-            shell_environment=_FakeShellEnvironment(),
-        ),
-        primary_instance=AgentInstance(wrapper, {"main": agent}),
-        wrapper=wrapper,
-        active_agents={"main": agent},
+    monkeypatch.setattr(fast.app, "_context", Context(config=config))
+    runtime = _run_runtime()
+    primary_agent = McpAgent(
+        AgentConfig("main", servers=["primary-docs"]), context=Context(config=config)
     )
+    session_agent = McpAgent(
+        AgentConfig("main", servers=["session-docs"]), context=Context(config=config)
+    )
+    agents = iter((primary_agent, session_agent))
+
+    async def fake_create_agents(*args: object, **kwargs: object) -> dict[str, AgentProtocol]:
+        return {"main": next(agents)}
+
+    async def fake_attach(
+        *,
+        server_name: str,
+        server_config: MCPServerSettings | None = None,
+        options: MCPAttachOptions | None = None,
+    ) -> MCPAttachResult:
+        seed_attachment(session_agent.aggregator, server_name, server_config)
+        return MCPAttachResult(server_name, "stdio", True, False, [], [], [])
+
+    monkeypatch.setattr(
+        "fast_agent.core.managed_runtime.create_agents_in_dependency_order", fake_create_agents
+    )
+    monkeypatch.setattr(session_agent, "attach_mcp_server", fake_attach)
+    primary = await fast._instantiate_agent_instance(runtime)
+    state = ManagedRunState(runtime, primary, primary.app, primary.agents)
     settings = RunSettings(
         quiet_mode=True,
         cli_model_override=None,
@@ -437,143 +464,123 @@ async def test_runtime_callback_instances_inherit_mcp_runtime_callbacks(
         reload_enabled=False,
     )
 
-    created_instance = AgentInstance(AgentApp({"main": agent}), {"main": agent})
+    instance = await fast._build_runtime_callbacks(state, settings).create_instance()
 
-    async def fake_instantiate(runtime: RunRuntime) -> AgentInstance:
-        del runtime
-        return created_instance
-
-    attach_calls: list[tuple[str, str]] = []
-
-    async def fake_attach(
-        active_agents: dict[str, object],
-        agent_name: str,
-        server_name: str,
-        server_config=None,
-        options=None,
-    ) -> MCPAttachResult:
-        del active_agents, server_config, options
-        attach_calls.append((agent_name, server_name))
-        return MCPAttachResult(
-            server_name=server_name,
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=[],
-            prompts_added=[],
-            warnings=[],
-        )
-
-    async def fake_detach(
-        active_agents: dict[str, object],
-        agent_name: str,
-        server_name: str,
-    ) -> MCPDetachResult:
-        del active_agents, agent_name
-        return MCPDetachResult(
-            server_name=server_name,
-            detached=True,
-            tools_removed=[],
-            prompts_removed=[],
-        )
-
-    async def fake_list_attached(active_agents: dict[str, object], agent_name: str) -> list[str]:
-        del active_agents, agent_name
-        return ["demo"]
-
-    async def fake_list_configured(active_agents: dict[str, object], agent_name: str) -> list[str]:
-        del active_agents, agent_name
-        return ["docs"]
-
-    monkeypatch.setattr(fast, "_instantiate_agent_instance", fake_instantiate)
-    monkeypatch.setattr(fast, "_attach_mcp_server_and_refresh", fake_attach)
-    monkeypatch.setattr(fast, "_detach_mcp_server_and_refresh", fake_detach)
-    monkeypatch.setattr(fast, "_list_attached_mcp_servers", fake_list_attached)
-    monkeypatch.setattr(
-        fast,
-        "_list_configured_detached_mcp_servers",
-        fake_list_configured,
-    )
-
-    callbacks = fast._build_runtime_callbacks(state, settings)
-    instance = await callbacks.create_instance()
-
-    assert await instance.app.list_attached_mcp_servers("main") == ["demo"]
-    assert await instance.app.list_configured_detached_mcp_servers("main") == ["docs"]
-    attach_result = await instance.app.attach_mcp_server("main", "runtime-demo")
-
-    assert attach_result.server_name == "runtime-demo"
-    assert attach_calls == [("main", "runtime-demo")]
+    assert await primary.app.list_configured_detached_mcp_servers("main") == ["primary-docs"]
+    assert await instance.app.list_configured_detached_mcp_servers("main") == ["session-docs"]
+    assert (await instance.app.attach_mcp_server("main", "runtime-demo")).attached
+    assert await instance.app.list_attached_mcp_servers("main") == ["runtime-demo"]
+    assert await primary.app.list_attached_mcp_servers("main") == []
 
 
 @pytest.mark.asyncio
-async def test_runtime_mcp_callbacks_bind_to_instance_agents_not_primary_state(
+async def test_acp_instances_and_clones_persist_each_turn_to_their_own_workspace(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    settings = Settings(session_history=True)
+    monkeypatch.setattr(FastAgent, "_load_instance_settings", lambda self: settings)
+    monkeypatch.setattr("fast_agent.core.managed_runtime.config.get_settings", lambda: settings)
     fast = FastAgent("TestAgent", parse_cli_args=False)
-    primary_agent = cast("AgentProtocol", _Agent("primary"))
-    session_agent = cast("AgentProtocol", _Agent("session"))
-    wrapper = AgentApp({"main": primary_agent})
-    state = ManagedRunState(
-        runtime=RunRuntime(
-            model_factory_func=_unused_model_factory,
-            global_prompt_context=None,
-            is_acp_server_mode=True,
-            no_home_mode=False,
-            managed_instances=[],
-            instance_lock=asyncio.Lock(),
-            shell_environment=_FakeShellEnvironment(),
-        ),
-        primary_instance=AgentInstance(wrapper, {"main": primary_agent}),
-        wrapper=wrapper,
-        active_agents={"main": primary_agent},
+    root = Context(
+        config=settings,
+        server_registry=ServerRegistry(config=settings),
+        runtime_mcp_server_names={"other": ("static-server",)},
     )
-    settings = RunSettings(
+    monkeypatch.setattr(fast.app, "_context", root)
+    fast.agents = {
+        "main": {
+            "type": AgentType.BASIC,
+            "config": AgentConfig("main", model="passthrough"),
+        },
+    }
+    run_settings = RunSettings(
         quiet_mode=True,
-        cli_model_override=None,
+        cli_model_override="passthrough",
         no_home_mode=False,
         server_mode=True,
         transport="acp",
         is_acp_server_mode=True,
         reload_enabled=False,
     )
+    runtime = fast._create_run_runtime(run_settings)
+    bootstrap = await fast._initialize_managed_run_state(runtime)
+    callbacks = fast._build_runtime_callbacks(bootstrap, run_settings)
+    instance_a, instance_b = await asyncio.gather(
+        callbacks.create_instance(), callbacks.create_instance()
+    )
+    agent_a, agent_b = instance_a.agents["main"], instance_b.agents["main"]
+    assert isinstance(agent_a, McpAgent) and isinstance(agent_b, McpAgent)
+    assert agent_a.context is not None and agent_b.context is not None
+    assert agent_a.context is not agent_b.context
+    assert agent_a.context.acp is None and agent_b.context.acp is None
+    assert agent_a.context.session_manager is None and agent_b.context.session_manager is None
+    assert agent_a.context.config is root.config is agent_b.context.config
+    assert agent_a.aggregator.context is agent_a.context
+    assert agent_b.aggregator.context is agent_b.context
+    assert agent_a.context.server_registry is not root.server_registry
+    assert agent_b.context.server_registry is not root.server_registry
+    assert agent_a.context.server_registry is not agent_b.context.server_registry
+    assert bootstrap.active_agents["main"].context is root
+    agent_a.context.runtime_mcp_server_names["other"] = ("session-server",)
+    assert root.runtime_mcp_server_names["other"] == ("static-server",)
+    assert agent_b.context.runtime_mcp_server_names["other"] == ("static-server",)
 
-    created_instance = AgentInstance(AgentApp({"main": session_agent}), {"main": session_agent})
+    connection = AsyncMock()
+    managers = []
+    instances = (instance_a, instance_b)
+    try:
+        for label, instance in zip(("a", "b"), instances, strict=True):
+            cwd = tmp_path / label
+            cwd.mkdir()
+            manager = SessionManager(
+                cwd=cwd, home_override=cwd / ".fast-agent", retain_multiple=True
+            )
+            managers.append(manager)
+            attach_session_manager(instance, manager)
+            context = instance.agents["main"].context
+            assert context is not None
+            context.acp = ACPContext(
+                cast("AgentSideConnection", connection), label, session_cwd=str(cwd)
+            )
 
-    async def fake_instantiate(runtime: RunRuntime) -> AgentInstance:
-        del runtime
-        return created_instance
+        assert root.acp is None and root.session_manager is None
+        assert agent_a._shell_environment is not None and agent_b._shell_environment is not None
+        assert agent_a._shell_environment is not agent_b._shell_environment
+        assert agent_a._shell_environment is not runtime.shell_environment
+        assert agent_b._shell_environment is not runtime.shell_environment
+        clone = await agent_a.spawn_detached_instance()
+        try:
+            assert clone.context is agent_a.context
+            assert clone.aggregator.context is agent_a.context
+            assert clone._shell_environment is agent_a._shell_environment
+        finally:
+            await clone.shutdown()
 
-    async def fake_attach(
-        active_agents: dict[str, object],
-        agent_name: str,
-        server_name: str,
-        server_config=None,
-        options=None,
-    ) -> MCPAttachResult:
-        del server_config, options
-        assert active_agents is not state.active_agents
-        assert active_agents["main"] is session_agent
-        assert active_agents["main"] is not primary_agent
-        assert agent_name == "main"
-        return MCPAttachResult(
-            server_name=server_name,
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=[],
-            prompts_added=[],
-            warnings=[],
-        )
+        await asyncio.gather(agent_a.generate("only from A"), agent_b.generate("only from B"))
 
-    monkeypatch.setattr(fast, "_instantiate_agent_instance", fake_instantiate)
-    monkeypatch.setattr(fast, "_attach_mcp_server_and_refresh", fake_attach)
+        for label, manager in zip(("a", "b"), managers, strict=True):
+            session = manager.get_owned_session(label)
+            assert session is not None
+            assert session.snapshot.continuation.cwd == str(tmp_path / label)
+            if session.journal is not None:
+                from fast_agent.session.journal.application import read_messages
 
-    callbacks = fast._build_runtime_callbacks(state, settings)
-    instance = await callbacks.create_instance()
-    result = await instance.app.attach_mcp_server("main", "runtime-demo")
-
-    assert result.server_name == "runtime-demo"
+                history = str(read_messages(session.directory, "main"))
+            else:
+                history_file = session.snapshot.continuation.agents["main"].history_file
+                assert history_file is not None
+                history = (session.directory / history_file).read_text()
+            assert f"only from {label.upper()}" in history
+            assert f"only from {'A' if label == 'b' else 'B'}" not in history
+        assert {
+            note.kwargs["session_id"] for note in connection.session_update.await_args_list
+        } == {"a", "b"}
+    finally:
+        for instance in (*instances, bootstrap.primary_instance):
+            await callbacks.dispose_instance(instance)
+        for manager in managers:
+            manager.close()
 
 
 @pytest.mark.asyncio

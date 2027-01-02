@@ -383,9 +383,10 @@ def test_elicitation_sheet_multiline_editing_and_navigation() -> None:
     sheet.handle(KeyEvent("tab"))
     assert sheet.current_field is not None and sheet.current_field.name == "steps"
 
-    # >5 lines -> shows footer "⋯ +1 lines · ctrl+e editor" and length counter in trail
+    # More than five lines shows the hidden count. Only advertise an available editor.
     frame = sheet.frame()
-    assert any("⋯ +1 lines · ctrl+e editor" in r.meta for r in frame.rows)
+    assert any("⋯ +1 line" in r.meta for r in frame.rows)
+    assert all("ctrl+e" not in r.meta for r in frame.rows)
     main_row = next(r for r in frame.rows if r.key == "steps")
     assert main_row.trail == f"{len('L1\nL2\nL3\nL4\nL5\nL6')}/200"
     assert any(CARET_SENTINEL in r.meta for r in frame.rows)
@@ -487,7 +488,10 @@ def test_elicitation_sheet_blur_and_submit_validation_and_actions() -> None:
     # Two-step Ctrl+X confirm -> first press warns, second press disables server
     step_x1 = sheet.handle(KeyEvent("ctrl_x"))
     assert step_x1 is not None and step_x1.done is False
-    assert "Press ctrl+x again to disable github" in sheet.frame().status
+    assert (
+        "Press ctrl+x again to disable prompts from github for this session."
+        in sheet.frame().status
+    )
     step_x2 = sheet.handle(KeyEvent("ctrl_x"))
     assert step_x2 is not None and step_x2.done is True
     assert step_x2.result == ElicitationResponsePayload(action="disable_server", data=None)
@@ -1023,10 +1027,16 @@ async def test_mcp_url_elicitation_routes_through_live_prompt_and_respects_disab
     assert has_live_elicitation_prompt(owner) is False
 
     seen: list[tuple[str, str, dict | None]] = []
-    replies = iter(["__DECLINED__", "accepted", "__DISABLE_SERVER__"])
+    replies = iter(
+        [
+            ElicitationResponsePayload(action="decline"),
+            ElicitationResponsePayload(action="accept", data={}),
+            ElicitationResponsePayload(action="disable_server"),
+        ]
+    )
 
-    async def fake_live_prompt(req, agent_name: str, srv_name: str, schema: dict | None) -> str:
-        seen.append((req.prompt, srv_name, schema))
+    async def fake_live_prompt(request: ElicitationSheetRequest) -> ElicitationResponsePayload:
+        seen.append((request.message, request.server_name, request.raw_schema))
         return next(replies)
 
     handler = make_forms_elicitation_handler(

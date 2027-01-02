@@ -12,6 +12,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field
 
 from fast_agent.config import Settings, get_settings
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.executor.executor import AsyncioExecutor, Executor
 from fast_agent.core.logging.events import EventFilter, StreamingExclusionFilter
 from fast_agent.core.logging.logger import LoggingConfig, get_logger
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
 
     from fast_agent.acp.acp_context import ACPContext
+    from fast_agent.config import OpenTelemetrySettings
     from fast_agent.core.executor.workflow_signal import SignalWaitCallback
     from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
     from fast_agent.session.session_manager import SessionManager
@@ -46,8 +48,10 @@ A central context object to store global state that is shared across the applica
 
 class Context(BaseModel):
     """
-    Context that is passed around through the application.
-    This is a global context that is shared across the application.
+    Application services and agent runtime bindings.
+
+    The application owns the root context; ACP agent instances have their own
+    bindings while sharing the root's services.
     """
 
     config: Settings | None = None
@@ -79,6 +83,21 @@ class Context(BaseModel):
         arbitrary_types_allowed=True,  # Tell Pydantic to defer type evaluation
     )
 
+    def for_acp_session(self) -> "Context":
+        """Share application services, not session bindings or mutable bookkeeping."""
+        return self.model_copy(
+            update={
+                "acp": None,
+                "session_manager": None,
+                "server_registry": (
+                    self.server_registry.for_acp_session()
+                    if self.server_registry is not None
+                    else None
+                ),
+                "runtime_mcp_server_names": self.runtime_mcp_server_names.copy(),
+            }
+        )
+
 
 async def configure_otel(config: "Settings") -> None:
     """
@@ -91,17 +110,48 @@ async def configure_otel(config: "Settings") -> None:
     if _otel_tracer_provider is not None:
         return
 
+    # OpenLLMetry (verified through 0.64.2) still uses asyncio.iscoroutinefunction while
+    # importing its instrumentations. Keep that Python 3.14 deprecation local to
+    # the third-party import; importing fast-agent with telemetry disabled stays clean.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="'asyncio.iscoroutinefunction' is deprecated.*",
+            category=DeprecationWarning,
+            module=r"opentelemetry\.instrumentation\..*\.utils",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message="Support for class-based `config` is deprecated.*",
+            category=DeprecationWarning,
+            module=r"opentelemetry\.instrumentation\.openai\..*",
+        )
+        _otel_tracer_provider = _configure_tracer_provider(config.otel)
+
+
+def _configure_tracer_provider(settings: OpenTelemetrySettings) -> TracerProvider:
+    # Import the complete tracing stack before changing process-wide state.
+    try:
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
+        from opentelemetry.instrumentation.openai import OpenAIInstrumentor
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
+        from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
+    except ImportError as exc:
+        raise AgentConfigError(
+            "OpenTelemetry is enabled, but its tracing dependencies could not be loaded.",
+            "Install 'fast-agent-mcp[otel]' in this environment or set otel.enabled to false.",
+        ) from exc
+
     from opentelemetry.propagate import set_global_textmap
-    from opentelemetry.sdk.resources import Resource
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
-    from opentelemetry.sdk.trace.sampling import ParentBased, TraceIdRatioBased
     from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
     # Set up global textmap propagator first
     set_global_textmap(TraceContextTextMapPropagator())
 
-    service_name = config.otel.service_name
+    service_name = settings.service_name
     try:
         app_version = version("fast-agent-mcp")
     except PackageNotFoundError:
@@ -122,18 +172,16 @@ async def configure_otel(config: "Settings") -> None:
     # Create provider with resource
     tracer_provider = TracerProvider(
         resource=resource,
-        sampler=ParentBased(TraceIdRatioBased(config.otel.sample_rate)),
+        sampler=ParentBased(TraceIdRatioBased(settings.sample_rate)),
     )
 
     # Add exporters based on config
-    otlp_endpoint = config.otel.otlp_endpoint
+    otlp_endpoint = settings.otlp_endpoint
     if otlp_endpoint:
-        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-
         exporter = OTLPSpanExporter(endpoint=otlp_endpoint)
         tracer_provider.add_span_processor(BatchSpanProcessor(exporter))
 
-        if config.otel.console_debug:
+        if settings.console_debug:
             tracer_provider.add_span_processor(BatchSpanProcessor(ConsoleSpanExporter()))
     else:
         # Default to console exporter in development
@@ -141,30 +189,11 @@ async def configure_otel(config: "Settings") -> None:
 
     # Set as global tracer provider
     trace.set_tracer_provider(tracer_provider)
-    _otel_tracer_provider = tracer_provider
 
-    # The Anthropic SDK emits its own spans via the global tracer provider set above.
-    # OpenLLMetry (verified through 0.62.4) still uses asyncio.iscoroutinefunction while
-    # importing its instrumentations. Keep that Python 3.14 deprecation local to
-    # the third-party import; importing fast-agent with telemetry disabled stays clean.
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            message="'asyncio.iscoroutinefunction' is deprecated.*",
-            category=DeprecationWarning,
-            module=r"opentelemetry\.instrumentation\..*\.utils",
-        )
-        warnings.filterwarnings(
-            "ignore",
-            message="Support for class-based `config` is deprecated.*",
-            category=DeprecationWarning,
-            module=r"opentelemetry\.instrumentation\.openai\..*",
-        )
-        from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
-        from opentelemetry.instrumentation.openai import OpenAIInstrumentor
-
-        OpenAIInstrumentor().instrument(tracer_provider=tracer_provider)
-        GoogleGenAiSdkInstrumentor().instrument(tracer_provider=tracer_provider)
+    # The Anthropic SDK emits its own spans via the global tracer provider.
+    OpenAIInstrumentor().instrument(tracer_provider=tracer_provider)
+    GoogleGenAiSdkInstrumentor().instrument(tracer_provider=tracer_provider)
+    return tracer_provider
 
 
 async def configure_logger(config: "Settings") -> None:
@@ -233,14 +262,12 @@ async def initialize_context(
     context.config = config
     context.server_registry = ServerRegistry(config=config)
     if config.session_history and not config._fast_agent_no_home:
-        from fast_agent.session.session_manager import SessionManager, set_session_manager
+        from fast_agent.session.session_manager import SessionManager
 
         context.session_manager = SessionManager(
             home_override=config.home,
             surface="runtime",
         )
-        if store_globally:
-            set_session_manager(context.session_manager)
 
     override_directories = None
     if config.skills.directories:
@@ -263,6 +290,12 @@ async def initialize_context(
 
     if store_globally:
         global _global_context
+        from fast_agent.session.session_manager import reset_session_manager, set_session_manager
+
+        if context.session_manager is None:
+            reset_session_manager()
+        else:
+            set_session_manager(context.session_manager)
         _global_context = context
 
     return context
@@ -274,10 +307,11 @@ async def cleanup_context() -> None:
     """
 
     global _global_context
-    if _global_context is not None and _global_context.session_manager is not None:
-        _global_context.session_manager.close()
+    if _global_context is not None:
         from fast_agent.session.session_manager import reset_session_manager
 
+        if _global_context.session_manager is not None:
+            _global_context.session_manager.close()
         reset_session_manager()
 
     # Shutdown logging and telemetry

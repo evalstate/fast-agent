@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from fast_agent.session.session_manager import SessionManager
+from fast_agent.session.session_manager import SessionManager, summarize_session_histories
 from fast_agent.session.subagent_runs import subagent_run_from_session
 
 if TYPE_CHECKING:
@@ -68,7 +68,6 @@ class _IsolatedHcHarness:
             "HERDR_SOCKET_PATH",
             "HERDR_PANE_ID",
             "FAST_AGENT_DISABLE_PROGRAM_STATUS",
-            "FAST_AGENT_DISABLE_TURN_INPUT",
         ):
             self.env.pop(key, None)
         self.env.update(
@@ -187,7 +186,11 @@ def test_hc_child_worker_nests_under_parent_session_and_standalone_stays_top_lev
     def _parent_session_saved() -> list[Any]:
         mgr = SessionManager(cwd=ROOT, home_override=isolated_hc.home, respect_env_override=False)
         sessions = mgr.list_sessions()
-        return sessions if len(sessions) == 1 and sessions[0].snapshot.history_files else []
+        if len(sessions) == 1 and any(
+            count >= 2 for count in summarize_session_histories(sessions[0]).values()
+        ):
+            return sessions
+        return []
 
     parent_sessions = _wait_until("parent session persisted", _parent_session_saved)
     parent_session_id = parent_sessions[0].session_id

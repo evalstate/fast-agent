@@ -24,6 +24,7 @@ from fast_agent.ptc.definitions import (
     visible_signatures,
 )
 from fast_agent.ptc.mentions import ORIGINAL_TEXT_META, TOOL_DEFINITIONS_META
+from fast_agent.ptc.session_helpers import HELPER_NOTICE_META, HELPERS_META
 from fast_agent.ptc.vocabulary import PTC_VOCABULARY_META
 
 if TYPE_CHECKING:
@@ -79,6 +80,18 @@ def recent_ptc_messages(
         yield message
 
 
+def helpers_announced(messages: Sequence[PromptMessageExtended], epoch: int) -> bool:
+    """Receipts count until compaction or a new LLM attachment."""
+    for message in recent_ptc_messages(messages):
+        if any((block.meta or {}).get(HELPER_NOTICE_META) == epoch for block in message.content):
+            return True
+        for result in (message.tool_results or {}).values():
+            info = (result.meta or {}).get(HELPERS_META)
+            if isinstance(info, dict) and info.get("epoch") == epoch and info.get("saved"):
+                return True
+    return False
+
+
 def shown_definitions(messages: Sequence[PromptMessageExtended]) -> dict[str, str | None]:
     """Latest visible exposure of each name, stopping at the active checkpoint.
 
@@ -128,6 +141,7 @@ def is_generated_ptc_context_block(block: ContentBlock) -> bool:
     meta = block.meta
     return bool(meta) and (
         TOOL_SOURCES_FINGERPRINT_META in meta
+        or HELPER_NOTICE_META in meta
         or TOOL_DEFINITIONS_META in meta
         or TOOL_CHANGES_META in meta
         or MCP_EVENTS_BLOCK_META in meta

@@ -38,10 +38,12 @@ from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.events_extension import EventDescriptor
 from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
 from fast_agent.plugins.models import PluginToolCall
+from fast_agent.ptc.helper_history import HelperCell, HelperHistory
 from fast_agent.tools.tool_surface import SurfaceTool, ToolExposure, ToolSurface
 from fast_agent.ui.live.a2a_sheet import A2AAgentSheet
 from fast_agent.ui.live.composer_sheets import HistorySearchSheet, QueueSheet
 from fast_agent.ui.live.find_file_sheet import FindFileSheet
+from fast_agent.ui.live.helpers_sheet import HelpersSheet
 from fast_agent.ui.live.image_gen_sheet import ImageGenSheet
 from fast_agent.ui.live.model import (
     ElicitationFieldSpec,
@@ -432,6 +434,18 @@ def _make_image_gen_sheet() -> ImageGenSheet:
     )
 
 
+def _make_helpers_sheet() -> HelpersSheet:
+    history = HelperHistory()
+    history.native_saved(
+        HelperCell(1, "test-model"),
+        name="run",
+        source="async def run(x: int) -> int:\n    return x * 2",
+        signature="async run(x: int)",
+        revision="a" * 64,
+    )
+    return HelpersSheet(lambda: history, session_helpers=True)
+
+
 def _all_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
     return [
         ("ListSheet", _make_list_sheet()),
@@ -445,6 +459,7 @@ def _all_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[Any]]]:
         ("ModelPickerSheet", _make_model_picker_sheet()),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
         ("McpServerSheet", _make_mcp_sheet()),
         ("A2AAgentSheet", _make_a2a_sheet()),
@@ -533,6 +548,7 @@ def test_ctrl_c_closes_filter_sheets_even_with_non_empty_query(tmp_path: Path) -
         ("ModelPickerSheet", _make_model_picker_sheet()),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
         ("ImageGenSheet", _make_image_gen_sheet()),
     ]
@@ -546,19 +562,19 @@ def test_ctrl_c_closes_filter_sheets_even_with_non_empty_query(tmp_path: Path) -
 
 
 def test_ctrl_c_closes_from_every_sub_mode(tmp_path: Path) -> None:
-    # ModelPickerSheet: custom_spec sub-mode
+    # ModelPickerSheet: exact entry
     mp_custom = _make_model_picker_sheet()
     mp_custom.handle(KeyEvent("ctrl_g"))
     mp_custom.handle(TextEvent("openai.gpt"))
     step = mp_custom.handle(KeyEvent("ctrl_c"))
     assert step is not None and step.done is True
 
-    # ModelPickerSheet: llamacpp sub-mode
-    mp_llama = _make_model_picker_sheet()
-    mp_llama._mode = "llamacpp"
-    mp_llama.handle(TextEvent("qwen"))
-    step = mp_llama.handle(KeyEvent("ctrl_c"))
-    assert step is not None and step.done is True
+    # Ctrl+C cancels the entire picker even when a nested endpoint form is open.
+    connect = _make_model_picker_sheet()
+    connect.handle(TextEvent("+"))
+    assert connect.mode == "connect"
+    step = connect.handle(KeyEvent("ctrl_c"))
+    assert step is not None and step.done and step.result is None
 
     # A2AAgentSheet: connect form & detail sub-modes
     a2a = _make_a2a_sheet()
@@ -616,12 +632,16 @@ def test_ctrl_d_closes_every_sheet_when_empty(tmp_path: Path) -> None:
             assert step.result == ElicitationResponsePayload(action="decline", data=None)
 
 
-@pytest.mark.parametrize("cols", [40, 120])
+@pytest.mark.parametrize("cols", [32, 40, 120])
 def test_url_prompt_keys_do_not_open_links_and_accept_is_explicit(cols: int) -> None:
     oauth = _make_oauth_sheet()
-    elicitation = ElicitationInteractiveSheet(
-        ElicitationSheetRequest("url", "mcp", "", "", mode="url", url="https://example.com")
-    )
+    request = ElicitationSheetRequest("url", "mcp", "", "", mode="url", url="https://example.com")
+    unavailable = ElicitationInteractiveSheet(request)
+    unavailable.set_viewport(cols, 18)
+    frame = unavailable.frame()
+    assert all(h.key != "ctrl+y" for h in (*frame.hints, *frame.compact_actions))
+    copied: list[str] = []
+    elicitation = ElicitationInteractiveSheet(request, copy_fn=copied.append)
     for sheet in (oauth, elicitation):
         sheet.set_viewport(cols, 18)
         before = sheet.frame()
@@ -632,6 +652,15 @@ def test_url_prompt_keys_do_not_open_links_and_accept_is_explicit(cols: int) -> 
         assert step is not None and not step.done
         after = sheet.frame()
         assert (after.status, after.hints) == (before.status, before.hints)
+
+    controls = "\n".join(
+        line.plain for line, _ in layout_frame(elicitation.frame(), cols, 12, keyboard_only=True)
+    ).replace("^", "ctrl+")
+    assert "ctrl+d decline" in controls
+    assert "enter review" in controls and "esc cancel" in controls
+    assert not copied
+    elicitation.handle(KeyEvent("ctrl_y"))
+    assert copied == ["https://example.com"]
 
     # Ctrl+S, like Enter, is a submit shortcut but it must not skip the review.
     review = elicitation.handle(KeyEvent("ctrl_s"))
@@ -675,14 +704,14 @@ def test_ctrl_d_deletes_right_when_non_empty_in_text_sheets(tmp_path: Path) -> N
     assert step is not None and step.done is False
     assert el._values["title"] == "ello"
 
-    # ModelPickerSheet custom_spec
+    # ModelPickerSheet exact entry
     mp = _make_model_picker_sheet()
     mp.handle(KeyEvent("ctrl_g"))
     mp.handle(TextEvent("abc"))
     mp.handle(KeyEvent("home"))
     step = mp.handle(KeyEvent("ctrl_d"))
     assert step is not None and step.done is False
-    assert mp.frame().input_value == ("bc", 0)
+    assert mp.frame().query == "bc" and mp.frame().query_caret == 0
 
     # A2AAgentSheet connect form
     a2a = _make_a2a_sheet()
@@ -702,6 +731,7 @@ def test_ctrl_d_does_not_close_filter_sheets_when_query_non_empty(tmp_path: Path
         ("ModelPickerSheet", _make_model_picker_sheet()),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path)),
         ("ToolCapabilitySheet", _make_tool_capability_sheet()),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("EventsPickerSheet", _make_events_sheet()),
         ("ImageGenSheet", _make_image_gen_sheet()),
     ]
@@ -744,6 +774,8 @@ def _detail_scroll_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[An
         qs.handle(TextEvent("?"))
     rev = _make_review_sheet(tmp_path)
     mp = _make_model_picker_sheet()
+    mp.set_viewport(40, 16)
+    mp.handle(KeyEvent("f2"))  # Compact detail takes over the list.
     sk = _make_skill_sheet(tmp_path)
     if sk.frame().detail is None:
         sk.handle(TextEvent("?"))
@@ -760,6 +792,7 @@ def _detail_scroll_sheets(tmp_path: Path) -> list[tuple[str, InteractiveSheet[An
         ("ModelPickerSheet", mp),
         ("SkillCapabilitySheet", sk),
         ("ToolCapabilitySheet", tc),
+        ("HelpersSheet", _make_helpers_sheet()),
         ("McpServerSheet", mcp),
         ("ImageGenSheet", _make_image_gen_sheet()),
     ]
@@ -813,6 +846,7 @@ def test_ctrl_w_deletes_word_backward_in_every_filterable_sheet(tmp_path: Path) 
         ("ModelPickerSheet", _make_model_picker_sheet(), "foo bar", "foo "),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path), "pdf bar", "pdf "),
         ("ToolCapabilitySheet", _make_tool_capability_sheet(), "foo bar", "foo "),
+        ("HelpersSheet", _make_helpers_sheet(), "foo bar", "foo "),
         ("EventsPickerSheet", _make_events_sheet(), "github", ""),
         ("ImageGenSheet", _make_image_gen_sheet(), "foo bar", "foo "),
     ]
@@ -838,6 +872,7 @@ def test_question_mark_and_f1_detail_toggle_consistency(tmp_path: Path) -> None:
         ("ModelPickerSheet", _make_model_picker_sheet(), "_show_detail"),
         ("SkillCapabilitySheet", _make_skill_sheet(tmp_path), "_show_detail"),
         ("ToolCapabilitySheet", _make_tool_capability_sheet(), "_show_detail"),
+        ("HelpersSheet", _make_helpers_sheet(), "_show_detail"),
         ("EventsPickerSheet", _make_events_sheet(), "_show_preview"),
         ("ImageGenSheet", _make_image_gen_sheet(), "_show_detail"),
     ]
@@ -909,8 +944,9 @@ def test_footer_hints_use_shift_arrows_not_alt_arrows(tmp_path: Path) -> None:
     for name, sheet in _detail_scroll_sheets(tmp_path):
         hints = format_hints_plain(sheet.frame().hints)
         assert "alt+↑↓" not in hints.lower(), f"{name} still advertises Alt+↑↓ in hints: {hints!r}"
-        if name == "McpServerSheet":
-            # Full-pane detail view uses `↑↓ scroll` when scrollable (no list pane).
+        if name in {"McpServerSheet", "ModelPickerSheet"}:
+            # Full-pane detail views use ordinary arrows when the list is hidden.
+            assert not sheet.frame().rows
             continue
         assert "shift+↑↓" in hints.lower(), f"{name} missing Shift+↑↓ in hints: {hints!r}"
 

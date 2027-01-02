@@ -31,6 +31,7 @@ from fast_agent.mcp.client_gateway import (
 from fast_agent.mcp.client_gateway import (
     is_http_auth_challenge as _is_http_auth_challenge_error,
 )
+from fast_agent.mcp.failures import classify_mcp_failure, render_mcp_failure
 from fast_agent.mcp.mcp_connection_manager import (
     MCPConnectionManager,
     ServerConnection,
@@ -44,6 +45,7 @@ from fast_agent.mcp.mcp_connection_manager import (
 )
 from fast_agent.mcp.oauth_client import OAuthEventHandler
 from fast_agent.mcp.transport_tracking import TransportChannelMetrics
+from fast_agent.mcp_server_registry import ServerRegistry
 
 if TYPE_CHECKING:
     from fast_agent.mcp.client_connection import MCPClientConnection
@@ -754,59 +756,47 @@ async def test_get_server_formats_stdio_missing_cwd_without_traceback(
 
 
 @pytest.mark.asyncio
-async def test_get_server_stdio_timeout_includes_recent_stderr(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("wait", [True, False], ids=["timeout", "exit"])
+async def test_stdio_startup_failure_preserves_recent_stderr_in_report(wait: bool) -> None:
+    registry = ServerRegistry()
+    script = """
+import sys
+for i in range(20):
+    print(f"line {i}", file=sys.stderr)
+print("package lookup failed; api_key=hidden", file=sys.stderr, end="", flush=True)
+"""
+    if wait:
+        script += "sys.stdin.read()"
     config = MCPServerSettings(
-        name="demo",
-        transport="stdio",
-        command="npx",
-        args=["-y", "@wonderwhy-er/desktop-commander@latest"],
+        name="demo", transport="stdio", command=sys.executable, args=["-c", script]
     )
-    manager = MCPConnectionManager(server_registry=cast("Any", _DummyStdioRegistry(config)))
-    server_conn = ServerConnection(
+    registry.register_central("demo", config)
+    async with MCPConnectionManager(server_registry=registry) as manager:
+        with pytest.raises(ServerInitializationError) as caught:
+            await manager.get_server(
+                "demo",
+                callback_runtime=_callback_runtime(),
+                startup_timeout_seconds=1 if wait else 5,
+            )
+
+    report = classify_mcp_failure(
+        caught.value,
         server_name="demo",
-        server_config=config,
-        client_connection_factory=lambda: cast("Any", object()),
-        callback_runtime=_callback_runtime(),
+        origin="session",
+        surface="startup_stdio",
+        input_ref="demo",
     )
-    server_conn.record_stdio_stderr("npm notice downloading desktop-commander")
-    server_conn.record_stdio_stderr("npm warn request took longer than expected")
-
-    async def _run_lifecycle() -> None:
-        await server_conn.wait_for_shutdown_request()
-        server_conn._lifecycle_complete_event.set()
-
-    async def _fake_launch_server(
-        *,
-        server_name: str,
-        server_config: MCPServerSettings | None,
-        callback_runtime: MCPClientCallbackRuntime,
-        startup_timeout_seconds: float | None = None,
-        trigger_oauth: bool | None = None,
-        oauth_event_handler: OAuthEventHandler | None = None,
-        allow_oauth_paste_fallback: bool = True,
-    ) -> ServerConnection:
-        del server_name, server_config, callback_runtime, startup_timeout_seconds
-        del trigger_oauth, oauth_event_handler, allow_oauth_paste_fallback
-        manager.running_servers["demo"] = server_conn
-        asyncio.create_task(_run_lifecycle())
-        return server_conn
-
-    monkeypatch.setattr(manager, "launch_server", _fake_launch_server)
-
-    with pytest.raises(ServerInitializationError) as exc_info:
-        await manager.get_server(
-            "demo",
-            callback_runtime=_callback_runtime(),
-            startup_timeout_seconds=0.01,
-        )
-
-    details = exc_info.value.details
-    assert "Try increasing --timeout or verify server/network startup." in details
-    assert "Recent stderr from stdio server:" in details
-    assert "npm notice downloading desktop-commander" in details
-    assert "npm warn request took longer than expected" in details
+    rendered = render_mcp_failure(report)
+    if wait:
+        assert report.kind == "timeout"
+        assert "/mcp connect --timeout" in caught.value.details
+        assert "/mcp connect --timeout" in rendered
+    assert "Recent stderr from stdio server:" in caught.value.details
+    assert "line 0" not in rendered
+    assert "line 19" in rendered
+    assert "package lookup failed" in rendered
+    assert "hidden" not in rendered
+    assert "Traceback" not in rendered
 
 
 _EXITING_STDIO_SERVER = """

@@ -845,7 +845,7 @@ async def test_picker_reauthenticates_after_unrecognized_refresh_rejection(
 ) -> None:
     from fast_agent.cli.runtime.copilot_activation import activate_copilot
     from fast_agent.config import CopilotSettings
-    from fast_agent.ui.model_picker import _preflight_copilot_auth
+    from fast_agent.ui.model_picker_common import preflight_copilot_auth
 
     credentials.save_oauth_credential(
         "copilot",
@@ -864,7 +864,7 @@ async def test_picker_reauthenticates_after_unrecognized_refresh_rejection(
     )
     github.responses.extend([device_response(), token_response()])
 
-    assert not await _preflight_copilot_auth({})
+    assert not await preflight_copilot_auth({})
     assert not github.requests
     assert await activate_copilot(CopilotSettings())
     assert oauth.get_copilot_access_token() == TOKEN

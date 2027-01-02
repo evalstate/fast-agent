@@ -1,29 +1,23 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
-from json import JSONDecodeError
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 from rich.style import Style
 from rich.text import Text
 
-from fast_agent.constants import ANTHROPIC_CITATIONS_CHANNEL, ANTHROPIC_SERVER_TOOLS_CHANNEL
+from fast_agent.constants import ANTHROPIC_CITATIONS_CHANNEL
+from fast_agent.history.tool_activities import channel_payloads, provider_tool_usage
 from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Iterator
 
     from fast_agent.types import PromptMessageExtended
 
 
 type JsonObject = dict[str, object]
-
-
-@runtime_checkable
-class _TextPayloadBlock(Protocol):
-    text: str
 
 
 @dataclass(frozen=True)
@@ -39,46 +33,6 @@ class CitationSource:
 
 
 _WEB_TOOL_BADGE_ORDER = ("web_search", "web_fetch")
-
-
-def _iter_channel_payloads(
-    channels: Mapping[str, Sequence[object]] | None,
-    channel_name: str,
-) -> list[JsonObject]:
-    if not channels:
-        return []
-
-    channel_blocks = channels.get(channel_name)
-    if not channel_blocks:
-        return []
-
-    payloads: list[JsonObject] = []
-    for block in channel_blocks:
-        if not isinstance(block, _TextPayloadBlock):
-            continue
-        text = block.text
-        if not isinstance(text, str) or not text:
-            continue
-        try:
-            decoded = json.loads(text)
-        except JSONDecodeError:
-            continue
-
-        payload = _json_object(decoded)
-        if payload is not None:
-            payloads.append(payload)
-        elif isinstance(decoded, list):
-            payloads.extend(
-                item_payload for item in decoded if (item_payload := _json_object(item)) is not None
-            )
-
-    return payloads
-
-
-def _json_object(value: object) -> JsonObject | None:
-    if not isinstance(value, dict):
-        return None
-    return {key: item for key, item in value.items() if isinstance(key, str)}
 
 
 def _string_field(payload: JsonObject, key: str) -> str | None:
@@ -145,7 +99,7 @@ def _citation_source_key(
 
 
 def collect_citation_sources(message: "PromptMessageExtended") -> list[CitationSource]:
-    payloads = _iter_channel_payloads(message.channels, ANTHROPIC_CITATIONS_CHANNEL)
+    payloads = channel_payloads((message.channels or {}).get(ANTHROPIC_CITATIONS_CHANNEL))
     if not payloads:
         return []
 
@@ -181,16 +135,13 @@ def collect_citation_sources(message: "PromptMessageExtended") -> list[CitationS
     return sources
 
 
-def _render_sources_text(
-    message: "PromptMessageExtended",
-    *,
-    leading_breaks: int,
-) -> Text | None:
+def render_sources_additional_text(message: "PromptMessageExtended") -> Text | None:
+    """Render citations as styled multi-line text for post-answer console output."""
     sources = collect_citation_sources(message)
     if not sources:
         return None
 
-    rendered = Text("\n" * leading_breaks + "Sources\n")
+    rendered = Text("\n\nSources\n")
     for source in sources:
         rendered.append(" ")
         rendered.append(f"[{source.index}]", style="bright_green")
@@ -223,44 +174,11 @@ def split_citation_blocks(text: Text) -> Iterator[tuple[Text, int]]:
         yield text[start:] if start else text, 0
 
 
-def render_sources_additional_text(message: "PromptMessageExtended") -> Text | None:
-    """Render citations as styled multi-line text for post-answer console output."""
-    return _render_sources_text(message, leading_breaks=2)
-
-
-def render_sources_pre_content(message: "PromptMessageExtended") -> Text | None:
-    """Render citations as styled multi-line text for pre-answer console output."""
-    return _render_sources_text(message, leading_breaks=0)
-
-
-@dataclass(frozen=True)
-class WebToolUse:
-    name: str
-    tool_use_id: str | None
-    status: str | None
-    detail: str
-
-
-def collect_web_tool_uses(message: "PromptMessageExtended") -> list[WebToolUse]:
-    """Provider-executed calls in transcript order, excluding result blocks."""
-    calls = []
-    for payload in _iter_channel_payloads(message.channels, ANTHROPIC_SERVER_TOOLS_CHANNEL):
-        name = _string_field(payload, "name")
-        if payload.get("type") != "server_tool_use" or name not in _WEB_TOOL_BADGE_ORDER:
-            continue
-        inputs = _json_object(payload.get("input")) or {}
-        queries = payload.get("queries")
-        detail = _string_field(inputs, "query") or _string_field(inputs, "url") or ""
-        if isinstance(queries, list):
-            detail = "\n".join(q for q in queries if isinstance(q, str)) or detail
-        calls.append(
-            WebToolUse(name, _string_field(payload, "id"), _string_field(payload, "status"), detail)
-        )
-    return calls
-
-
 def web_tool_badges(message: "PromptMessageExtended") -> list[str]:
     counts = dict.fromkeys(_WEB_TOOL_BADGE_ORDER, 0)
-    for call in collect_web_tool_uses(message):
-        counts[call.name] += 1
+    calls, _ = provider_tool_usage(message)
+    for call in calls:
+        name = _string_field(call, "name")
+        if call["type"] == "server_tool_use" and name in counts:
+            counts[name] += 1
     return [f"{name} x{counts[name]}" for name in _WEB_TOOL_BADGE_ORDER if counts[name]]

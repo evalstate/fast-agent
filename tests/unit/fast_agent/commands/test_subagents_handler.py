@@ -125,7 +125,7 @@ async def test_subagents_runtime_enable_preserves_user_tool_name_collision(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_subagents_list_includes_legacy_child_sessions(tmp_path) -> None:
+async def test_subagents_list_includes_child_sessions_without_alias_metadata(tmp_path) -> None:
     agent = ToolAgent(AgentConfig("main", subagents=True))
     context, manager = _context(tmp_path, agent)
     parent = manager.current_session

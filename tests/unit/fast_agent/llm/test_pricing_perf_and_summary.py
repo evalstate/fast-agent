@@ -8,12 +8,15 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.constants import (
     FAST_AGENT_TIMING,
     FAST_AGENT_TOOL_TIMING,
     FAST_AGENT_USAGE,
 )
 from fast_agent.llm import pricing
+from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.llm.pricing import (
     aggregate_priced_attempts,
     parse_catalog,
@@ -29,6 +32,7 @@ from fast_agent.llm.usage_tracking import (
     TurnUsage,
     UsageSchema,
 )
+from fast_agent.mcp.prompt import Prompt
 from fast_agent.session import SessionChildLinkSnapshot
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.subagent_runs import (
@@ -40,8 +44,6 @@ from fast_agent.types import PromptMessageExtended
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    from fast_agent.session.session_manager import Session
 
 pytestmark = pytest.mark.unit
 
@@ -384,6 +386,11 @@ def test_rollup_statuses() -> None:
     # Priced + unpriced is a lower bound, never a fabricated total.
     assert rollup(paid, approx, unknown) == pricing.PricedRollup(6.0, "partial", True, 2, 1, 3)
     assert rollup(gift, unknown).cost_usd is None
+    # A restored worker subtotal is equivalent to its original provider calls.
+    assert pricing.aggregate_priced([rollup(paid), rollup(approx, unknown), rollup(gift)]) == (
+        rollup(paid, approx, unknown, gift)
+    )
+    assert pricing.aggregate_priced([rollup(gift), rollup(unknown)]) == rollup(gift, unknown)
 
 
 def test_hy41_flash_prices_only_deepinfra_on_hf() -> None:
@@ -809,104 +816,88 @@ def test_turn_summary_reports_partial_and_approximate_costs() -> None:
 # --------------------------------------------------------------------------- hc child ledgers
 
 
-def _write_child_history(child: Session, attempts: list[dict[str, object]]) -> Path:
-    history = child.directory / "history_worker.json"
-    history.write_text(
-        json.dumps(
-            {
-                "messages": [
-                    {
-                        "role": "assistant",
-                        "channels": {
-                            FAST_AGENT_USAGE: [
-                                {
-                                    "type": "text",
-                                    "text": json.dumps(
-                                        {
-                                            "schema": "fast-agent.usage/v2",
-                                            "provider_attempts": [attempt],
-                                        }
-                                    ),
-                                }
-                            ]
-                        },
-                    }
-                    for attempt in attempts
-                ]
-            }
-        ),
-        encoding="utf-8",
+def _usage_attempt(prompt: int) -> TurnUsage:
+    return TurnUsage.model_validate(
+        {
+            "provider": "copilot",
+            "usage_schema": "openai-responses",
+            "model": "claude-opus-5",
+            "prompt": {"total": prompt},
+            "completion": {"total": 10},
+        }
     )
-    return history
-
-
-def _usage_attempt(prompt: int) -> dict[str, object]:
-    return {
-        "provider": "copilot",
-        "usage_schema": "openai-responses",
-        "model": "claude-opus-5",
-        "prompt": {"total": prompt},
-        "completion": {"total": 10},
-    }
 
 
 @pytest.mark.usefixtures("bundled_pricing")
-def test_hc_child_ledgers_are_named_cached_and_priced(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    from fast_agent.session import subagent_runs
-    from fast_agent.session.snapshot import (
-        SessionAgentSnapshot,
-        SessionUsageSummarySnapshot,
-    )
-
+@pytest.mark.asyncio
+async def test_hc_child_ledgers_are_named_and_priced(tmp_path: Path) -> None:
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
-    parent = manager.create_session()
-    child = manager.create_child_session(
-        parent,
-        SessionChildLinkSnapshot(
-            parent_session_id=parent.session_id,
-            parent_agent_name="lead",
-            tool_name="hc",
-            hc_terminal_id="t9",
-            hc_name="reviewer",
-        ),
-    )
-    history = _write_child_history(child, [_usage_attempt(1000)])
-    snapshot = child.load_snapshot_unlocked()
-    snapshot.continuation.agents["worker"] = SessionAgentSnapshot(history_file=history.name)
-    snapshot.analysis.usage_summary = SessionUsageSummarySnapshot(
-        prompt_tokens=1000, completion_tokens=10, provider_attempts=1, model="claude-opus-5"
-    )
-    (child.directory / "session.json").write_text(
-        json.dumps(snapshot.model_dump(mode="json")), encoding="utf-8"
-    )
+    try:
+        parent = manager.create_session()
+        child = manager.create_child_session(
+            parent,
+            SessionChildLinkSnapshot(
+                parent_session_id=parent.session_id,
+                parent_agent_name="lead",
+                tool_name="hc",
+                hc_terminal_id="t9",
+                hc_name="reviewer",
+            ),
+        )
+        worker = LlmAgent(AgentConfig("worker", model="passthrough"))
 
-    parses: list[Path] = []
-    parse = subagent_runs._parse_history_usage_attempts
-    monkeypatch.setattr(
-        subagent_runs,
-        "_parse_history_usage_attempts",
-        lambda path: parses.append(path) or parse(path),
-    )
+        llm = await worker.attach_llm(
+            lambda agent, **kwargs: PassthroughLLM(agent=agent, **kwargs), model="passthrough"
+        )
 
-    [ledger] = collect_hc_child_ledger_snapshots(manager, parent=parent)
-    [again] = collect_hc_child_ledger_snapshots(manager, parent=parent, parent_agent_name="lead")
-    assert collect_hc_child_ledger_snapshots(manager, parent=parent, parent_agent_name="x") == ()
+        def messages(attempt: TurnUsage) -> list[PromptMessageExtended]:
+            return [
+                Prompt.user("review"),
+                PromptMessageExtended(
+                    role="assistant",
+                    content=[TextContent(type="text", text="done")],
+                    channels={
+                        FAST_AGENT_USAGE: _channel(
+                            {
+                                "schema": "fast-agent.usage/v2",
+                                "provider_attempts": [attempt.model_dump(mode="json")],
+                            }
+                        )
+                    },
+                ),
+            ]
 
-    assert (ledger.child_session_id, ledger.display_name) == (child.session_id, "reviewer")
-    assert [attempt.prompt.total for attempt in ledger.attempts] == [1000]
-    assert again.attempts == ledger.attempts
-    assert len(parses) == 1  # unchanged file is not re-parsed
+        usage = llm.usage_accumulator
+        assert usage is not None
+        first, second = _usage_attempt(1000), _usage_attempt(2000)
+        worker.load_message_history(messages(first))
+        usage.add_turn(first)
+        assert await child.save_history(worker)
+        [ledger] = collect_hc_child_ledger_snapshots(manager, parent=parent)
+        [again] = collect_hc_child_ledger_snapshots(
+            manager, parent=parent, parent_agent_name="lead"
+        )
+        assert (
+            collect_hc_child_ledger_snapshots(manager, parent=parent, parent_agent_name="x") == ()
+        )
 
-    # The persisted summary has no provider cost; the rollup prices it from the catalog.
-    [rollup] = collect_hc_child_usage_rollups(manager, parent=parent)
-    assert rollup.cost_usd is not None and rollup.cost_usd > 0
-    assert len(parses) == 1
+        assert ledger.harness == "fast-agent"
+        assert (ledger.child_session_id, ledger.display_name) == (child.session_id, "reviewer")
+        assert [attempt.prompt.total for attempt in ledger.attempts] == [1000]
+        assert again.attempts == ledger.attempts
 
-    _write_child_history(child, [_usage_attempt(1000), _usage_attempt(2000)])
-    [grown] = collect_hc_child_ledger_snapshots(manager, parent=parent)
-    assert [attempt.prompt.total for attempt in grown.attempts] == [1000, 2000]
-    assert len(parses) == 2
+        # The provider supplied no cost; the rollup prices it from the catalog.
+        [rollup] = collect_hc_child_usage_rollups(manager, parent=parent)
+        assert rollup.cost_usd is not None and rollup.cost_usd > 0
+
+        worker.load_message_history(messages(first) + messages(second))
+        usage.add_turn(second)
+        assert await child.save_history(worker)
+        [grown] = collect_hc_child_ledger_snapshots(manager, parent=parent)
+        assert [attempt.prompt.total for attempt in grown.attempts] == [1000, 2000]
+    finally:
+        manager.close()

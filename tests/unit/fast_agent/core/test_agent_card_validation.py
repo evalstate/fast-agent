@@ -7,8 +7,8 @@ from fast_agent.core.agent_card_validation import (
     _instruction_texts,
     _iter_file_placeholders,
     _markdown_has_frontmatter,
+    collect_agent_card_names,
     scan_agent_card_directory,
-    scan_agent_card_path,
 )
 
 
@@ -57,7 +57,7 @@ def test_markdown_has_frontmatter_normalizes_first_non_empty_line(tmp_path: Path
     assert _markdown_has_frontmatter(card_path) is True
 
 
-def test_scan_agent_card_path_for_file(tmp_path: Path) -> None:
+def test_collect_agent_card_names_for_file(tmp_path: Path) -> None:
     card_path = tmp_path / "agent.yaml"
     card_path.write_text(
         "\n".join(
@@ -69,13 +69,10 @@ def test_scan_agent_card_path_for_file(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    results = scan_agent_card_path(card_path)
-    assert len(results) == 1
-    assert results[0].name == "solo_agent"
-    assert results[0].path == card_path
+    assert collect_agent_card_names([str(card_path)]) == {"solo_agent"}
 
 
-def test_scan_agent_card_path_for_directory(tmp_path: Path) -> None:
+def test_scan_agent_card_directory_returns_card_name_and_path(tmp_path: Path) -> None:
     card_path = tmp_path / "agent.yaml"
     card_path.write_text(
         "\n".join(
@@ -87,9 +84,11 @@ def test_scan_agent_card_path_for_directory(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    results = scan_agent_card_path(tmp_path)
+    results = scan_agent_card_directory(tmp_path)
     assert len(results) == 1
     assert results[0].name == "dir_agent"
+    assert results[0].path == card_path
+    assert results[0].errors == []
 
 
 def test_scan_agent_cards_reports_boolean_schema_version(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import hashlib
 import json
@@ -10,7 +11,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -18,7 +19,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from urllib.parse import unquote, urlparse
 
+from fast_agent.constants import EVENTS_TOOL_NAME
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.queued_input import QueuedSteer
+from fast_agent.history.tool_activities import provider_tool_uses
 from fast_agent.integrations.herdr_lifecycle import report_queued_input
 from fast_agent.io.path_uri import file_uri_to_path
 from fast_agent.mcp.background_wake import (
@@ -27,11 +31,8 @@ from fast_agent.mcp.background_wake import (
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.ptc.definitions import visible_signatures
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
-from fast_agent.tools.apply_patch_tool import (
-    APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
-)
 from fast_agent.tools.invocation_context import outer_tool_call_id
-from fast_agent.ui.citation_display import collect_web_tool_uses, split_citation_blocks
+from fast_agent.ui.citation_display import split_citation_blocks
 from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
 from fast_agent.ui.live.model import (
     AssistantProseItem,
@@ -67,18 +68,22 @@ from fast_agent.ui.live.model import (
 )
 from fast_agent.ui.live.queue_state import is_editable_queued_input, pop_queued_delivery
 from fast_agent.ui.live.styles import (
-    _ANSI_ESCAPE_RE,
-    sanitize_display_text,
     sanitize_rich_text_ansi16,
 )
+from fast_agent.ui.sandbox_display import SandboxStream, is_sandbox_call, sandbox_display
 from fast_agent.utils.links import normalize_link_target, parse_link_uri
+from fast_agent.utils.text import sanitize_display_text, strip_ansi
 
 if TYPE_CHECKING:
     from rich.text import Text
 
     from fast_agent.event_progress import ProgressEvent
+    from fast_agent.llm.turn_summary import TurnCosts
+    from fast_agent.llm.usage_tracking import TurnUsage, UsageAccumulator
+    from fast_agent.mcp.stdio_startup import StdioStartupProgress
     from fast_agent.ptc.transcript import ChildSnapshot
     from fast_agent.session.subagent_runs import HcChildLedgerSnapshot
+    from fast_agent.ui.terminal_images import ImageArtifact
 
 
 _MODEL_DISPLAY_SUFFIX_RE = re.compile(r"(?:\s+(?:[↔↗]+|\(\d+(?:\.\d+)?%\+?\)))+\s*$")
@@ -140,6 +145,14 @@ class _TextBlockBoundary(Protocol):
     """External boundary for content/channel blocks with a ``text`` attribute."""
 
     text: str | None
+
+
+def agent_usage_accumulator(agent: Any) -> UsageAccumulator | None:
+    """Resolve the main usage ledger for agents that expose it directly or through their LLM."""
+    usage = getattr(agent, "usage_accumulator", None)
+    if usage is not None:
+        return usage
+    return getattr(getattr(agent, "llm", None), "usage_accumulator", None)
 
 
 def _enum_or_str(value: object) -> str:
@@ -446,63 +459,9 @@ _MONTY_RESULT_TRAILER_RE = re.compile(
 _TRACEBACK_LINE_RE = re.compile(r'File\s+"<[^"]+>",\s+line\s+(\d{1,10})\b')
 _GENERIC_LINE_RE = re.compile(r"\bline\s+(\d{1,10})\b")
 _SKYBRIDGE_URI_RE = re.compile(r"""ui://[^\s\)\]"'>]+""")
-_CODE_KEY_RE = re.compile(r'"code"\s*:\s*"')
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
-_ESCAPES: dict[str, str] = {
-    "n": "\n",
-    "t": "\t",
-    "r": "\r",
-    '"': '"',
-    "\\": "\\",
-    "/": "/",
-    "b": "\b",
-    "f": "\f",
-}
 
-
-def _extract_streaming_code(raw_buf: str) -> str:
-    """Incrementally decode the ``"code"`` string from partial JSON or pass raw code through."""
-    stripped = raw_buf.lstrip()
-    if not stripped:
-        return ""
-    if not stripped.startswith("{"):
-        return raw_buf
-
-    match = _CODE_KEY_RE.search(stripped)
-    if match is None:
-        return ""
-
-    out: list[str] = []
-    i = match.end()
-    n = len(stripped)
-    while i < n:
-        ch = stripped[i]
-        if ch == "\\":
-            if i + 1 >= n:
-                break
-            nxt = stripped[i + 1]
-            if nxt == "u":
-                if i + 6 > n:
-                    break
-                hex_part = stripped[i + 2 : i + 6]
-                try:
-                    out.append(chr(int(hex_part, 16)))
-                except ValueError:
-                    out.append(stripped[i : i + 6])
-                i += 6
-                continue
-            out.append(_ESCAPES.get(nxt, nxt))
-            i += 2
-            continue
-        if ch == '"':
-            break
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-_JSON_STR_SPECIAL_RE = re.compile(r'[\\"]')
 _NEEDS_SANITIZE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 _INCOMPLETE_ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-?]*[ -/]*)?$")
 
@@ -537,9 +496,7 @@ def _sanitize_no_ansi(text: str, col: int) -> tuple[str, int]:
 class _SandboxCodeStreamDecoder:
     """O(delta) incremental JSON ``"code"`` extractor + display sanitizer."""
 
-    mode: Literal["leading_ws", "seeking_key", "in_string", "done", "raw"] = "leading_ws"
-    header_buf: str = ""
-    pending_escape: str = ""
+    source: SandboxStream = field(default_factory=SandboxStream)
     pending_cr: bool = False
     col: int = 0
     ansi_tail: str = ""
@@ -569,95 +526,22 @@ class _SandboxCodeStreamDecoder:
         match = _INCOMPLETE_ANSI_RE.search(buf)
         if match is None:
             self.ansi_tail = ""
-            stripped = _ANSI_ESCAPE_RE.sub("", buf)
+            stripped = strip_ansi(buf)
             clean, self.col = _sanitize_no_ansi(stripped, self.col)
             if clean:
                 self.committed += clean
         else:
-            prefix = _ANSI_ESCAPE_RE.sub("", buf[: match.start()])
+            prefix = strip_ansi(buf[: match.start()])
             self.ansi_tail = buf[match.start() :]
             if prefix:
                 clean, self.col = _sanitize_no_ansi(prefix, self.col)
                 if clean:
                     self.committed += clean
 
-    def _decode_json_string_chunk(self, delta: str) -> None:
-        chunk = self.pending_escape + delta if self.pending_escape else delta
-        self.pending_escape = ""
-        n = len(chunk)
-        i = 0
-        parts: list[str] = []
-        while i < n:
-            match = _JSON_STR_SPECIAL_RE.search(chunk, i)
-            if match is None:
-                parts.append(chunk[i:])
-                break
-            pos = match.start()
-            if pos > i:
-                parts.append(chunk[i:pos])
-            ch = chunk[pos]
-            if ch == '"':
-                self.mode = "done"
-                break
-            if pos + 1 >= n:
-                self.pending_escape = "\\"
-                break
-            nxt = chunk[pos + 1]
-            if nxt == "u":
-                if pos + 6 > n:
-                    self.pending_escape = chunk[pos:]
-                    break
-                hex_part = chunk[pos + 2 : pos + 6]
-                try:
-                    parts.append(chr(int(hex_part, 16)))
-                except ValueError:
-                    parts.append(chunk[pos : pos + 6])
-                i = pos + 6
-                continue
-            parts.append(_ESCAPES.get(nxt, nxt))
-            i = pos + 2
-        if parts:
-            self._consume_decoded("".join(parts))
-
     def feed(self, delta: str) -> str:
-        if delta:
-            if self.mode == "in_string":
-                self._decode_json_string_chunk(delta)
-            elif self.mode == "raw":
-                self._consume_decoded(delta)
-            elif self.mode == "done":
-                pass
-            elif self.mode == "leading_ws":
-                self.header_buf += delta
-                stripped = self.header_buf.lstrip()
-                if stripped:
-                    if not stripped.startswith("{"):
-                        raw = self.header_buf
-                        self.header_buf = ""
-                        self.mode = "raw"
-                        self._consume_decoded(raw)
-                    else:
-                        self.header_buf = stripped
-                        self.mode = "seeking_key"
-                        match = _CODE_KEY_RE.search(self.header_buf)
-                        if match is not None:
-                            rem = self.header_buf[match.end() :]
-                            self.header_buf = ""
-                            self.mode = "in_string"
-                            if rem:
-                                self._decode_json_string_chunk(rem)
-            elif self.mode == "seeking_key":
-                self.header_buf += delta
-                match = _CODE_KEY_RE.search(self.header_buf)
-                if match is not None:
-                    rem = self.header_buf[match.end() :]
-                    self.header_buf = ""
-                    self.mode = "in_string"
-                    if rem:
-                        self._decode_json_string_chunk(rem)
-
+        self._consume_decoded(self.source.feed(delta))
         if self.ansi_tail:
-            preview, _ = _sanitize_no_ansi(_ANSI_ESCAPE_RE.sub("", self.ansi_tail), self.col)
+            preview, _ = _sanitize_no_ansi(strip_ansi(self.ansi_tail), self.col)
             return self.committed + preview
         return self.committed
 
@@ -716,17 +600,6 @@ def _reasoning_summary(text: str, *, max_len: int = 100) -> str:
         if (cleaned := line.replace("**", "").strip().strip("#*-•>_` ").strip())
     ]
     return " ".join(" ".join(parts).split())[:max_len]
-
-
-def extract_sandbox_code_arg(tool_args: dict[str, Any] | None) -> str:
-    """Extract Python source from ``exec_sandbox`` args (``code`` or freeform input field)."""
-    if not tool_args:
-        return ""
-    for key in ("code", FREEFORM_TOOL_INPUT_FIELD, "input", "__freeform__"):
-        val = tool_args.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return ""
 
 
 def _compact_val(val: Any, *, max_len: int = 48) -> str:
@@ -874,6 +747,18 @@ def _infer_tool_verb_and_subject(
             return verb, f"{action} {short_orig}"[:96]
         subj = f"{action} {pid}".strip() if pid else action
         return verb, subj
+
+    if not server_name and lower == EVENTS_TOOL_NAME:
+        action = a.get("action")
+        if action in ("list", "status", "subscribe", "unsubscribe"):
+            target = ""
+            if action == "subscribe":
+                target = "/".join(str(a[k]) for k in ("server", "name") if a.get(k))
+            elif action == "unsubscribe":
+                target = a.get("id") or ""
+            elif action == "list":
+                target = a.get("server") or ""
+            return "call", f"{tool_name} {action} {_compact_val(target, max_len=60)}".rstrip()
 
     if lower == "read_mcp_skill":
         return "skill", _infer_mcp_skill_subject(a, server_name, tool_name)
@@ -1149,9 +1034,19 @@ class ActivityReducer:
         self._last_hop_by_agent_model: dict[tuple[str, str], RequestInferenceMetrics] = {}
         self._pending_turn_summary: Any | None = None
         self._session_manager: Any | None = None
-        self._turn_image_digests: set[str] = set()
         self._file_touched_listeners: list[Callable[[str], None]] = []
         self._file_mutated_listeners: list[Callable[[str], None]] = []
+
+    def update_stdio_startup(self, event: StdioStartupProgress) -> None:
+        """Preserve launch order across parallel handshakes, including same-name retries."""
+        world = self.store.world
+        pending = {s.attempt_id: s for s in world.stdio_startups}
+        if event.finished:
+            pending.pop(event.attempt_id, None)
+        else:
+            pending[event.attempt_id] = event
+        world.stdio_startups = tuple(pending.values())
+        self.store.notify()
 
     def add_file_touched_listener(self, listener: Callable[[str], None]) -> None:
         if listener not in self._file_touched_listeners:
@@ -1321,44 +1216,45 @@ class ActivityReducer:
 
     def add_image_block(
         self,
-        data: bytes,
-        mime_type: str = "image/png",
+        artifact: ImageArtifact,
         *,
-        label: str = "",
-        uri: str | None = None,
         caption: str = "",
         metadata: Sequence[str] = (),
-        width: int | str | None = None,
-        height: int | str | None = None,
         agent_name: str = "agent",
         role: Literal["user", "assistant"] = "assistant",
+        target_turn: TurnRecord | None = None,
+        notify: bool = True,
     ) -> ImageBlockItem | None:
-        """Register an inline terminal image on the active turn (deduplicated by SHA-256)."""
-        if not data:
+        """Keep each image once per turn, including previews and restored history."""
+        if not artifact.data:
             return None
-        digest = hashlib.sha256(data).hexdigest()
-        if digest in self._turn_image_digests:
+        turn = target_turn or self._ensure_active_turn(agent_name=agent_name)
+        digest = hashlib.sha256(artifact.data).hexdigest()
+        if any(
+            isinstance(item, ImageBlockItem) and item.digest_hex == digest for item in turn.items
+        ):
             return None
-        self._turn_image_digests.add(digest)
-        turn = self._ensure_active_turn(agent_name=agent_name)
         item = ImageBlockItem(
             item_id=self._next_id("image"),
             turn_id=turn.turn_id,
-            data=data,
-            mime_type=mime_type or "image/png",
-            label=sanitize_display_text(label, preserve_newlines=False),
-            uri=sanitize_display_text(uri, preserve_newlines=False) if uri else None,
+            data=artifact.data,
+            mime_type=artifact.mime_type or "image/png",
+            label=sanitize_display_text(artifact.label, preserve_newlines=False),
+            uri=sanitize_display_text(artifact.uri, preserve_newlines=False)
+            if artifact.uri
+            else None,
             caption=sanitize_display_text(caption, preserve_newlines=False),
             digest_hex=digest,
             metadata=tuple(
                 sanitize_display_text(m, preserve_newlines=False) for m in metadata if m
             ),
-            width=width,
-            height=height,
+            width=artifact.width,
+            height=artifact.height,
             role=role,
         )
         self.store.register_item(turn, item)
-        self.store.notify()
+        if notify:
+            self.store.notify()
         return item
 
     def _extract_markdown_local_images(
@@ -1390,14 +1286,7 @@ class ActivityReducer:
                         allow_non_tty_remote=allow_non_tty_remote,
                     )
                     if artifact is not None:
-                        self.add_image_block(
-                            artifact.data,
-                            artifact.mime_type,
-                            label=artifact.label,
-                            uri=artifact.uri or clean_target,
-                            caption="",
-                            agent_name=agent_name,
-                        )
+                        self.add_image_block(artifact, agent_name=agent_name)
                 except Exception:
                     get_logger(__name__).debug(
                         f"Failed to fetch markdown image source: {clean_target}", exc_info=True
@@ -1410,11 +1299,12 @@ class ActivityReducer:
                     if resolved.is_file() and resolved.stat().st_size <= 25 * 1024 * 1024:
                         mime = mimetypes.guess_type(resolved.as_posix())[0] or ""
                         if mime.startswith("image/"):
+                            from fast_agent.ui.terminal_images import ImageArtifact
+
                             self.add_image_block(
-                                resolved.read_bytes(),
-                                mime,
-                                label=resolved.name,
-                                uri=clean_target,
+                                ImageArtifact(
+                                    resolved.read_bytes(), mime, resolved.name, uri=clean_target
+                                ),
                                 caption=alt,
                                 agent_name=agent_name,
                             )
@@ -1526,7 +1416,6 @@ class ActivityReducer:
         )
 
     def _prepare_new_turn(self, agent_name: str) -> None:
-        self._turn_image_digests.clear()
         self.store.world.last_compaction_pct = None
         self.store.world.agent_name = agent_name
 
@@ -1591,12 +1480,23 @@ class ActivityReducer:
     def add_notice(
         self,
         kind: Literal["hc_notice", "compaction", "mcp_notice", "web", "info", "warning", "error"],
-        message: str,
+        message: str | Text,
+        *,
+        target_turn: TurnRecord | None = None,
+        compact_message: str | None = None,
     ) -> LifecycleNoticeItem:
         """Append a lifecycle notice, coalescing identical consecutive notices."""
-        clean_msg = sanitize_display_text(message, preserve_newlines=False)
-        turn = self.store.active_turn
-        target_turn = turn
+        if compact_message is not None:
+            compact_message = sanitize_display_text(compact_message)
+        if isinstance(message, str):
+            rich_text = None
+            clean_msg = sanitize_display_text(
+                message, preserve_newlines=compact_message is not None
+            )
+        else:
+            rich_text = sanitize_rich_text_ansi16(message)
+            clean_msg = rich_text.plain
+        target_turn = target_turn or self.store.active_turn
         if target_turn is None and kind == "compaction" and self.store.turns:
             last_t = self.store.turns[-1]
             target_turn = (
@@ -1611,6 +1511,8 @@ class ActivityReducer:
                 isinstance(tail, LifecycleNoticeItem)
                 and tail.kind == kind
                 and tail.message == clean_msg
+                and tail.compact_message == compact_message
+                and tail.rich_text == rich_text
             ):
                 tail.count += 1
                 tail.timestamp = time.time()
@@ -1624,6 +1526,8 @@ class ActivityReducer:
             turn_id=target_turn.turn_id if target_turn is not None else None,
             kind=kind,
             message=clean_msg,
+            compact_message=compact_message,
+            rich_text=rich_text,
             count=1,
         )
         if target_turn is not None:
@@ -1766,109 +1670,26 @@ class ActivityReducer:
             self.store.notify()
         return turn
 
-    def record_command_markdown(
+    def append_command_prose(
         self,
+        turn: TurnRecord,
         markdown_text: str,
         *,
-        title: str | None = None,
-        agent_name: str | None = None,
-        notify: bool = True,
-    ) -> AssistantProseItem:
-        """Record finalized markdown output from a slash command or local action."""
-        target_agent = agent_name or self.store.world.agent_name
-        turn = self.store.active_turn or self.create_command_turn(
-            agent_name=target_agent, notify=False
-        )
-        clean_title = sanitize_display_text(title, preserve_newlines=False) if title else None
-        body = f"**{clean_title}**\n\n{markdown_text}" if clean_title else markdown_text
+        agent_name: str,
+        rich_text: Text | None = None,
+    ) -> None:
+        """Append a finalized block to a command's batch of text and images."""
         item = AssistantProseItem(
             item_id=self._next_id("cmd"),
             turn_id=turn.turn_id,
-            agent_name=target_agent,
-            markdown_text=body,
-            code_fences=_extract_code_fences(body),
+            agent_name=agent_name,
+            markdown_text=markdown_text,
+            code_fences=[] if rich_text is not None else _extract_code_fences(markdown_text),
             streaming=False,
             finalized=True,
+            rich_text=rich_text,
         )
         self.store.register_item(turn, item)
-        if notify:
-            self.store.notify()
-        return item
-
-    def record_command_notice(
-        self,
-        level: Literal["info", "warning", "error"],
-        message: str,
-        *,
-        agent_name: str | None = None,
-        notify: bool = True,
-    ) -> LifecycleNoticeItem:
-        """Record a lifecycle notice emitted by a slash command or local action."""
-        target_agent = agent_name or self.store.world.agent_name
-        clean_msg = sanitize_display_text(message, preserve_newlines=False)
-        turn = self.store.active_turn or self.create_command_turn(
-            agent_name=target_agent, notify=False
-        )
-        if turn.items:
-            tail = turn.items[-1]
-            if (
-                isinstance(tail, LifecycleNoticeItem)
-                and tail.kind == level
-                and tail.message == clean_msg
-            ):
-                tail.count += 1
-                tail.timestamp = time.time()
-                if notify:
-                    self.store.notify()
-                return tail
-        notice = LifecycleNoticeItem(
-            item_id=self._next_id("notice"),
-            turn_id=turn.turn_id,
-            kind=level,
-            message=clean_msg,
-            count=1,
-        )
-        self.store.register_item(turn, notice)
-        if notify:
-            self.store.notify()
-        return notice
-
-    def record_command_image(
-        self,
-        data: bytes,
-        mime_type: str,
-        *,
-        label: str = "",
-        uri: str | None = None,
-        metadata: Any = None,
-        agent_name: str | None = None,
-        notify: bool = True,
-    ) -> ImageBlockItem:
-        """Record an inline image produced by a slash command or plugin action."""
-        target_agent = agent_name or self.store.world.agent_name
-        turn = self.store.active_turn or self.create_command_turn(
-            agent_name=target_agent, notify=False
-        )
-        meta_tuple: tuple[str, ...] = ()
-        if isinstance(metadata, Sequence) and not isinstance(metadata, (str, bytes)):
-            meta_tuple = tuple(
-                sanitize_display_text(str(m), preserve_newlines=False) for m in metadata if m
-            )
-        digest = hashlib.sha256(data).hexdigest() if data else ""
-        item = ImageBlockItem(
-            item_id=self._next_id("cmd-img"),
-            turn_id=turn.turn_id,
-            data=data,
-            mime_type=mime_type or "image/png",
-            label=sanitize_display_text(label, preserve_newlines=False),
-            uri=sanitize_display_text(uri, preserve_newlines=False) if uri else None,
-            digest_hex=digest,
-            metadata=meta_tuple,
-        )
-        self.store.register_item(turn, item)
-        if notify:
-            self.store.notify()
-        return item
 
     def set_phase(self, phase: LivePhase, detail: str = "", *, notify: bool = True) -> None:
         if self.store.world.phase != phase:
@@ -1981,11 +1802,19 @@ class ActivityReducer:
         self.set_phase(restore_phase, detail=restore_detail, notify=notify)
 
     def enqueue_input(self, message: QueuedInputMessage, *, notify: bool = True) -> int:
+        # Capture the author's choice on Enter. Undo/reorder uses insert_queued_input
+        # directly and must not reinterpret it using a later session preference.
+        if message.source == "user" and (
+            not self.store.steering_enabled or self.store.mid_turn_input_blocked
+        ):
+            message.new_turn_only = True
         return self.insert_queued_input(len(self.store.queued_inputs), message, notify=notify)
 
     def insert_queued_input(
         self, index: int, message: QueuedInputMessage, *, notify: bool = True
     ) -> int:
+        if self.store.queued_inputs and self.store.queued_inputs[0].steer_pending:
+            index = max(1, index)
         self.store.queued_inputs.insert(index, message)
         count = len(self.store.queued_inputs)
         report_queued_input(count)
@@ -2016,6 +1845,8 @@ class ActivityReducer:
         notify: bool = True,
     ) -> QueuedInputMessage | None:
         if index < 0 or index >= len(self.store.queued_inputs):
+            return None
+        if self.store.queued_inputs[index].steer_pending:
             return None
         removed = self.store.queued_inputs.pop(index)
         report_queued_input(len(self.store.queued_inputs))
@@ -2049,6 +1880,8 @@ class ActivityReducer:
             if item.queue_id == queue_id:
                 target = idx + delta
                 if target < 0 or target >= len(queued):
+                    return False
+                if item.steer_pending or queued[target].steer_pending:
                     return False
                 queued[idx], queued[target] = queued[target], queued[idx]
                 if notify:
@@ -2124,39 +1957,55 @@ class ActivityReducer:
             self.store.notify()
         return added
 
+    def toggle_steering(self) -> str | None:
+        """Change the session preference only while new input has both options."""
+        if self.store.steering_choice is None:
+            return None
+        self.store.steering_enabled = not self.store.steering_enabled
+        self.store.notify()
+        return "Steer this turn" if self.store.steering_enabled else "Queue for next turn"
+
+    async def reserve_steer(self) -> QueuedSteer:
+        """Reserve only plain user text at the head. Never skip a command or attachment."""
+        changed = asyncio.Event()
+        unsubscribe = self.store.subscribe(lambda _: changed.set())
+        try:
+            while True:
+                changed.clear()
+                if self.store.input_targets_active_turn and self.store.queued_inputs:
+                    head = self.store.queued_inputs[0]
+                    if is_editable_queued_input(head) and not head.new_turn_only:
+                        # Keep the draft visible in its original position until the
+                        # successor actually starts. It is not editable while in flight.
+                        head.steer_pending = True
+                        self.store.notify()
+
+                        def deliver() -> None:
+                            head.steer_pending = False
+                            self.remove_queued_input(0, notify=False)
+                            self.append_mid_turn_input(head.text)
+
+                        def restore() -> None:
+                            head.steer_pending = False
+                            self.store.notify()
+
+                        return QueuedSteer(head.text, deliver, restore)
+                await changed.wait()
+        finally:
+            unsubscribe()
+
     def take_mid_turn_messages(self) -> list[str]:
         """Drain an eligible FIFO prefix of queued inputs at a tool-loop continuation boundary."""
-        from fast_agent.integrations.hc_children import is_hc_message
-        from fast_agent.ui.prompt.pasted_paths import pasted_image_paths
-        from fast_agent.ui.prompt.special_commands import is_bare_prompt_command
-
-        if not self.store.queued_inputs:
+        if not self.store.input_targets_active_turn or not self.store.queued_inputs:
             return []
 
         messages: list[str] = []
         consumed_count = 0
         for qmsg in self.store.queued_inputs:
-            # A prompt queued before any turn started is not an interruption
-            # for the first tool loop: preserve its own turn and FIFO position.
-            if (
-                qmsg.new_turn_only
-                or qmsg.source == "mcp_wake"
-                or (qmsg.payload is not None and not isinstance(qmsg.payload, str))
-            ):
+            if qmsg.new_turn_only or qmsg.steer_pending:
                 break
-            text = qmsg.text
-            stripped = text.lstrip()
-            is_hc = qmsg.source in ("hc_peer", "hc_notice") or is_hc_message(text)
-            if not is_hc and stripped:
-                if (
-                    stripped.startswith(("/", "!", "@", "#"))
-                    or is_bare_prompt_command(text)
-                    or any(word.startswith("^") for word in text.split())
-                    or pasted_image_paths(text)
-                ):
-                    break
-            if stripped:
-                messages.append(text)
+            if qmsg.text.strip():
+                messages.append(qmsg.text)
             consumed_count += 1
 
         if consumed_count == 0:
@@ -2224,7 +2073,6 @@ class ActivityReducer:
         self._subagent_rows_by_tool_use_id.clear()
         self._subagent_rows_by_id.clear()
         self._process_commands.clear()
-        self._turn_image_digests.clear()
         if notify:
             self.store.notify()
 
@@ -2241,6 +2089,8 @@ class ActivityReducer:
         notify: bool = True,
     ) -> None:
         self.clear_transcript(notify=False)
+        if session_manager is not None:
+            self._session_manager = session_manager
         agent = _resolve_provider_agent(prompt_provider, agent_name)
         history: Sequence[Any] | None = None
         if isinstance(agent, _MessageHistoryBoundary):
@@ -2259,6 +2109,7 @@ class ActivityReducer:
         self,
         *,
         receipt: TurnReceiptItem | None = None,
+        restored_costs: TurnCosts | None = None,
         exit_code: int = 0,
         cancelled: bool = False,
         error_summary: str | None = None,
@@ -2409,6 +2260,14 @@ class ActivityReducer:
                 error_summary=error_summary,
             )
 
+        # An update that missed its turn becomes a follow-up, not an
+        # interruption of whichever unrelated request runs next.
+        for message in self.store.queued_inputs:
+            if message.source == "user":
+                message.new_turn_only = True
+
+        if restored_costs is not None:
+            restored_costs.apply_to(receipt)
         turn.receipt = receipt
         turn.ended_at = now
         turn.exit_code = exit_code
@@ -2586,6 +2445,7 @@ class ActivityReducer:
         *,
         agent_name: str = "agent",
         replace: bool = False,
+        metadata: Mapping[str, object] | None = None,
     ) -> SandboxCellItem:
         """Incrementally stream ``exec_sandbox`` Python code (decoding partial JSON safely)."""
         turn, cell = self._prepare_sandbox_turn_and_find_cell(tool_use_id, agent_name=agent_name)
@@ -2600,14 +2460,12 @@ class ActivityReducer:
             cell.tool_use_id = tool_use_id
             self._sandbox_by_tool_use_id[tool_use_id] = cell
 
-        if replace:
-            decoder = _SandboxCodeStreamDecoder()
+        decoder = self._sandbox_code_decoders.get(cell.item_id)
+        if replace or decoder is None:
+            decoder = _SandboxCodeStreamDecoder(SandboxStream.for_tool(metadata))
             self._sandbox_code_decoders[cell.item_id] = decoder
-        else:
-            decoder = self._sandbox_code_decoders.get(cell.item_id)
-            if decoder is None:
-                decoder = _SandboxCodeStreamDecoder()
-                self._sandbox_code_decoders[cell.item_id] = decoder
+        elif decoder.source.done:
+            return cell
         decoded = decoder.feed(raw_json_or_code_delta)
         if replace or decoded or not cell.code:
             cell.code = decoded
@@ -2621,6 +2479,7 @@ class ActivityReducer:
         code: str,
         *,
         agent_name: str = "agent",
+        literal_rows: tuple[str, ...] = (),
     ) -> SandboxCellItem:
         """Open or transition a ``SandboxCellItem`` to ``executing``, computing retry diffs."""
         code = sanitize_display_text(code, preserve_newlines=True)
@@ -2634,7 +2493,7 @@ class ActivityReducer:
                 code=code,
             )
         else:
-            if code:
+            if code or literal_rows:
                 cell.code = code
             if tool_use_id:
                 cell.tool_use_id = tool_use_id
@@ -2642,6 +2501,7 @@ class ActivityReducer:
             cell.state = "executing"
             self._sandbox_code_decoders.pop(cell.item_id, None)
 
+        cell.literal_rows = literal_rows
         prev_failed = self._find_previous_failed_sandbox(cell)
         if prev_failed is not None and cell.code and prev_failed.code != cell.code:
             cell.previous_code = prev_failed.code
@@ -3185,7 +3045,40 @@ class ActivityReducer:
         self.store.register_item(turn, group)
         return group
 
-    def record_web_tools(
+    def start_provider_tool(
+        self,
+        name: str,
+        *,
+        tool_use_id: str | None,
+        agent_name: str,
+        replay: bool = False,
+        before: TranscriptItem | None = None,
+    ) -> ToolRowItem:
+        """Hosted calls never run local file previews or group as local read operations."""
+        if not replay:
+            self.seal_reasoning()
+            self._seal_active_prose()
+        turn = self._ensure_active_turn(agent_name=agent_name)
+        name = sanitize_display_text(name, preserve_newlines=False)
+        row = ToolRowItem(
+            item_id=self._next_id("tool"),
+            turn_id=turn.turn_id,
+            tool_use_id=tool_use_id,
+            agent_name=agent_name,
+            tool_name=name,
+            verb="search" if name == "web_search" else "fetch" if name == "web_fetch" else "call",
+            subject=name,
+            provider_hosted=True,
+            state="completed" if replay else "running",
+        )
+        self.store.register_item(turn, row, before=before)
+        if not replay:
+            if tool_use_id:
+                self._tool_rows_by_id[tool_use_id] = row
+            self.set_phase("running", detail=name)
+        return row
+
+    def record_provider_tools(
         self,
         message: PromptMessageExtended,
         *,
@@ -3193,39 +3086,52 @@ class ActivityReducer:
         streamed: Mapping[str, ToolRowItem] | None = None,
     ) -> None:
         """Reconcile provider metadata with this response's live steps, or replay them."""
-        calls = collect_web_tool_uses(message)
+        calls = provider_tool_uses(message)
         if not calls and not streamed:
             return
         unmatched = dict(streamed or {})
         turn = self._ensure_active_turn(agent_name=agent_name)
         tail = turn.items[-1] if turn.items else None
-        answer = tail if isinstance(tail, AssistantProseItem) and tail.streaming else None
+        before: TranscriptItem | None = (
+            tail if isinstance(tail, AssistantProseItem) and tail.streaming else None
+        )
+        matched = []
         for call in calls:
             key = call.tool_use_id
             if not key:
                 # Some providers record the call order but omit ids from history.
                 key = next((k for k, v in unmatched.items() if v.tool_name == call.name), None)
-            row = unmatched.pop(key, None) if key else None
+            matched.append((call, unmatched.pop(key, None) if key else None))
+
+        # Insert unstreamed calls before the next known step or the final answer.
+        for call, row in reversed(matched):
             if row is None:
-                # A metadata-only step has no measured duration or running phase.
-                row = ToolRowItem(
-                    item_id=self._next_id("tool"),
-                    turn_id=turn.turn_id,
+                row = self.start_provider_tool(
+                    call.name,
                     tool_use_id=call.tool_use_id,
                     agent_name=agent_name,
-                    tool_name=call.name,
-                    verb="search" if call.name == "web_search" else "fetch",
-                    subject=call.name,
-                    provider_hosted=True,
-                    state="completed",
+                    replay=True,
+                    before=before,
                 )
-                self.store.register_item(turn, row, before=answer)
             elif row.state == "running":
                 self.finish_tool_call(row.tool_use_id)
+            before = row
+            row.tool_name = row.subject = sanitize_display_text(call.name, preserve_newlines=False)
             if call.status in ("failed", "cancelled"):
                 row.state = call.status
-            if call.detail:
-                row.result_text = sanitize_display_text(call.detail)
+            if row.verb in ("search", "fetch"):
+                detail = call.arguments.get("query") or call.arguments.get("url")
+                if isinstance(detail, str):
+                    row.result_text = sanitize_display_text(detail)
+            else:
+                row.args = call.arguments
+                if call.result is not None:
+                    projection = project_tool_result_for_live(call.result)
+                    row.result_text = sanitize_display_text(projection.text)
+                    row.result_preview = projection.result_preview
+                    row.result_summary = _first_meaningful_line(row.result_text, max_len=72)
+                    if row.state == "failed":
+                        row.error_text = row.result_summary or None
         for row in unmatched.values():
             if row.state == "running":
                 self.finish_tool_call(row.tool_use_id)
@@ -3243,7 +3149,6 @@ class ActivityReducer:
         skybridge_uri: str | None = None,
         skybridge_title: str | None = None,
         from_history: bool = False,
-        provider_hosted: bool = False,
         search: ToolSearchSummary | None = None,
     ) -> ToolRowItem | None:
         """Record a standalone tool call; PTC inner calls route to the active ``SandboxCellItem``."""
@@ -3319,8 +3224,7 @@ class ActivityReducer:
         if verb in ("read", "search") and turn.items and isinstance(turn.items[-1], ToolRowItem):
             prev = turn.items[-1]
             if (
-                not provider_hosted
-                and not prev.provider_hosted
+                not prev.provider_hosted
                 and search is None
                 and prev.search is None
                 and prev.tool_name == tool_name
@@ -3345,7 +3249,6 @@ class ActivityReducer:
             tool_name=tool_name,
             server_name=server_name,
             verb=verb,
-            provider_hosted=provider_hosted,
             search=search,
             subject=subject,
             args=dict(enriched_args or {}),
@@ -3885,7 +3788,7 @@ class ActivityReducer:
         else:
             last_tool_idx = -1
             for idx, candidate in enumerate(turn.items):
-                # A hosted search divides the streamed prose, not the model response.
+                # A hosted tool can divide the streamed prose within one model response.
                 # Its final text may contain both the preamble and the answer.
                 if isinstance(candidate, ToolRowItem) and candidate.provider_hosted:
                     continue
@@ -4017,6 +3920,52 @@ class ActivityReducer:
     # Telemetry & Cache-Bust Detection
     # ------------------------------------------------------------------
 
+    def record_provider_attempts(
+        self,
+        attempts: Sequence[TurnUsage],
+        *,
+        agent_name: str,
+        duration_s: float = 0.0,
+        ttft_s: float | None = None,
+        tool_names: list[str] | None = None,
+    ) -> None:
+        """Project live and restored attempts into the same inspector metrics."""
+        from fast_agent.llm.pricing import price_turn_usage
+
+        for idx, attempt in enumerate(attempts):
+            # Channel timing and tools describe the outward response, not
+            # each retry. Do not manufacture latency for earlier attempts.
+            final = idx == len(attempts) - 1
+            timing = attempt.timing
+            elapsed = timing.duration_ms / 1000.0 if timing else (duration_s if final else 0.0)
+            ttft = (
+                timing.ttft_ms / 1000.0
+                if timing and timing.ttft_ms is not None
+                else (ttft_s if final else None)
+            )
+            output = attempt.completion.total or 0
+            generation = elapsed - (ttft or 0.0)
+            if generation <= 0.02:
+                generation = elapsed
+            price = price_turn_usage(attempt)
+            self.record_hop_metrics(
+                agent_name=agent_name,
+                provider=_enum_or_str(attempt.provider),
+                model=attempt.model,
+                duration_s=elapsed,
+                ttft_s=ttft,
+                output_tok_per_s=output / generation if output and generation > 0 else None,
+                input_tokens=attempt.prompt.total or 0,
+                cached_input_tokens=attempt.prompt.cache_read or 0,
+                cache_write_tokens=attempt.prompt.cache_write or 0,
+                output_tokens=output,
+                reasoning_tokens=attempt.completion.reasoning or 0,
+                cost_usd=price.cost_usd,
+                cost_is_approx=price.is_approx,
+                service_tier=attempt.service_tier,
+                tool_calls_triggered=tool_names if final else None,
+            )
+
     def record_hop_metrics(
         self,
         *,
@@ -4128,6 +4077,7 @@ class ActivityReducer:
         world.total_cost_status = "unpriced"
         world.total_cost_is_approx = False
         world.unpriced_calls = 0
+        world.worker_totals = ()
         self._last_hop_by_agent_model.clear()
 
     def _sync_session_usage(
@@ -4137,25 +4087,32 @@ class ActivityReducer:
         agent_name: str,
         session_manager: Any | None,
     ) -> tuple[HcChildLedgerSnapshot, ...]:
-        from fast_agent.llm.pricing import aggregate_priced_attempts
+        from fast_agent.llm.turn_summary import session_totals, session_worker_totals
         from fast_agent.session.subagent_runs import collect_hc_child_ledger_snapshots
 
         children = collect_hc_child_ledger_snapshots(session_manager, parent_agent_name=agent_name)
         subagent_usage = getattr(agent, "subagent_usage_accumulator", None)
-        attempts = [
-            *getattr(usage, "turns", ()),
-            *getattr(subagent_usage, "turns", ()),
-            *(attempt for child in children for attempt in child.attempts),
-        ]
-        price = aggregate_priced_attempts(attempts)
+        main = [a for a in getattr(usage, "turns", ()) if not a.merged_subagent]
+        receipts = (
+            entry
+            for turn in self.store.turns
+            if turn.agent_name == agent_name and not turn.is_command_turn and turn.receipt
+            for entry in turn.receipt.delegated
+        )
+        workers = session_worker_totals(children, getattr(subagent_usage, "turns", ()), receipts)
+        session = getattr(session_manager, "current_session", None)
+        journal = getattr(session, "journal", None)
+        missing = journal.view.missing_usage_count(agent_name) if journal is not None else 0
+        price, tokens = session_totals(main, workers, missing_receipts=missing)
         world = self.store.world
-        world.total_input_tokens = sum(attempt.prompt.total or 0 for attempt in attempts)
-        world.total_cached_tokens = sum(attempt.prompt.cache_read or 0 for attempt in attempts)
-        world.total_output_tokens = sum(attempt.completion.total or 0 for attempt in attempts)
+        world.total_input_tokens = tokens.input_tokens
+        world.total_cached_tokens = tokens.cached_input_tokens
+        world.total_output_tokens = tokens.output_tokens
         world.total_cost_usd = price.cost_usd or 0.0
         world.total_cost_status = price.status
         world.total_cost_is_approx = price.is_approx
         world.unpriced_calls = price.unpriced_calls
+        world.worker_totals = workers
         return children
 
     def sync_cache_warmer(self, warmer: Any) -> None:
@@ -4193,35 +4150,24 @@ class ActivityReducer:
         enabled = getattr(agent, "ptc_enabled", False) is True
         store = getattr(agent, "ptc_store", None) if enabled else None
         keys = list(store.keys()) if store is not None else []
+        helpers = store.helpers.summaries() if store is not None else ()
         aggregator = getattr(agent, "aggregator", None)
         read_status = getattr(aggregator, "cached_server_status", None)
         servers = {
-            name: MCPServerHealth(
-                server_name=name,
-                state=(
-                    "on-demand"
-                    if status.is_connected is None
-                    else "connected"
-                    if status.is_connected
-                    else "disconnected"
-                ),
-                transport=status.transport,
-                tool_count=status.tools_count,
-                tool_call_count=status.tool_call_count,
-                operation_count=status.operation_count,
-                error_message=status.error_message,
-            )
+            name: MCPServerHealth.from_status(name, status)
             for name, status in (read_status().items() if callable(read_status) else ())
         }
-        if (enabled, keys, servers) == (
+        if (enabled, keys, helpers, servers) == (
             world.ptc_enabled,
             world.sandbox_stored_keys,
+            world.sandbox_helpers,
             world.mcp_servers,
         ):
             return False
 
         world.ptc_enabled = enabled
         world.sandbox_stored_keys = keys
+        world.sandbox_helpers = helpers
         world.mcp_servers = servers
         if notify:
             self.store.notify()
@@ -4249,6 +4195,8 @@ class ActivityReducer:
         world.agent_name = current_agent_name
         if session_id is not None:
             world.session_id = session_id
+        elif session_manager is not None:
+            world.session_id = getattr(session_manager.current_session, "session_id", None)
         if session_title is not None:
             world.session_title = session_title
 
@@ -4442,9 +4390,7 @@ class ActivityReducer:
             logger.debug("Failed to resolve history TDV alert flags", exc_info=True)
 
         # Context uses only the main request. Session accounting uses all attempts.
-        usage = getattr(agent, "usage_accumulator", None)
-        if usage is None and llm is not None:
-            usage = getattr(llm, "usage_accumulator", None)
+        usage = agent_usage_accumulator(agent)
         children: tuple[HcChildLedgerSnapshot, ...] = ()
         try:
             if usage is not None:
@@ -4535,21 +4481,22 @@ class ActivityReducer:
         self._subagent_rows_by_tool_use_id.clear()
         self._subagent_rows_by_id.clear()
         self._process_commands.clear()
-        self._turn_image_digests.clear()
 
         from fast_agent.constants import (
             FAST_AGENT_COMPACTION_CHANNEL,
             FAST_AGENT_PTC_CALLS,
             FAST_AGENT_TIMING,
             FAST_AGENT_TOOL_LOOP_MESSAGE,
+            FAST_AGENT_TOOL_METADATA,
             FAST_AGENT_TOOL_TIMING,
             REASONING,
         )
-        from fast_agent.llm.pricing import price_turn_usage
         from fast_agent.mcp.prompts.prompt_load import usage_reports_from_message
         from fast_agent.mcp.tool_result_metadata import get_tool_result_media_preview
         from fast_agent.ptc.context_blocks import user_authored_text
         from fast_agent.ptc.transcript import SandboxResult
+        from fast_agent.session.snapshot import SessionSnapshot
+        from fast_agent.session.trace_export_common import last_json_channel_object
         from fast_agent.ui.terminal_images import extract_image_render_items
 
         def _extract_clean_text(message: Any) -> tuple[str, list[str]]:
@@ -4591,14 +4538,8 @@ class ActivityReducer:
                 return
             try:
                 for item in extract_image_render_items(blocks):
-                    art = item.artifact
                     self.add_image_block(
-                        art.data,
-                        art.mime_type,
-                        label=art.label,
-                        uri=art.uri,
-                        metadata=item.metadata,
-                        agent_name=agent_name,
+                        item.artifact, metadata=item.metadata, agent_name=agent_name
                     )
             except Exception:
                 logger.debug("Failed to extract images from hydrated blocks", exc_info=True)
@@ -4660,39 +4601,29 @@ class ActivityReducer:
                 )
                 return
 
-            for idx, attempt in enumerate(attempts):
-                # Channel timing and tools describe the outward response, not
-                # each retry. Do not manufacture latency for earlier attempts.
-                final = idx == len(attempts) - 1
-                timing = attempt.timing
-                elapsed = timing.duration_ms / 1000.0 if timing else (duration_s if final else 0.0)
-                ttft = (
-                    timing.ttft_ms / 1000.0
-                    if timing and timing.ttft_ms is not None
-                    else (ttft_s if final else None)
-                )
-                output = attempt.completion.total or 0
-                generation = elapsed - (ttft or 0.0)
-                if generation <= 0.02:
-                    generation = elapsed
-                price = price_turn_usage(attempt)
-                self.record_hop_metrics(
-                    agent_name=agent_name,
-                    provider=_enum_or_str(attempt.provider),
-                    model=attempt.model,
-                    duration_s=elapsed,
-                    ttft_s=ttft,
-                    output_tok_per_s=output / generation if output and generation > 0 else None,
-                    input_tokens=attempt.prompt.total or 0,
-                    cached_input_tokens=attempt.prompt.cache_read or 0,
-                    cache_write_tokens=attempt.prompt.cache_write or 0,
-                    output_tokens=output,
-                    reasoning_tokens=attempt.completion.reasoning or 0,
-                    cost_usd=price.cost_usd,
-                    cost_is_approx=price.is_approx,
-                    service_tier=attempt.service_tier,
-                    tool_calls_triggered=tool_names if final else None,
-                )
+            self.record_provider_attempts(
+                attempts,
+                agent_name=agent_name,
+                duration_s=duration_s,
+                ttft_s=ttft_s,
+                tool_names=tool_names,
+            )
+
+        # Hydration replays main hops, not worker ledgers. Match only the
+        # terminal assistant message, never a position that compaction can shift.
+        session = getattr(self._session_manager, "current_session", None)
+        snapshot = getattr(session, "snapshot", None)
+        costs = (
+            snapshot.turn_costs_for_history(agent_name, messages)
+            if isinstance(snapshot, SessionSnapshot)
+            else {}
+        )
+        last_costs = None
+
+        def _seal(*, cancelled: bool = False) -> None:
+            nonlocal last_costs
+            self.end_turn(cancelled=cancelled, restored_costs=last_costs)
+            last_costs = None
 
         for msg_idx, msg in enumerate(messages):
             channels = getattr(msg, "channels", None)
@@ -4704,7 +4635,7 @@ class ActivityReducer:
                     self.record_mcp_wake_delivery(msg)
                 else:
                     if self.store.active_turn is not None:
-                        self.end_turn()
+                        _seal()
                     self.begin_wake_turn(msg, agent_name=agent_name)
                 _record_blocks_images(msg.content)
                 continue
@@ -4781,7 +4712,7 @@ class ActivityReducer:
                                 mid_turn_continuation = True
                             break
                     if self.store.active_turn is not None and not mid_turn_continuation:
-                        self.end_turn()
+                        _seal()
                     comp_meta: dict[str, Any] = {}
                     for raw_c in _extract_text_blocks(channels.get(FAST_AGENT_COMPACTION_CHANNEL)):
                         try:
@@ -4839,7 +4770,7 @@ class ActivityReducer:
                         self.append_mid_turn_input(text)
                     else:
                         if self.store.active_turn is not None:
-                            self.end_turn()
+                            _seal()
                         self.begin_turn(text, agent_name=agent_name, attachments=attachments)
                     _record_blocks_images(getattr(msg, "content", None))
             elif role == "assistant":
@@ -4857,7 +4788,7 @@ class ActivityReducer:
                 _record_blocks_images(getattr(msg, "content", None))
 
                 if channels:
-                    self.record_web_tools(msg, agent_name=agent_name)
+                    self.record_provider_tools(msg, agent_name=agent_name)
                 prose_item: AssistantProseItem | None = None
                 if text.strip():
                     prose_item = self.finalize_prose(text, agent_name=agent_name)
@@ -4896,15 +4827,30 @@ class ActivityReducer:
                         targs = getattr(params, "arguments", None) or {}
                         if raw_tname:
                             triggered_tools.append(raw_tname)
-                        if raw_tname == "exec_sandbox":
-                            # A new historical request is never a streaming update to an
-                            # earlier cell, even if the provider reused its call ID.
+                        # The paired result carries the display policy that was
+                        # in force for this call, independent of today's model.
+                        meta = None
+                        if is_sandbox_call(raw_tname) and msg_idx + 1 < len(messages):
+                            result_msg = messages[msg_idx + 1]
+                            if isinstance(result_msg, PromptMessageExtended):
+                                payload = last_json_channel_object(
+                                    result_msg, FAST_AGENT_TOOL_METADATA
+                                )
+                                value = (payload or {}).get(str(tid))
+                                if isinstance(value, dict):
+                                    meta = value
+                        if is_sandbox_call(raw_tname, meta):
+                            # A historical request is never a streaming update,
+                            # even if the provider reused a call ID.
                             self._sandbox_by_tool_use_id.pop(str(tid), None)
+                            display = sandbox_display(
+                                targs if isinstance(targs, dict) else None,
+                                meta,
+                            )
                             self.start_sandbox_cell(
                                 str(tid),
-                                extract_sandbox_code_arg(
-                                    targs if isinstance(targs, dict) else None
-                                ),
+                                display.code,
+                                literal_rows=display.rows,
                                 agent_name=agent_name,
                             )
                         elif raw_tname:
@@ -4925,6 +4871,8 @@ class ActivityReducer:
                             )
 
                 _restore_hop_metrics(msg, triggered_tools)
+                if costs:
+                    last_costs = costs.get(msg_idx)
 
         try:
             from fast_agent.ui.prompt.status_bar.alert_flags import (
@@ -4945,7 +4893,7 @@ class ActivityReducer:
                 )
                 for it in self.store.active_turn.items
             )
-            self.end_turn(cancelled=has_unanswered_tool)
+            _seal(cancelled=has_unanswered_tool)
 
     def record_typed_tool_search_hits(self, search: ToolSearchSummary, result_text: str) -> None:
         # Diagnostics echo the query or server, which may itself contain signature lines.

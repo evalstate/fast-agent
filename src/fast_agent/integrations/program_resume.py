@@ -275,13 +275,22 @@ def program_resume_configured() -> bool:
     return _captured_token is not None and _command_builder is not None
 
 
-def report_program_resume_session(session_id: str | None) -> None:
+def report_program_resume_session(
+    session_id: str | None,
+    *,
+    session_instance: str | None = None,
+) -> None:
     """Update the OSC 7577 record for ``session_id`` (or clear when ``None``)."""
     try:
         if _reporter is None or _command_builder is None:
             return
-        command = _command_builder(session_id)
-        _reporter.report(command)
+        # A reboot can outlive the original journal, even when its ID is reused.
+        address = (
+            f"journal-v9/{session_instance}/{session_id}"
+            if session_instance and session_id
+            else None
+        )
+        _reporter.report(_command_builder(address))
     except Exception:
         pass
 

@@ -45,4 +45,3 @@
 | `shell_execution.managed_process_poll_history_folding` | `SHELL_EXECUTION__MANAGED_PROCESS_POLL_HISTORY_FOLDING` | `Literal['auto', 'on', 'off']` | `auto` | Fold repetitive quiet managed-process polling. |
 | `tui.live_mode` | `TUI__LIVE_MODE` | `LiveUIMode` | `fullscreen` | Starting Live view for interactive sessions: alternate screen or native scrollback. |
 | `tui.detail` | `TUI__DETAIL` | `LiveDetailLevel` | `clean` | Default Live View Mode: clean, compact, standard, detailed. |
-| `tui.completion_menu_reserved_lines` | `TUI__COMPLETION_MENU_RESERVED_LINES` | `int` | `6` | Prompt-toolkit lines reserved below the input for completion menus. |

@@ -17,11 +17,6 @@ from fast_agent.cli.commands import batch as batch_command
 from fast_agent.cli.commands import check_config as check_command
 from fast_agent.cli.commands import go as go_command
 from fast_agent.cli.commands import serve as serve_command
-from fast_agent.cli.constants import (
-    GO_SPECIFIC_OPTIONS,
-    LONG_OPTIONS_WITH_VALUES,
-    MODEL_PICKER_SENTINEL,
-)
 from fast_agent.cli.runtime.program_resume import _replay_args
 from fast_agent.core.fastagent import FastAgent
 from fast_agent.llm.llamacpp_discovery import (
@@ -51,30 +46,6 @@ def _mock_httpx_transport(routes: dict[str, tuple[int, Any]]) -> httpx.MockTrans
     return httpx.MockTransport(_handler)
 
 
-def test_root_cli_routes_model_profile_to_go(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert "--model-profile" in GO_SPECIFIC_OPTIONS
-    assert "--model-profile" in LONG_OPTIONS_WITH_VALUES
-
-    captured_argv: list[str] = []
-
-    def fake_app() -> None:
-        captured_argv.extend(sys.argv)
-
-    monkeypatch.setattr(cli_main, "app", fake_app)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["fast-agent", "--model", "generic./tmp/ckpt", "--model-profile", PROFILE_ID],
-    )
-
-    cli_main.main()
-
-    assert captured_argv[1] == "go"
-    assert "--model" in captured_argv
-    assert "--model-profile" in captured_argv
-    assert PROFILE_ID in captured_argv
-
-
 @pytest.mark.parametrize(
     ("raw_model", "expected_model"),
     [
@@ -93,8 +64,8 @@ def test_go_folds_model_profile_into_model_spec(
     monkeypatch.setattr(go_command, "_resolve_request_update_notice", lambda **_kw: None)
 
     result = CliRunner().invoke(
-        go_command.app,
-        ["--model", raw_model, "--model-profile", PROFILE_ID, "--no-home"],
+        cli_main.app,
+        ["--model-profile", PROFILE_ID, "--model", raw_model, "--no-home"],
     )
 
     assert result.exit_code == 0, result.output
@@ -186,6 +157,9 @@ def _patch_local_llamacpp_discovery(
     models = (listing,)
     if with_multiple_tty_models:
         models = (listing, replace(listing, model_id="other.gguf"))
+        monkeypatch.setattr(
+            "fast_agent.ui.terminal_streams.supports_interactive_live", lambda: True
+        )
     catalog = LlamaCppDiscoveryCatalog(
         endpoints=endpoints,
         models=models,
@@ -207,9 +181,6 @@ def _patch_local_llamacpp_discovery(
     )
 
     async def _fake_discover(*, url: str | None = None):
-        if with_multiple_tty_models:
-            monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-            monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
         return catalog
 
     async def _fake_interrogate(*, catalog, model_id: str, autoload=None):
@@ -246,6 +217,7 @@ def test_local_one_shot_does_not_open_model_picker_on_tty(
     assert result.exit_code == 0, result.output
     assert len(captured) == 1
     assert not captured[0].is_repl
+    assert captured[0].model == "llamacpp-my-local-lora-gguf"
     assert result.stdout == ""
     assert result.stderr == ""
 
@@ -352,7 +324,7 @@ def test_go_local_forwards_query_params_and_folds_model_profile(
             "multiple models",
         ),
         (
-            ["--model", MODEL_PICKER_SENTINEL, "--model-profile", PROFILE_ID],
+            ["--model", "--model-profile", PROFILE_ID],
             "--model without a value",
         ),
         (
@@ -463,8 +435,9 @@ def test_batch_run_folds_model_profile_even_with_batch_resume(
     )
 
     result = CliRunner().invoke(
-        batch_command.app,
+        cli_main.app,
         [
+            "batch",
             "run",
             "--input",
             str(input_file),

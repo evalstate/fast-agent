@@ -68,7 +68,7 @@ fast-agent go --model zai.glm-5.3-flash --message "Describe the attached image."
 ```
 
 The `zaiglm` alias selects native GLM-5.3; use `zaiglm52` for native GLM-5.2.
-The `glm` and `glm54` aliases select [GLM-5.4 through Hugging Face](huggingface.md#glm-54).
+The `glm` and `glm54` aliases select [GLM-5.4 through Hugging Face](../huggingface-models.md#choosing-between-similar-names).
 `glm53` and `glm53flash` select GLM-5.3 and its Flash variant through HF.
 `glm52` retains its HF GLM-5.2 route. The native provider default (a bare `zai`
 model) is GLM-5.3.

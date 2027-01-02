@@ -39,7 +39,9 @@ ID to pick a particular run. If the session has several agent histories,
 add `--agent NAME` to select one.
 
 Export reads [saved session history](../ref/config_file.md#session-history).
-A run started with `--no-home` leaves no session to export.
+For a [v9 session](sessions.md) this means one agent's selected branch, not
+every attempt or alternative. For an older session, [migrate it first](sessions.md#resume-or-import-an-older-session). A run started with `--no-home`
+leaves no session to export.
 
 ## Export ATIF v1.8
 
@@ -50,7 +52,8 @@ For Harbor and other readers of the Agent Trajectory Interchange Format
 fast-agent export latest --format atif --output run.json
 ```
 
-`--format atif` writes **v1.8**, including recorded subagents. With
+`--format atif` writes **v1.8**. A saved session export does not pull in child files by call ID:
+the same ID may have been used on another branch. With
 [PTC (Code Mode)](ptc.md), the export can include the Python program and
 [the calls it made](../ref/export_command.md#ptc-tool-call-metadata-in-atif)
 without every intermediate result.
@@ -59,6 +62,9 @@ without every intermediate result.
 
 Start a new recording with a fresh filename. `--atif2` captures events as
 they occur; exporting a saved session cannot reconstruct the journal.
+**By default this disables session saving** for that run. Add
+`--atif2-with-session` if you also want to resume or rewind, including when
+starting a recording with `--resume`.
 
 ```bash
 fast-agent go --atif2 run.atif.jsonl

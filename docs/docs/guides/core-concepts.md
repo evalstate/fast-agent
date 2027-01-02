@@ -48,7 +48,7 @@ resolve under the selected workspace; use an absolute path for a separate home.
 ├── card-packs/              # installed packs and provenance metadata
 ├── plugins/                 # command plugins and hook support files
 ├── skills/                  # Agent Skills available through {{agentSkills}}
-├── sessions/                # persisted chat/session history
+├── sessions-v9/             # persisted chat/session history
 ├── model-overlays/          # optional local model definitions
 └── auths.md                 # home-scoped permission/auth history
 ```
@@ -60,7 +60,7 @@ The defaults are deliberately useful:
   directory if no home config is present.
 - AgentCards in `<home>/agent-cards/` are loaded as runnable agents.
 - ToolCards in `<home>/tool-cards/` are loaded and attached as tools.
-- Sessions are saved in `<home>/sessions/` so you can resume work later.
+- Sessions are saved in `<home>/sessions-v9/` so you can resume work later.
 - Skills are discovered from the active fast-agent home's `skills/` directory
   (normally `.fast-agent/skills`), plus `.agents/skills` and `.claude/skills`.
 
@@ -566,7 +566,7 @@ model_references_recommended:
   - $system.fast
 plugins:
   recommended:
-    - agent-finder
+    - edit-assistant
 ```
 
 A registry is a marketplace file that points at packs:

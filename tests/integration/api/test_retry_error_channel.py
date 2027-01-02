@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx2
 import pytest
-from openai import APIError
+from openai import APIError, BadRequestError
 
 from fast_agent.constants import FAST_AGENT_ERROR_CHANNEL, FAST_AGENT_RETRY
 from fast_agent.core.exceptions import ProviderKeyError
@@ -95,6 +95,34 @@ async def test_fatal_error_preserves_partial_stream_without_rollback() -> None:
     assert [(chunk.event, chunk.text) for chunk in stream_events] == [
         ("delta", "useful partial"),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected_events"),
+    [
+        ("context_length_exceeded", ["delta", "rollback"]),
+        ("invalid_request_error", ["delta"]),
+    ],
+)
+async def test_only_context_overflow_rolls_back_a_fatal_bad_request(
+    code: str, expected_events: list[str]
+) -> None:
+    llm = FailingOpenAILLM(context=SimpleNamespace(executor=None, config=None))
+    stream_events: list[StreamChunk] = []
+    llm.add_stream_listener(stream_events.append)
+    request = httpx2.Request("POST", "https://example.com")
+
+    async def fail_after_streaming() -> None:
+        llm._notify_stream_listeners(StreamChunk(text="partial"))
+        raise BadRequestError(
+            "Bad request", response=httpx2.Response(400, request=request), body={"code": code}
+        )
+
+    with pytest.raises(BadRequestError):
+        await llm._execute_with_retry(fail_after_streaming)
+
+    assert [chunk.event for chunk in stream_events] == expected_events
 
 
 @pytest.mark.asyncio

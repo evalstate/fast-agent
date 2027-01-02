@@ -6,64 +6,20 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from prompt_toolkit.document import Document
-from prompt_toolkit.keys import Keys
 
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.command_actions import (
-    MarkdownTextStyle,
-    PluginCommandActionResult,
     PluginCommandActionSpec,
 )
-from fast_agent.ui.interactive.command_dispatch import _plugin_action_outcome
-from fast_agent.ui.prompt.completer import AgentCompleter
-from fast_agent.ui.prompt.keybindings import create_keybindings
+from fast_agent.ui.prompt.completer import CompletionEngine
 from fast_agent.utils.async_utils import run_in_thread
 
 if TYPE_CHECKING:
     from fast_agent.core.agent_app import AgentApp
 
 
-def test_plugin_markdown_styles_propagate_to_command_message() -> None:
-    styles = (MarkdownTextStyle(text="40%", style="red"),)
-
-    outcome = _plugin_action_outcome(
-        PluginCommandActionResult(
-            markdown="| Cached |\n| ---: |\n| 400,000 (40%) |",
-            markdown_styles=styles,
-        )
-    )
-
-    assert len(outcome.messages) == 1
-    assert outcome.messages[0].markdown_styles == styles
-
-
-def test_plugin_command_keybinding_is_registered() -> None:
-    kb = create_keybindings(
-        agent_provider=cast(
-            "AgentApp",
-            _Provider(
-                AgentConfig(
-                    name="dev",
-                    commands={
-                        "draft-next": PluginCommandActionSpec(
-                            name="draft-next",
-                            description="Draft next",
-                            handler="commands.py:draft_next",
-                            key="c-x d",
-                        )
-                    },
-                )
-            ),
-        ),
-        agent_name="dev",
-    )
-
-    assert (Keys.ControlX, "d") in {binding.keys for binding in kb.bindings}
-
-
 def test_plugin_commands_are_added_to_tui_completion() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"],
         current_agent="dev",
         agent_provider=cast(
@@ -92,7 +48,7 @@ def test_plugin_commands_are_added_to_tui_completion() -> None:
 
 
 def test_agent_plugin_command_overrides_global_completion() -> None:
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"],
         current_agent="dev",
         agent_provider=cast(
@@ -130,7 +86,7 @@ def test_plugin_argument_completion_resolves_agent_relative_completer(tmp_path) 
     )
     cwd = tmp_path / "cwd"
     cwd.mkdir()
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"],
         current_agent="dev",
         cwd=cwd,
@@ -153,7 +109,7 @@ def test_plugin_argument_completion_resolves_agent_relative_completer(tmp_path) 
         ),
     )
 
-    completions = list(completer.get_completions(Document("/review ", 8), None))
+    completions = list(completer.complete("/review "))
 
     assert [completion.text for completion in completions] == ["alpha"]
 
@@ -169,7 +125,7 @@ def test_plugin_argument_completion_caches_loaded_module_across_keystrokes(tmp_p
         f"    return ['alpha', 'beta']\n",
         encoding="utf-8",
     )
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"],
         current_agent="dev",
         agent_provider=cast(
@@ -189,8 +145,8 @@ def test_plugin_argument_completion_caches_loaded_module_across_keystrokes(tmp_p
         ),
     )
 
-    first = list(completer.get_completions(Document("/review ", 8), None))
-    second = list(completer.get_completions(Document("/review al", 10), None))
+    first = list(completer.complete("/review "))
+    second = list(completer.complete("/review al"))
 
     assert [c.text for c in first] == ["alpha", "beta"]
     assert [c.text for c in second] == ["alpha"]
@@ -207,7 +163,7 @@ async def test_plugin_argument_completion_runs_with_active_loop(tmp_path) -> Non
         "    return ['alpha']\n",
         encoding="utf-8",
     )
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"],
         current_agent="dev",
         agent_provider=cast(
@@ -228,7 +184,7 @@ async def test_plugin_argument_completion_runs_with_active_loop(tmp_path) -> Non
     )
 
     await asyncio.sleep(0)
-    completions = list(completer.get_completions(Document("/review ", 8), None))
+    completions = list(completer.complete("/review "))
 
     assert [completion.text for completion in completions] == ["alpha"]
 
@@ -236,7 +192,7 @@ async def test_plugin_argument_completion_runs_with_active_loop(tmp_path) -> Non
 @pytest.mark.asyncio
 async def test_plugin_argument_completion_timeout_does_not_wait_for_worker() -> None:
     release_worker = threading.Event()
-    completer = AgentCompleter(agents=["dev"])
+    completer = CompletionEngine(agents=["dev"])
     completer._completion_wait_timeout_seconds = 0.01
 
     async def slow_completion():
@@ -295,11 +251,11 @@ def test_session_completion_displays_active_browser_metadata(source: str) -> Non
         AgentConfig(name="dev", commands={"session": agent_spec} if source == "agent" else None),
         {"session": global_spec} if source != "native" else None,
     )
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"], current_agent="dev", agent_provider=cast("AgentApp", provider)
     )
 
-    [completion] = completer.get_completions(Document("/sess"), None)
+    [completion] = completer.complete("/sess")
     assert completion.text == "session"
     meta = completion.display_meta_text
     if source == "native":
@@ -324,12 +280,12 @@ def test_session_browser_extends_completion_without_replacing_native_actions(tmp
         "session", "Browse", "./browser.py:run", completer="./browser.py:complete"
     )
     provider = _Provider(AgentConfig(name="dev"), {"session": spec}, tmp_path)
-    completer = AgentCompleter(
+    completer = CompletionEngine(
         agents=["dev"], current_agent="dev", agent_provider=cast("AgentApp", provider)
     )
 
     def names(text: str) -> list[str]:
-        return [item.text for item in completer.get_completions(Document(text), None)]
+        return [item.text for item in completer.complete(text)]
 
     assert names("/sess") == ["session"]
     assert names("/session ").count("list") == 1
@@ -337,34 +293,3 @@ def test_session_browser_extends_completion_without_replacing_native_actions(tmp
     assert names("/session dirs ") == ["--browse"]
     assert "latest" in names("/session export ")
     assert names("/session title ") == []
-
-
-def test_session_browser_only_receives_search_and_browse_requests() -> None:
-    from fast_agent.ui.interactive.command_dispatch import _plugin_command_request
-    from fast_agent.ui.prompt.parser import parse_special_input
-
-    spec = PluginCommandActionSpec("session", "Browse", "./browser.py:run")
-    provider = _Provider(AgentConfig(name="dev"), {"session": spec})
-
-    def request(text: str):
-        payload = parse_special_input(text)
-        assert not isinstance(payload, str)
-        return _plugin_command_request(
-            payload, prompt_provider=cast("AgentApp", provider), agent="dev"
-        )
-
-    for arguments in ("", 'here "hello world"', "help", "-- delete all"):
-        result = request(f"/session {arguments}")
-        assert result and result.arguments == arguments
-    for text in (
-        "/sessions",
-        "/session list",
-        '/session "resume" 3',
-        "/session clear all",
-        "/session export --help",
-        '/session title "unterminated',
-    ):
-        assert request(text) is None
-
-    provider.plugin_commands = None
-    assert request("/session") is None

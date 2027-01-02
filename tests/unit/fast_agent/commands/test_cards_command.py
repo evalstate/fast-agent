@@ -11,7 +11,6 @@ from typer.testing import CliRunner
 
 import fast_agent.config as config_module
 from fast_agent.cli.commands import cards as cards_command
-from fast_agent.cli.main import LAZY_SUBCOMMANDS
 from fast_agent.config import get_settings, update_global_settings
 from tests.support.git_fixtures import (
     commit_all as _commit_all,
@@ -19,10 +18,6 @@ from tests.support.git_fixtures import (
 from tests.support.git_fixtures import (
     init_git_repo as _init_repo,
 )
-
-
-def test_cards_lazy_subcommand_registered() -> None:
-    assert LAZY_SUBCOMMANDS["cards"] == "fast_agent.cli.commands.cards:app"
 
 
 def test_cards_add_and_remove_via_cli(tmp_path: Path) -> None:

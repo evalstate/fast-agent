@@ -3,8 +3,14 @@ import json
 
 import httpx
 import pytest
+from mcp_types import TextContent
 
-from fast_agent.constants import FAST_AGENT_TIMING
+from fast_agent.constants import (
+    ANTHROPIC_ASSISTANT_RAW_CONTENT,
+    ANTHROPIC_SERVER_TOOLS_CHANNEL,
+    FAST_AGENT_TIMING,
+)
+from fast_agent.history.tool_activities import message_tool_counts
 from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.stream_types import StreamChunk
@@ -104,3 +110,31 @@ async def test_generate_records_request_timing_on_final_attempt_usage() -> None:
     assert timing.ttft_ms is not None and timing.time_to_response_ms is not None
     assert 0 < timing.ttft_ms < timing.time_to_response_ms <= timing.duration_ms
     assert _timing_channel_payload(response)["duration_ms"] == timing.duration_ms
+
+
+@pytest.mark.asyncio
+async def test_usage_counts_local_and_hosted_calls_once_across_replay_channels() -> None:
+    class HostedCallLLM(UsageRecordingPassthroughLLM):
+        async def _apply_prompt_provider_specific(self, *args, **kwargs):
+            reply = await super()._apply_prompt_provider_specific(*args, **kwargs)
+            blocks = [
+                TextContent(type="text", text=json.dumps(block))
+                for block in [
+                    {"type": "server_tool_use", "name": "web_search", "id": "a"},
+                    {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "a",
+                        "content": {"type": "web_search_tool_result_error"},
+                    },
+                ]
+            ]
+            reply.channels = {
+                ANTHROPIC_SERVER_TOOLS_CHANNEL: blocks,
+                ANTHROPIC_ASSISTANT_RAW_CONTENT: blocks,
+            }
+            return reply
+
+    llm = HostedCallLLM()
+    reply = await llm.generate([Prompt.user("***CALL_TOOL web_search {}")])
+    assert message_tool_counts(reply) == (2, 1)
+    assert llm.usage_accumulator.turns[-1].tool_calls == 2

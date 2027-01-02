@@ -56,17 +56,17 @@ DOCS_DIR = ROOT / "docs"
 SCREENSHOT_DIR = DOCS_DIR / "screenshots"
 
 
-def _run_docs_tool(*args: str) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["uv", "run", *args], cwd=DOCS_DIR, check=False)
+def _run_zensical(*args: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["uv", "tool", "run", "zensical@0.1.8", *args], cwd=DOCS_DIR, check=False)
 
 
 def install() -> int:
     """Install/sync documentation dependencies using uv."""
     print("Syncing development dependencies...")
     result = subprocess.run(["uv", "sync", "--group", "dev"], cwd=ROOT, check=False)
-    if result.returncode == 0:
-        print("Docs dependencies synced successfully.")
-    return result.returncode
+    if result.returncode != 0:
+        return result.returncode
+    return _run_zensical("--version").returncode
 
 
 def generate() -> int:
@@ -184,7 +184,7 @@ def serve() -> int:
     """Run Zensical development server."""
     print(f"Starting Zensical server from {DOCS_DIR}...")
     print("Site will be available at http://127.0.0.1:8000")
-    result = _run_docs_tool("zensical", "serve")
+    result = _run_zensical("serve")
     return result.returncode
 
 
@@ -194,7 +194,7 @@ def build() -> int:
     result = check_social()
     if result != 0:
         return result
-    result = _run_docs_tool("zensical", "build", "--strict")
+    result = _run_zensical("build", "--strict")
     if result.returncode == 0:
         print(f"Built site in {DOCS_DIR / 'site'}")
     return result.returncode

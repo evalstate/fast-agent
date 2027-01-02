@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import closing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
@@ -14,7 +16,7 @@ from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.config import CompactionSettings, Settings
 from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
 from fast_agent.context import Context
-from fast_agent.history.atif_reconstruction import COMPACTION_BOUNDARY, reconstruct_history
+from fast_agent.core.queued_input import QueuedSteer, active_steering, queued_input_source
 from fast_agent.history.compaction import is_compaction_message
 from fast_agent.llm.compaction_support import (
     CompactAt,
@@ -170,6 +172,56 @@ def _make_agent(llm: _ReactiveFakeLLM, *, auto: bool = True, no_home: bool = Tru
 
 
 class TestReactiveCompactionEndToEnd:
+    @pytest.mark.asyncio
+    async def test_cancel_during_summary_keeps_applied_input_for_resume(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        llm = _ReactiveFakeLLM(responses=[])
+        agent = _make_agent(llm)
+        delegate = _make_agent(llm)
+        agent.load_message_history(
+            [
+                Prompt.user("old"),
+                Prompt.assistant("old answer"),
+                Prompt.user("recent"),
+                Prompt.assistant("recent answer"),
+            ]
+        )
+        queue = ["Do not deploy", "Still queued"]
+
+        async def reserve() -> QueuedSteer:
+            return QueuedSteer(queue[0], lambda: queue.pop(0), lambda: None)
+
+        async def generate(
+            messages: list[PromptMessageExtended], *args: Any, **kwargs: Any
+        ) -> PromptMessageExtended:
+            steering = active_steering(llm)
+            if messages[-1].first_text() == "Start":
+                assert steering is not None
+                item = await steering.reserve()
+                steering.messages.extend([Prompt.assistant("Working"), Prompt.user(item.text)])
+                item.delivered()
+                raise _openai_400("maximum context length is 65536 tokens")
+
+            # A client-side summary and a delegated agent use the same provider.
+            assert steering is None
+            if messages[-1].first_text() == "Delegate":
+                return Prompt.assistant("Done")
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(llm, "generate", generate)
+        with queued_input_source(agent, lambda: [], reserve_steer=reserve):
+            await delegate.generate("Delegate")
+            with pytest.raises(asyncio.CancelledError):
+                await agent.generate("Start")
+
+        assert [m.first_text() for m in agent.message_history][-3:] == [
+            "Start",
+            "Working",
+            "Do not deploy",
+        ]
+        assert queue == ["Still queued"]
+
     @pytest.mark.asyncio
     async def test_turn_start_overflow_compacts_once_retries_and_ratchets_window(self) -> None:
         overflow = _openai_400(
@@ -329,56 +381,51 @@ class TestReactiveCompactionEndToEnd:
         assert len(llm.calls) == 1
 
     @pytest.mark.asyncio
-    async def test_atif_reconstruction_preserves_reactive_overflow_trigger(
+    async def test_journal_checkpoint_preserves_reactive_overflow_trigger(
         self, tmp_path: Path
     ) -> None:
         from fast_agent.history.compaction import compact_conversation
+        from fast_agent.session.journal.catalog import Pinned
+        from fast_agent.session.journal.export import resolve_saved
         from fast_agent.session.session_manager import SessionManager
 
-        manager = SessionManager(cwd=tmp_path)
-        session = manager.create_session()
-
-        llm = _ReactiveFakeLLM(
-            responses=[Prompt.assistant("Summary for ATIF test.")],
-            context_window=65_536,
-            current_context_tokens=60_000,
-        )
-        settings = Settings(
-            compaction=CompactionSettings(auto=True, keep_turns=1),
-            session_history=True,
-        )
-        ctx = Context(config=settings)
-        agent = LlmAgent(AgentConfig(name="atif-agent"), context=ctx)
-        agent._llm = cast("Any", llm)
-        agent.load_message_history(
-            [
+        with closing(
+            SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+        ) as manager:
+            session = manager.create_session()
+            llm = _ReactiveFakeLLM(
+                responses=[Prompt.assistant("Summary for journal test.")],
+                context_window=65_536,
+                current_context_tokens=60_000,
+            )
+            settings = Settings(
+                compaction=CompactionSettings(auto=True, keep_turns=1),
+                session_history=True,
+            )
+            ctx = Context(config=settings, session_manager=manager)
+            agent = LlmAgent(AgentConfig(name="atif-agent"), context=ctx)
+            agent._llm = cast("Any", llm)
+            history = [
                 Prompt.user("turn 1"),
                 Prompt.assistant("reply 1"),
                 Prompt.user("turn 2"),
                 Prompt.assistant("reply 2"),
             ]
-        )
+            agent.load_message_history(history)
 
-        # Monkeypatch get_session_manager for archiving into tmp session dir
-        from unittest.mock import patch
-
-        with patch("fast_agent.session.get_session_manager", return_value=manager):
             await compact_conversation(
                 agent,
                 settings=CompactionSettings(keep_turns=1),
                 trigger="reactive_overflow",
             )
 
-        restored = reconstruct_history(agent.message_history, session.directory, agent.name)
-        boundaries = [m for m in restored if COMPACTION_BOUNDARY in (m.channels or {})]
-        assert len(boundaries) == 1
-        channels = boundaries[0].channels
-        assert channels is not None
-        blocks = channels[COMPACTION_BOUNDARY]
-        assert isinstance(blocks[0], TextContent)
-        payload = json.loads(blocks[0].text)
-        assert payload["trigger"] == "reactive_overflow"
-        assert FAST_AGENT_COMPACTION_CHANNEL not in (boundaries[0].channels or {})
+            pinned = Pinned(session.journal.snapshot, agent.name)
+            checkpoint = pinned.messages()[0]
+            assert checkpoint.channels is not None
+            [block] = checkpoint.channels[FAST_AGENT_COMPACTION_CHANNEL]
+            assert isinstance(block, TextContent)
+            assert json.loads(block.text)["trigger"] == "reactive_overflow"
+            assert resolve_saved(pinned).history == history
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stop_reason", (LlmStopReason.ERROR, LlmStopReason.CANCELLED))

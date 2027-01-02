@@ -8,38 +8,32 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import inspect
-import json
 import os
 import pathlib
 import re
 import secrets
 import shutil
-import string
+import sys
 import threading
-import time
-import weakref
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal
+from uuid import uuid4
 
-from filelock import FileLock, Timeout
+from filelock import Timeout
 
 from fast_agent.constants import DEFAULT_HOME_DIR
 from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.paths import resolve_home_paths
 from fast_agent.ptc.context_blocks import user_authored_text
-from fast_agent.session.atomic_io import (
-    atomic_stage_bytes,
-    atomic_write_bytes,
-    atomic_write_json,
-    checkpoint_file,
-)
-from fast_agent.session.history_agent import HistoryAgent
+from fast_agent.session.format import SessionVersion, session_root, session_version
+from fast_agent.session.journal import application, local, retention, wire
+from fast_agent.session.journal.messages import MessageChecks
+from fast_agent.session.journal.storage import Journal
 from fast_agent.session.locking import (
     SessionBusyError,
     SessionCheckpointBusyError,
@@ -53,17 +47,15 @@ from fast_agent.session.snapshot import (
     SessionChildLinkSnapshot,
     SessionExecutionSnapshot,
     SessionExecutionStatus,
+    SessionReasoningChoice,
     SessionSnapshot,
     SessionTerminalAttachmentSnapshot,
     StoredSession,
     capture_git_snapshot_for_cwd,
     capture_save_stage1,
     clone_session_snapshot_for_fork,
-    load_session_snapshot,
-    merge_save_stage3_snapshot,
     normalize_utc_datetime,
     seed_session_snapshot,
-    session_receipt_watermark,
     set_session_receipt_watermark,
 )
 from fast_agent.session.subagent_runs import (
@@ -75,6 +67,8 @@ from fast_agent.session.subagent_runs import (
 )
 from fast_agent.session.terminal_pointers import (
     HcTerminalPointer,
+    owner_digest,
+    owner_matches,
     remove_terminal_pointer,
     write_terminal_pointer,
 )
@@ -85,28 +79,23 @@ from fast_agent.utils.text import strip_to_none
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Mapping, Sequence
 
-    from fast_agent.interfaces import AgentProtocol
+    from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol
+    from fast_agent.llm.turn_summary import TurnCosts
     from fast_agent.ptc.store import SandboxStore
     from fast_agent.session.hydrator import SessionHydrationResult, SessionHydrationWarning
     from fast_agent.session.identity import SessionSaveIdentity
+    from fast_agent.session.journal.managed_turn import Managed
+    from fast_agent.session.journal.records import BranchSelected, Rewind
     from fast_agent.trace.propagation import TraceContext
     from fast_agent.types import PromptMessageExtended
 
 logger = get_logger(__name__)
 
 SESSION_ID_LENGTH = 6
-SESSION_ID_ALPHABET = string.ascii_letters + string.digits
-SESSION_TIMESTAMP_FORMAT = "%y%m%d%H%M"
 SESSION_ID_PATTERN = re.compile(
     rf"^(?:[A-Za-z0-9]{{{SESSION_ID_LENGTH}}}|\d{{10}}-[A-Za-z0-9]{{{SESSION_ID_LENGTH}}})$"
 )
-HISTORY_PREFIX = "history_"
-HISTORY_SUFFIX = ".json"
-HISTORY_PREVIOUS_SUFFIX = "_previous.json"
 LAST_USER_PROMPT_LIMIT = 200
-_COMMIT_LOCK_RETRY_DEADLINE_S = 1.0
-_COMMIT_LOCK_INITIAL_DELAY_S = 0.01
-_COMMIT_LOCK_MAX_DELAY_S = 0.1
 
 
 class HandleState(StrEnum):
@@ -165,10 +154,32 @@ def _session_home_override(
     return None
 
 
-def display_session_name(name: str) -> str:
-    """Return a display-friendly session name without timestamp prefixes."""
+_JOURNAL_ID = re.compile(wire.GENERATED_SESSION_PATTERN)
+_JOURNAL_SELECTOR = re.compile(
+    r"(?:j[0-9a-f]{6}(?:[0-9a-f]{2})?|[0-9a-f]{8,31})", re.IGNORECASE | re.ASCII
+)
+
+
+def journal_id_matches(name: str, prefix: str) -> bool:
+    """Match the random part of both dated IDs and older UUIDs."""
+    return bool(_JOURNAL_ID.fullmatch(name)) and name.rpartition("j")[2].startswith(prefix)
+
+
+def journal_selector_prefix(selector: str) -> str | None:
+    """Recognize ordinary CLI journal selectors, never plain numeric ordinals."""
+    if selector.isdigit() or not _JOURNAL_SELECTOR.fullmatch(selector):
+        return None
+    return selector.lower().removeprefix("j")
+
+
+def display_session_name(name: str, *, session_format: Literal[8, 9] = 9) -> str:
+    """Show generated IDs compactly, keeping numeric journal prefixes distinct from ordinals."""
+    if session_format == 9 and _JOURNAL_ID.fullmatch(name):
+        return f"j{name.rpartition('j')[2][:6]}"
     if SESSION_ID_PATTERN.match(name) and "-" in name:
-        return name.split("-", 1)[1]
+        label = name.split("-", 1)[1]
+        # A migrated numeric suffix could select an unrelated ordinal.
+        return name if label.isdigit() else label
     return name
 
 
@@ -177,27 +188,6 @@ def is_session_pinned(target: StoredSession | Session | SessionSnapshot) -> bool
     if isinstance(target, SessionSnapshot):
         return target.is_pinned
     return target.snapshot.is_pinned
-
-
-def _sanitize_component(name: str, limit: int = 100) -> str:
-    """Sanitize a name for filesystem safety."""
-    name = name.replace(" ", "_").replace("/", "_").replace("\\", "_")
-    name = "".join(c for c in name if c.isalnum() or c in "_-.")
-    return name[:limit] or "agent"
-
-
-def ptc_store_filename(agent_name: str) -> str:
-    """The session file holding the values an agent's PTC code kept with ``store()``."""
-    return f"ptc_store_{_sanitize_component(agent_name)}.json"
-
-
-def _extract_history_agent(filename: str) -> str:
-    """Extract agent name from a history filename."""
-    if filename.startswith(HISTORY_PREFIX) and filename.endswith(HISTORY_SUFFIX):
-        agent_name = filename[len(HISTORY_PREFIX) : -len(HISTORY_SUFFIX)]
-        agent_name = agent_name.removesuffix("_previous")
-        return agent_name or "agent"
-    return pathlib.Path(filename).stem
 
 
 def _normalize_explicit_session_id(session_id: str | None) -> str | None:
@@ -212,36 +202,6 @@ def _normalize_explicit_session_id(session_id: str | None) -> str | None:
     if requested_id in {".", ".."} or requested_id.startswith("."):
         return None
     return requested_id
-
-
-def _resolve_contained_session_file(
-    root_dir: pathlib.Path,
-    rel_path: str,
-    *,
-    must_exist: bool,
-) -> pathlib.Path:
-    """Resolve a relative session file path strictly contained inside root_dir without symlinks."""
-    if not rel_path or "\x00" in rel_path or "\\" in rel_path:
-        raise ValueError(f"Invalid session file path: {rel_path!r}")
-    rel = pathlib.Path(rel_path)
-    if rel.is_absolute() or rel_path.startswith("/"):
-        raise ValueError(f"Session file path must be relative: {rel_path!r}")
-    if not rel.parts or any(part in {"", ".", ".."} for part in rel.parts):
-        raise ValueError(f"Session file path must not traverse directories: {rel_path!r}")
-
-    root_resolved = root_dir.resolve()
-    current = root_dir
-    for part in rel.parts:
-        current = current / part
-        if current.is_symlink():
-            raise ValueError(f"Session file path must not traverse symlinks: {rel_path!r}")
-
-    resolved = current.resolve()
-    if resolved == root_resolved or not resolved.is_relative_to(root_resolved):
-        raise ValueError(f"Session file path escapes session directory: {rel_path!r}")
-    if must_exist and not resolved.is_file():
-        raise ValueError(f"Session file does not exist: {rel_path!r}")
-    return resolved
 
 
 def _first_user_preview(messages: list["PromptMessageExtended"], limit: int = 240) -> str | None:
@@ -330,29 +290,11 @@ def apply_session_window(
 
 def summarize_session_histories(session: StoredSession | Session) -> dict[str, int]:
     """Summarize available histories for a session by agent name."""
-    history_files = list(session.snapshot.history_files)
-    if not history_files:
-        history_files = [path.name for path in session.directory.glob("history_*.json")]
+    from fast_agent.session.journal.catalog import Pinned
 
-    summary: dict[str, int] = {}
-    for filename in history_files:
-        if filename.endswith(HISTORY_PREVIOUS_SUFFIX):
-            continue
-        path = session.directory / filename
-        if not path.exists():
-            continue
-
-        agent_name = _extract_history_agent(filename)
-        try:
-            from fast_agent.mcp.prompt_serialization import load_messages
-
-            summary[agent_name] = len(load_messages(str(path)))
-        except Exception as exc:
-            logger.warning(
-                "Failed to summarize session history",
-                data={"session": session.session_id, "file": filename, "error": str(exc)},
-            )
-    return summary
+    with retention.reading(session.directory):
+        snapshot = application.read_snapshot(session.directory)
+        return {name: len(Pinned(snapshot, name).messages()) for name in snapshot.view.agents}
 
 
 @dataclass(frozen=True)
@@ -388,19 +330,20 @@ class SessionPruneResult:
     busy: tuple[SessionDeleteResult, ...] = ()
 
 
-def _is_directory_user_visible(session_dir: pathlib.Path) -> bool:
+def _is_directory_user_visible(
+    session_dir: pathlib.Path, *, listed_snapshot: SessionSnapshot | None = None
+) -> bool:
     """Evaluate whether a session directory contains user-visible content on disk."""
     if not session_dir.is_dir():
         return False
-    metadata_file = session_dir / "session.json"
-    if metadata_file.is_file():
+    snapshot = listed_snapshot
+    if snapshot is None and (session_dir / "session.json").is_file():
         try:
-            with metadata_file.open(encoding="utf-8") as handle:
-                snapshot = load_session_snapshot(json.load(handle))
+            snapshot = application.read_profile(session_dir)
         except Exception:
             return True
-        if not snapshot.is_empty:
-            return True
+    if snapshot is not None and not snapshot.is_empty:
+        return True
     trajectory_dir = session_dir / TRAJECTORIES_DIR
     if trajectory_dir.is_dir() and any(trajectory_dir.iterdir()):
         return True
@@ -413,65 +356,6 @@ def _is_directory_user_visible(session_dir: pathlib.Path) -> bool:
         if entry.is_file():
             return True
     return False
-
-
-def latest_history_path_for_session(
-    directory: pathlib.Path,
-    snapshot: SessionSnapshot | None,
-    agent_name: str | None = None,
-) -> pathlib.Path | None:
-    """Return the latest persisted history path for ``agent_name`` or the active agent."""
-    agents = snapshot.continuation.agents if snapshot is not None else {}
-    if agent_name is not None:
-        agent_snap = agents.get(agent_name)
-        if agent_snap is not None and agent_snap.history_file:
-            candidate = directory / agent_snap.history_file
-            if candidate.is_file():
-                return candidate
-        direct = directory / f"{HISTORY_PREFIX}{_sanitize_component(agent_name)}{HISTORY_SUFFIX}"
-        return direct if direct.is_file() else None
-
-    active = snapshot.continuation.active_agent if snapshot is not None else None
-    if active is not None:
-        agent_snap = agents.get(active)
-        if agent_snap is not None and agent_snap.history_file:
-            candidate = directory / agent_snap.history_file
-            if candidate.is_file():
-                return candidate
-
-    candidates = [
-        path
-        for path in directory.glob(f"{HISTORY_PREFIX}*{HISTORY_SUFFIX}")
-        if not path.name.endswith(HISTORY_PREVIOUS_SUFFIX) and path.is_file()
-    ]
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return candidates[0]
-
-
-async def _run_cancellable_thread[T](
-    cancel_event: threading.Event,
-    fn: Callable[..., T],
-    *args: Any,
-    on_cancel_result: Callable[[T], None] | None = None,
-    **kwargs: Any,
-) -> T:
-    """Run ``fn`` in a worker thread, owning its executor future until the thread exits on cancellation."""
-    loop = asyncio.get_running_loop()
-    exec_fut = loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
-    try:
-        return await asyncio.shield(exec_fut)
-    except BaseException:
-        cancel_event.set()
-        while not exec_fut.done():
-            with contextlib.suppress(BaseException):
-                await asyncio.shield(exec_fut)
-        if on_cancel_result is not None and not exec_fut.cancelled():
-            with contextlib.suppress(BaseException):
-                result = exec_fut.result()
-                on_cancel_result(result)
-        raise
 
 
 def _cancel_future(fut: asyncio.Future[None]) -> None:
@@ -501,7 +385,6 @@ class _SaveGate:
         self._idle_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = []
         self._on_idle_callback: Callable[[], None] | None = None
         self.cancel_event = threading.Event()
-        self._active_save_cancel: threading.Event | None = None
 
     @property
     def state(self) -> HandleState:
@@ -528,12 +411,6 @@ class _SaveGate:
                 and not self.cancel_event.is_set()
                 and not self._deleting
             )
-
-    def set_active_save_cancel(self, event: threading.Event | None) -> None:
-        with self._lock:
-            self._active_save_cancel = event
-            if event is not None and self.cancel_event.is_set():
-                event.set()
 
     def _notify_idle_waiters_locked(self) -> None:
         if not self._idle_waiters:
@@ -717,8 +594,6 @@ class _SaveGate:
             if self._state is not HandleState.CLOSED:
                 self._state = HandleState.ABORTED
             self.cancel_event.set()
-            if self._active_save_cancel is not None:
-                self._active_save_cancel.set()
             self._cancel_waiters_locked()
             self._on_idle_callback = None
 
@@ -741,8 +616,6 @@ class _SaveGate:
                 return True
             self._state = HandleState.ABORTED
             self.cancel_event.set()
-            if self._active_save_cancel is not None:
-                self._active_save_cancel.set()
             self._cancel_waiters_locked()
             if self._deleting:
                 return False
@@ -758,8 +631,6 @@ class _SaveGate:
             self._state = HandleState.CLOSED
             self._deleting = False
             self.cancel_event.set()
-            if self._active_save_cancel is not None:
-                self._active_save_cancel.set()
             self._cancel_waiters_locked()
             self._on_idle_callback = None
             self._notify_idle_waiters_locked()
@@ -775,7 +646,15 @@ class Session:
         *,
         manager: SessionManager,
         lease: SessionOwnerLease,
+        journal: Journal,
     ) -> None:
+        self.journal = journal
+        self._journal_turns: set[str] = set()
+        self._journal_moving = False
+        self._journal_usage_seed: dict[str, tuple[object, int]] = {}
+        self._message_checks = MessageChecks()
+        # A failed seal can only be retried with the exact, trusted live capture.
+        self._journal_unsealed: dict[str, tuple[str, str]] = {}
         self._snapshot: SessionSnapshot = snapshot
         self.directory: pathlib.Path = directory.resolve()
         self._manager: SessionManager = manager
@@ -788,7 +667,7 @@ class Session:
         self._close_error: BaseException | None = None
         self._deleted: bool = False
         self._last_save_prompt: str | None = snapshot.metadata.last_user_prompt
-        self._saved_ptc_stores: dict[str, tuple[weakref.ref[SandboxStore], int]] = {}
+        self._reasoning_choices: dict[str, SessionReasoningChoice] = {}
 
     def enter_auxiliary_write(self) -> None:
         """Admit a non-history write/child op while the handle is OPEN (INV-2, INV-3)."""
@@ -815,9 +694,6 @@ class Session:
     def manager(self) -> SessionManager:
         return self._manager
 
-    def _staging_dir(self) -> pathlib.Path:
-        return self._manager.base_dir / ".staging"
-
     def _default_save_identity(self) -> "SessionSaveIdentity":
         from fast_agent.session.identity import SessionSaveIdentity
 
@@ -834,24 +710,7 @@ class Session:
         )
 
     def _read_disk_snapshot(self) -> SessionSnapshot:
-        metadata_file = self.directory / "session.json"
-        with metadata_file.open(encoding="utf-8") as handle:
-            return load_session_snapshot(json.load(handle))
-
-    async def _acquire_checkpoint_lock_async(self) -> FileLock:
-        deadline = time.monotonic() + _COMMIT_LOCK_RETRY_DEADLINE_S
-        delay = _COMMIT_LOCK_INITIAL_DELAY_S
-        lock = self._manager._locks.auxiliary(self.directory, "checkpoint", timeout=0)
-        while True:
-            try:
-                lock.acquire()
-                return lock
-            except Timeout as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not self._gate.can_commit():
-                    raise SessionCheckpointBusyError(self.session_id) from exc
-                await asyncio.sleep(min(delay, remaining))
-                delay = min(delay * 2, _COMMIT_LOCK_MAX_DELAY_S)
+        return application.profile(self.journal.snapshot)
 
     async def save_history(
         self,
@@ -862,49 +721,29 @@ class Session:
         identity: "SessionSaveIdentity | None" = None,
         resolved_prompts: Mapping[str, str] | None = None,
         checkpoint: bool = False,
+        _journal_base: Managed | None = None,
     ) -> str | None:
-        """Persist an agent's history and snapshot via the 4-stage pipeline (Machine B)."""
+        """Freeze and publish an agent's history and session profile in the journal."""
         if self.state is not HandleState.OPEN:
             return None
+        if filename is not None:
+            raise ValueError("use history export for a named file outside a journal")
 
-        # --- Stage 1 (CAPTURED): pure in-memory, 0 disk I/O, 0 git subprocesses ---
-        messages = [message.model_copy(deep=True) for message in agent.message_history]
+        from fast_agent.session.journal.managed import Save
+        from fast_agent.session.journal.runtime import fence
+
+        # Freeze canonical bytes before yielding. In-turn metadata saves only
+        # need the two text previews, never a second transcript.
+        messages = agent.message_history
         first_preview = _first_user_preview(messages)
         last_user_prompt = _last_user_prompt(messages)
 
-        rotate = filename is None
-        target_filename = (
-            f"{HISTORY_PREFIX}{_sanitize_component(agent.name)}{HISTORY_SUFFIX}"
-            if filename is None
-            else filename
-        )
-
-        export_agent = HistoryAgent(
-            agent=agent,
-            message_history=messages,
-            # An explicit destination can point outside the session directory.
-            include_session_transcript=pathlib.Path(target_filename).name == target_filename,
-        )
-
-        ptc_agent_name = agent.name
-        ptc_fname = ptc_store_filename(ptc_agent_name)
         ptc_store: SandboxStore | None = (
             agent.ptc_store if isinstance(agent, PtcStoreProvider) else None
         )
-        ptc_state: str | None = None
-        ptc_unlink = False
-        ptc_revision: int | None = None
-        if ptc_store is not None:
-            saved_entry = self._saved_ptc_stores.get(ptc_agent_name)
-            rev = ptc_store.revision
-            if saved_entry is None or saved_entry[0]() is not ptc_store or saved_entry[1] != rev:
-                ptc_revision = rev
-                if len(ptc_store) == 0:
-                    ptc_unlink = True
-                else:
-                    ptc_state = ptc_store.to_state()
 
         effective_identity = identity or self._default_save_identity()
+        previous_choice = self._reasoning_choices.get(agent.name)
         stage1 = capture_save_stage1(
             session=self,
             active_agent=agent,
@@ -914,142 +753,67 @@ class Session:
             refresh_git=not checkpoint,
         )
 
+        # An explicit choice of the catalog default must still override provider config.
+        if (
+            previous_choice is not None
+            and agent.llm is not None
+            and agent.llm.reasoning_effort == previous_choice.setting
+        ):
+            previous_choice.apply(stage1.saved_agent_snapshot)
+
+        journal_save = Save.freeze(
+            self,
+            stage1,
+            messages,
+            ptc_store,
+            usage=getattr(agent, "usage_accumulator", None),
+            baseline=_journal_base is not None,
+        )
+        if _journal_base is not None:
+            _journal_base.remember_history(journal_save.messages)
+
         # --- Acquire _SaveGate FIFO slot ---
         entered = await self._gate.enter_save()
         if not entered:
             return None
 
-        save_cancel = threading.Event()
-        self._gate.set_active_save_cancel(save_cancel)
-        staged_history: pathlib.Path | None = None
-        staged_ptc: pathlib.Path | None = None
         try:
-            # --- Stage 2 (STAGED): off OS lock ---
             if not self._gate.can_commit():
                 return None
 
-            staged_git = await _run_cancellable_thread(
-                save_cancel,
-                capture_git_snapshot_for_cwd,
-                stage1.git_capture_cwd,
-                refresh=stage1.refresh_git,
-            )
-            if not self._gate.can_commit():
-                return None
-
-            staging_dir = self._staging_dir()
-            staging_dir.mkdir(parents=True, exist_ok=True)
-            token = secrets.token_hex(8)
-            history_suffix = pathlib.Path(target_filename).suffix or HISTORY_SUFFIX
-            history_tmp = (
-                staging_dir
-                / f".{self.session_id}.{_sanitize_component(target_filename)}.tmp-{token}{history_suffix}"
-            )
-            staged_history = history_tmp
-
-            from fast_agent.history.history_exporter import HistoryExporter
-
-            export_save = HistoryExporter.save
-            save_params = inspect.signature(export_save).parameters
-            if "cancelled" in save_params or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in save_params.values()
-            ):
-                await export_save(
-                    cast("AgentProtocol", export_agent),
-                    str(history_tmp),
-                    compact=checkpoint,
-                    cancelled=save_cancel,
-                )
-            else:
-                await export_save(
-                    cast("AgentProtocol", export_agent),
-                    str(history_tmp),
-                    compact=checkpoint,
-                )
-            if not self._gate.can_commit():
-                return None
-
-            if ptc_state is not None:
-                staged_ptc = await _run_cancellable_thread(
-                    save_cancel,
-                    atomic_stage_bytes,
-                    staging_dir,
-                    f"{self.session_id}.{ptc_fname}",
-                    ptc_state.encode("utf-8"),
-                    cancelled=save_cancel,
-                    on_cancel_result=lambda path: (
-                        path.unlink(missing_ok=True) if isinstance(path, pathlib.Path) else None
-                    ),
-                )
-                if staged_ptc is None or not self._gate.can_commit():
-                    return None
-
-            # --- Stage 3 (COMMITTING): bounded retry on checkpoint.lock, then 0 awaits ---
-            checkpoint_lock = await self._acquire_checkpoint_lock_async()
-            try:
-                with self._commit_lock:
-                    if not self._gate.can_commit() or not self.directory.is_dir():
-                        return None
-
-                    existing_snapshot = self._read_disk_snapshot()
-                    target_path = self.directory / target_filename
-
-                    previous_path = (
-                        self.directory / f"{target_path.stem}{HISTORY_PREVIOUS_SUFFIX}"
-                        if rotate
-                        else None
+            staged_git = None
+            if stage1.refresh_git:
+                # Hold the FIFO slot and owner lease until off-thread work has
+                # unwound, even when the caller awaiting this save is cancelled.
+                staged_git = await fence(
+                    asyncio.to_thread(
+                        capture_git_snapshot_for_cwd,
+                        stage1.git_capture_cwd,
+                        refresh=True,
                     )
-                    ptc_path = self.directory / ptc_fname
-                    # Roll back successful replacements under both locks if any later
-                    # operation fails. session.json is the final publication point.
-                    with contextlib.ExitStack() as checkpoint_files:
-                        checkpoint_files.enter_context(
-                            checkpoint_file(target_path, history_tmp, previous=previous_path)
-                        )
-                        staged_history = None
-                        if ptc_unlink or staged_ptc is not None:
-                            checkpoint_files.enter_context(checkpoint_file(ptc_path, staged_ptc))
-                            staged_ptc = None
+                )
+            if not self._gate.can_commit():
+                return None
 
-                        actual_ptc_file = ptc_fname if ptc_path.is_file() else None
-                        committed_snapshot = merge_save_stage3_snapshot(
-                            existing_snapshot=existing_snapshot,
-                            stage1=stage1,
-                            staged_git=staged_git,
-                            committed_at=datetime.now(timezone.utc),
-                            history_filename=target_filename,
-                            ptc_store_file=actual_ptc_file,
-                            first_user_preview=first_preview,
-                            last_user_prompt=last_user_prompt,
-                            prev_handle_last_user_prompt=self._last_save_prompt,
-                            checkpoint=checkpoint,
-                            live_receipt_watermark=session_receipt_watermark(self),
-                        )
-                        atomic_write_json(
-                            self.directory / "session.json",
-                            committed_snapshot.model_dump(mode="json"),
-                            indent=2,
-                        )
-
-                    # --- Stage 4 (COMMITTED): advance memory caches ONLY after session.json replace ---
-                    self._snapshot = committed_snapshot
-                    self._last_save_prompt = committed_snapshot.metadata.last_user_prompt
-                    if ptc_store is not None and ptc_revision is not None:
-                        self._saved_ptc_stores[ptc_agent_name] = (
-                            weakref.ref(ptc_store),
-                            ptc_revision,
-                        )
-                    return str(target_path)
-            finally:
-                checkpoint_lock.release()
+            return await fence(
+                asyncio.to_thread(
+                    journal_save.commit,
+                    self,
+                    staged_git,
+                    first_preview,
+                    last_user_prompt,
+                    previous_choice,
+                    checkpoint=checkpoint,
+                )
+            )
         finally:
-            save_cancel.set()
-            self._gate.set_active_save_cancel(None)
-            if staged_history is not None:
-                staged_history.unlink(missing_ok=True)
-            if staged_ptc is not None:
-                staged_ptc.unlink(missing_ok=True)
             self._gate.exit_save()
+
+    async def navigate(self, agent: AgentProtocol, operation: Rewind | BranchSelected) -> None:
+        from fast_agent.session.journal.managed import navigate
+        from fast_agent.session.journal.runtime import fence
+
+        await fence(navigate(self, agent, operation))
 
     async def save_trajectory_record(self, record: TrajectoryRecord) -> pathlib.Path:
         """Persist a stateless trajectory record under ``<session>/trajectories``."""
@@ -1065,40 +829,46 @@ class Session:
         *,
         allow_draining: bool = False,
     ) -> SessionSnapshot:
-        """Atomically read-modify-write ``session.json`` under ``checkpoint.lock`` and commit fence."""
+        """Publish a journal profile update under the owned handle's commit fence."""
         allowed = {HandleState.OPEN, HandleState.DRAINING} if allow_draining else {HandleState.OPEN}
         if not self._gate.enter_aux_op(allow_draining=allow_draining):
             raise SessionClosedError(self.session_id)
         try:
-            with self._manager._locks.checkpoint(
-                self.directory,
-                timeout=_COMMIT_LOCK_RETRY_DEADLINE_S,
-                session_id=self.session_id,
-            ):
-                with self._commit_lock:
-                    if (
-                        self.state not in allowed
-                        or self._gate.is_deleting
-                        or not self.directory.is_dir()
-                    ):
-                        raise SessionClosedError(self.session_id)
-                    draft = self._read_disk_snapshot().model_copy(deep=True)
-                    fn(draft)
-                    validated = SessionSnapshot.model_validate(draft.model_dump(mode="python"))
-                    atomic_write_json(
-                        self.directory / "session.json",
-                        validated.model_dump(mode="json"),
-                        indent=2,
-                    )
-                    # Stage 4: advance memory cache only after atomic_write_json succeeds.
-                    self._snapshot = validated
-                    return validated
+            # The journal worker itself takes checkpoint.lock for publication.
+            with self._commit_lock:
+                if (
+                    self.state not in allowed
+                    or self._gate.is_deleting
+                    or not self.directory.is_dir()
+                ):
+                    raise SessionClosedError(self.session_id)
+                draft = self._read_disk_snapshot().model_copy(deep=True)
+                fn(draft)
+                validated = SessionSnapshot.model_validate(draft.model_dump(mode="python"))
+                application.publish(self.journal, validated)
+                # Advance the cache only after publication succeeds.
+                self._snapshot = validated
+                return validated
         finally:
             self._gate.exit_aux_op()
 
     def patch_snapshot(self, fn: Callable[[SessionSnapshot], None]) -> SessionSnapshot:
-        """Atomically read-modify-write ``session.json`` under ``checkpoint.lock``."""
+        """Atomically update the journal profile."""
         return self._patch_snapshot_internal(fn, allow_draining=False)
+
+    def remember_reasoning(self, agent_name: str, llm: FastAgentLLMProtocol) -> None:
+        """Persist a selection made between turns, without saving another history."""
+        setting = llm.reasoning_effort
+        if setting is None:
+            return
+        choice = SessionReasoningChoice(llm.provider.config_name, llm.model_name, setting)
+        self._reasoning_choices[agent_name] = choice
+        if agent_name not in self._snapshot.continuation.agents:
+            return  # The first history save will capture it.
+        try:
+            self.patch_snapshot(lambda snap: choice.apply(snap.continuation.agents.get(agent_name)))
+        except (SessionClosedError, SessionCheckpointBusyError, OSError) as exc:
+            logger.warning(f"Could not save reasoning selection for {agent_name}: {exc}")
 
     def set_title(self, title: str) -> None:
         """Set or clear the session title."""
@@ -1163,8 +933,13 @@ class Session:
 
         self.patch_snapshot(_patch)
 
-    def persist_receipt_watermark(self, watermark: Mapping[str, int]) -> None:
-        """Persist the receipt watermark and update the in-memory session attribute."""
+    def persist_receipt_watermark(
+        self,
+        watermark: Mapping[str, int],
+        *,
+        turn: tuple[str, PromptMessageExtended, TurnCosts] | None = None,
+    ) -> None:
+        """Commit any delegated receipt alongside its watermark in one snapshot patch."""
         cleaned = {
             str(child_id): count
             for child_id, count in watermark.items()
@@ -1174,25 +949,23 @@ class Session:
 
         def _patch(snap: SessionSnapshot) -> None:
             snap.analysis.receipt_watermark = dict(cleaned)
+            if turn is not None:
+                snap.record_turn_costs(*turn)
 
         self.patch_snapshot(_patch)
 
     def load_snapshot(self) -> SessionSnapshot:
-        """Read and validate the authoritative ``session.json`` from disk."""
+        """Read the authoritative profile from the journal snapshot."""
         return self._read_disk_snapshot()
 
     def load_snapshot_unlocked(self) -> SessionSnapshot:
-        """Read and validate ``session.json`` without acquiring locks."""
+        """Read the journal profile without acquiring the commit fence."""
         return self._read_disk_snapshot()
 
     def has_persisted_content(self) -> bool:
         """Return True when the session has persisted histories, trajectories, or children."""
-        for filename in self._snapshot.history_files:
-            if (self.directory / filename).is_file():
-                return True
-        for entry in self.directory.glob(f"{HISTORY_PREFIX}*{HISTORY_SUFFIX}"):
-            if not entry.name.endswith(HISTORY_PREVIOUS_SUFFIX) and entry.is_file():
-                return True
+        if self.journal.view.agents:
+            return True
         trajectory_dir = self.directory / TRAJECTORIES_DIR
         if trajectory_dir.is_dir() and any(trajectory_dir.iterdir()):
             return True
@@ -1205,9 +978,14 @@ class Session:
         """Return True when the session directory contains user-visible content."""
         return _is_directory_user_visible(self.directory)
 
-    def latest_history_path(self, agent_name: str | None = None) -> pathlib.Path | None:
-        """Return the latest persisted history path for ``agent_name`` or the active agent."""
-        return latest_history_path_for_session(self.directory, self._snapshot, agent_name)
+    def _unlink_terminal(self, core_id: str, terminal_id: str) -> None:
+        remove_terminal_pointer(
+            core_id,
+            terminal_id,
+            expected_session_id=self.session_id,
+            expected_instance=self.journal.view.instance,
+            expected_owner_digest=owner_digest(self.journal.owner_token),
+        )
 
     def _commit_clean_close_metadata(self) -> tuple[str | None, str | None]:
         """Commit terminal_attachment.active=False and hc completed BEFORE pointer unlink/unlock (INV-8).
@@ -1217,6 +995,18 @@ class Session:
         pointer_to_unlink: tuple[str | None, str | None] = (None, None)
         if not self.directory.is_dir():
             return pointer_to_unlink
+
+        with self._commit_lock:
+            if self.state not in {HandleState.OPEN, HandleState.DRAINING}:
+                return pointer_to_unlink
+            if self.journal.retry_pending_sync():
+                previous = self._snapshot.execution.terminal_attachment
+                self._snapshot = application.profile(self.journal.snapshot)
+                self._last_save_prompt = self._snapshot.metadata.last_user_prompt
+                # A previous close may already have published this exact
+                # inactive attachment without acknowledging it to this handle.
+                if previous is not None and previous.active and previous.core_id:
+                    pointer_to_unlink = (previous.core_id, previous.terminal_id)
 
         has_content = self.has_persisted_content()
         now = datetime.now(timezone.utc)
@@ -1257,48 +1047,63 @@ class Session:
             self._patch_snapshot_internal(_patch, allow_draining=True)
         return pointer_to_unlink
 
-    def _finalize_closed(self, *, cleanup_locks: bool = False) -> None:
+    def _finalize_closed(self, *, checkpoint_on_abort: bool = False) -> None:
         """Transition handle to CLOSED, release OS lease, and unregister from manager."""
         with self._close_lock:
+            should_cleanup = self._deleted
+            abort = should_cleanup or self.state is HandleState.ABORTED
             self._gate.mark_closed()
-            self._saved_ptc_stores.clear()
+            self._journal_unsealed.clear()
+            self._journal_usage_seed.clear()
+            self._message_checks = MessageChecks()
             lease = self._lease
             self._lease = None
-            should_cleanup = cleanup_locks or self._deleted
-            if lease is not None:
-                if should_cleanup:
-                    self._manager._locks.release_and_cleanup_if_deleted(lease, self.directory)
-                else:
-                    lease.release()
-            elif should_cleanup:
-                self._manager._locks.cleanup_lock_files(self.directory)
-            self._manager._unregister_handle(self)
+            try:
+                if lease is not None:
+                    self.journal.close_sync(
+                        abort=abort, checkpoint_on_abort=checkpoint_on_abort and not should_cleanup
+                    )
+            finally:
+                if lease is not None:
+                    if should_cleanup:
+                        self._manager._locks.release_and_cleanup_if_deleted(lease, self.directory)
+                    else:
+                        lease.release()
+                elif should_cleanup:
+                    self._manager._locks.cleanup_lock_files(self.directory)
+                self._manager._unregister_handle(self)
 
-    def _finalize_closed_after_delete(self) -> None:
-        """Deferred finalizer invoked when a deleted session's background Stage-2 task exits."""
-        self._finalize_closed(cleanup_locks=True)
+    def _detach_for_switch(self) -> None:
+        """Best-effort detach of a displaced session, never a veto on switching."""
+        if self.state is not HandleState.DRAINING:
+            return
+        try:
+            core_id, terminal_id = self._commit_clean_close_metadata()
+            if core_id and terminal_id:
+                self._unlink_terminal(core_id, terminal_id)
+        except Exception as exc:
+            block_fast_exit("session.deferred_close")
+            logger.warning(
+                "Failed to commit clean-close metadata during session switch",
+                data={"session": self.session_id, "error": str(exc)},
+            )
 
     def _finalize_after_drain(self) -> None:
-        """Sync completion callback invoked when a deferred draining handle becomes idle."""
+        """Finalize a displaced handle once idle without disrupting its replacement."""
         with self._close_lock:
             if self.state is HandleState.CLOSED or self._gate.is_deleting:
                 return
             try:
-                core_id, terminal_id = self._commit_clean_close_metadata()
-                if core_id and terminal_id:
-                    remove_terminal_pointer(
-                        core_id,
-                        terminal_id,
-                        expected_session_id=self.session_id,
-                    )
-            except Exception as exc:
-                block_fast_exit("session.deferred_close")
-                logger.warning(
-                    "Failed to finalize clean-close metadata after drain",
-                    data={"session": self.session_id, "error": str(exc)},
-                )
+                self._detach_for_switch()
             finally:
-                self._finalize_closed()
+                try:
+                    self._finalize_closed()
+                except Exception as exc:
+                    block_fast_exit("session.deferred_close")
+                    logger.warning(
+                        "Failed to close journal during session switch",
+                        data={"session": self.session_id, "error": str(exc)},
+                    )
 
     async def _run_clean_close_finalizer(self) -> None:
         try:
@@ -1308,11 +1113,7 @@ class Session:
             if can_finalize:
                 core_id, terminal_id = self._commit_clean_close_metadata()
                 if core_id and terminal_id:
-                    remove_terminal_pointer(
-                        core_id,
-                        terminal_id,
-                        expected_session_id=self.session_id,
-                    )
+                    self._unlink_terminal(core_id, terminal_id)
             if self.state is not HandleState.CLOSED and not self._gate.is_deleting:
                 self._finalize_closed()
         except BaseException as exc:
@@ -1377,18 +1178,17 @@ class Session:
 
     def abort(self) -> None:
         """Cancel queued/staged saves and release lease as soon as any active writer unwinds."""
+        self._abort(checkpoint_if_idle=False)
+
+    def _abort(self, *, checkpoint_if_idle: bool) -> None:
         att = self._snapshot.execution.terminal_attachment
         if att is not None and att.active and att.core_id:
-            remove_terminal_pointer(
-                att.core_id,
-                att.terminal_id,
-                expected_session_id=self.session_id,
-            )
-        self._saved_ptc_stores.clear()
+            self._unlink_terminal(att.core_id, att.terminal_id)
         with self._commit_lock:
+            checkpoint = checkpoint_if_idle and self.state is HandleState.OPEN
             idle_now = self._gate.abort(on_idle=self._finalize_closed)
         if idle_now:
-            self._finalize_closed()
+            self._finalize_closed(checkpoint_on_abort=checkpoint)
 
     def delete(self) -> bool:
         """Abort and delete this owned session from disk."""
@@ -1423,8 +1223,22 @@ class SessionManager:
         home_paths = resolve_home_paths(cwd=base, override=home_override)
         self.workspace_dir = base
         self.home_dir = home_paths.root
-        self.base_dir = home_paths.sessions
-        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._format_version = session_version()
+        self.base_dir = session_root(self.home_dir)
+        if sys.platform == "win32":
+            from fast_agent.session.journal import _windows
+
+            _windows.require_user_owner()
+            self.home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.home_dir = self.home_dir.resolve(strict=True)
+            _windows.prepare(self.home_dir, create=True)
+            self.base_dir = session_root(self.home_dir)
+        else:
+            self.base_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with local.directory(self.base_dir):
+            (self.base_dir / ".locks").mkdir(mode=0o700, exist_ok=True)
+            with local.directory(self.base_dir / ".locks"):
+                pass
         self._locks = SessionLockStore(self.base_dir)
         self._started_at = datetime.now(timezone.utc).isoformat()
         self._surface = surface
@@ -1433,7 +1247,15 @@ class SessionManager:
         self._owned_by_dir: dict[pathlib.Path, Session] = {}
         self._current_session: Session | None = None
         self._terminal_binding: SessionTerminalAttachmentSnapshot | None = None
+        self._terminal_default_agent: str | None = None
         self._terminal_trace: TraceContext | None = None
+        # Activity is local to this Live monitor, never restored from a saved ledger.
+        self.running_native_workers: set[str] = set()
+
+    @property
+    def format_version(self) -> SessionVersion:
+        """The session runtime format, retained for diagnostics."""
+        return self._format_version
 
     @property
     def retain_multiple(self) -> bool:
@@ -1442,12 +1264,33 @@ class SessionManager:
 
     def _validate_store_dir(self, target_dir: pathlib.Path) -> pathlib.Path:
         """Ensure ``target_dir`` resolves strictly inside ``self.base_dir`` (INV-2, INV-7)."""
+        if sys.platform == "win32":
+            from fast_agent.session.journal import _windows
+
+            parts = target_dir.absolute().relative_to(self.base_dir).parts
+            for name in parts[::2]:
+                _windows.validate_id(name)
+            if len(parts) % 2 != 1 or any(part != "children" for part in parts[1::2]):
+                raise ValueError("expected a top-level or child journal")
+            if target_dir.exists(follow_symlinks=False):
+                with local.directory(target_dir.absolute()):
+                    pass
+            else:
+                with local.directory(target_dir.absolute().parent):
+                    pass
         base_resolved = self.base_dir.resolve()
         resolved = target_dir.resolve()
+        if resolved != target_dir.absolute():
+            raise ValueError("expected a canonical journal path")
         if resolved == base_resolved or not resolved.is_relative_to(base_resolved):
             raise ValueError(
                 f"Session path {target_dir!r} is outside store directory {self.base_dir!r}"
             )
+        parts = resolved.relative_to(base_resolved).parts
+        if len(parts) % 2 != 1 or any(part != "children" for part in parts[1::2]):
+            raise ValueError("expected a top-level or child journal")
+        for name in parts[::2]:
+            application.SESSION_ID.validate_python(name, strict=True)
         return resolved
 
     def _validate_target(
@@ -1474,8 +1317,17 @@ class SessionManager:
         session_id = _normalize_explicit_session_id(target)
         if session_id is None:
             return None
+        if sys.platform == "win32":
+            if target != session_id:
+                return None
+            try:
+                return self._validate_store_dir(self.base_dir / session_id)
+            except (ValueError, FileNotFoundError):
+                return None
         base_resolved = self.base_dir.resolve()
         resolved = (self.base_dir / session_id).resolve()
+        if resolved != self.base_dir / session_id:
+            return None
         if resolved == base_resolved or not resolved.is_relative_to(base_resolved):
             return None
         return resolved
@@ -1501,6 +1353,14 @@ class SessionManager:
         with self._map_lock:
             handle = self._owned_by_dir.get(resolved)
             if handle is not None and handle.state is not HandleState.CLOSED:
+                if isinstance(target, Session) and handle is not target:
+                    return None
+                if (
+                    isinstance(target, StoredSession)
+                    and target.instance is not None
+                    and handle.journal.view.instance != target.instance
+                ):
+                    return None
                 return handle
         return None
 
@@ -1543,7 +1403,7 @@ class SessionManager:
             session_id = self._generate_session_id()
 
         while True:
-            session_dir = (self.base_dir / session_id).resolve()
+            session_dir = self._validate_store_dir(self.base_dir / session_id)
             if session_dir.exists():
                 session_id = self._generate_session_id()
                 continue
@@ -1555,14 +1415,31 @@ class SessionManager:
                 session_id=session_id,
             )
             try:
-                session_dir.mkdir()
+                session_dir.mkdir(mode=0o700)
             except FileExistsError:
                 lease.release()
                 session_id = self._generate_session_id()
                 continue
+            except BaseException:
+                lease.release()
+                raise
             break
 
         return self._initialize_new_session(session_id, session_dir, session_metadata, lease)
+
+    def _new_handle(
+        self, snapshot: SessionSnapshot, directory: pathlib.Path, lease: SessionOwnerLease
+    ) -> Session:
+        manifest = wire.Manifest.empty(snapshot.session_id, workspace=self.workspace_dir)
+        journal = Journal.attach(directory, self._locks, lease, new=manifest)
+        try:
+            application.publish(journal, snapshot)
+        except BaseException:
+            journal.close_sync(abort=True)
+            raise
+        session = Session(snapshot, directory, manager=self, lease=lease, journal=journal)
+        self._register_handle(session)
+        return session
 
     def _initialize_new_session(
         self,
@@ -1573,7 +1450,7 @@ class SessionManager:
         *,
         activate: bool = True,
     ) -> Session:
-        """Write initial ``session.json`` for a freshly created owned session and activate it."""
+        """Publish the initial journal profile for a freshly created owned session and activate it."""
         try:
             now = datetime.now(timezone.utc)
             snapshot = seed_session_snapshot(
@@ -1581,13 +1458,7 @@ class SessionManager:
                 created_at=now,
                 metadata=metadata,
             )
-            atomic_write_json(
-                session_dir / "session.json",
-                snapshot.model_dump(mode="json"),
-                indent=2,
-            )
-            session = Session(snapshot, session_dir, manager=self, lease=lease)
-            self._register_handle(session)
+            session = self._new_handle(snapshot, session_dir, lease)
         except BaseException:
             shutil.rmtree(session_dir, ignore_errors=True)
             self._locks.release_and_cleanup_if_deleted(lease, session_dir)
@@ -1598,7 +1469,6 @@ class SessionManager:
             except BaseException:
                 self.delete_owned_session(session, only_if_empty=False)
                 raise
-        self._prune_sessions()
         logger.info(f"Created new session: {session_id}")
         return session
 
@@ -1609,22 +1479,23 @@ class SessionManager:
         *,
         metadata_id_key: str | None = "acp_session_id",
         activate: bool = True,
+        require_new: bool = False,
     ) -> Session:
-        """Create or load an owned session using the provided id."""
+        """Create or load by ID. A fresh agent must never adopt an unhydrated session."""
         requested_id = _normalize_explicit_session_id(session_id)
+
+        if not requested_id or requested_id == "latest" or requested_id != session_id:
+            raise ValueError("expected a concrete journal session ID")
+        application.SESSION_ID.validate_python(requested_id, strict=True)
+
         session_metadata = dict(metadata or {})
-        if requested_id and metadata_id_key is not None:
+        if metadata_id_key is not None:
             session_metadata.setdefault(metadata_id_key, requested_id)
 
-        if requested_id is None:
-            logger.warning(
-                "Invalid session id provided; falling back to generated id",
-                data={"session_id": session_id},
-            )
-            return self.create_session(metadata=session_metadata)
-
-        session_dir = (self.base_dir / requested_id).resolve()
+        session_dir = self._validate_store_dir(self.base_dir / requested_id)
         if session_dir.exists():
+            if require_new:
+                raise FileExistsError("session already exists; hydrate it before sending")
             session = self.load_session(requested_id, activate=activate)
             if session is not None:
                 if metadata_id_key == "acp_session_id":
@@ -1652,15 +1523,20 @@ class SessionManager:
             session_id=requested_id,
         )
         try:
-            session_dir.mkdir(parents=True, exist_ok=False)
+            session_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
         except FileExistsError:
             lease.release()
+            if require_new:
+                raise
             loaded = self.load_session(requested_id, activate=activate)
             if loaded is None:
                 raise RuntimeError(
                     f"Session '{requested_id}' appeared without valid metadata."
                 ) from None
             return loaded
+        except BaseException:
+            lease.release()
+            raise
 
         return self._initialize_new_session(
             requested_id,
@@ -1746,16 +1622,27 @@ class SessionManager:
         task_preview: str | None = None,
     ) -> Session:
         children_dir = parent_dir / "children"
-        children_dir.mkdir(exist_ok=True)
+        children_dir.mkdir(mode=0o700, exist_ok=True)
+        with local.directory(children_dir):
+            pass
         ordinal = self._next_subagent_ordinal(children_dir) if alias_slug is not None else None
         explicit_id = _normalize_explicit_session_id(session_id) if session_id is not None else None
         if session_id is not None and explicit_id is None:
             raise ValueError(f"Invalid child session id: {session_id!r}")
         while True:
-            child_id = explicit_id if explicit_id is not None else self._generate_session_id()
-            child_dir = (children_dir / child_id).resolve()
+            child_id = explicit_id if explicit_id is not None else self.generate_child_session_id()
+            application.SESSION_ID.validate_python(child_id, strict=True)
+            if sys.platform == "win32":
+                from fast_agent.session.journal import _windows
+
+                _windows.validate_id(child_id)
+                if session_id is not None and session_id != child_id:
+                    raise ValueError("expected an exact child ID")
+            if child_id in ("latest", "sessions-v9"):
+                raise ValueError("reserved child session ID")
+            child_dir = children_dir / child_id
             try:
-                child_dir.mkdir()
+                child_dir.mkdir(mode=0o700)
             except FileExistsError:
                 if explicit_id is not None:
                     raise
@@ -1797,13 +1684,7 @@ class SessionManager:
             execution=execution,
         )
         try:
-            atomic_write_json(
-                child_dir / "session.json",
-                snapshot.model_dump(mode="json"),
-                indent=2,
-            )
-            child = Session(snapshot, child_dir, manager=self, lease=lease)
-            self._register_handle(child)
+            child = self._new_handle(snapshot, child_dir, lease)
         except BaseException:
             shutil.rmtree(child_dir, ignore_errors=True)
             self._locks.release_and_cleanup_if_deleted(lease, child_dir)
@@ -1830,15 +1711,26 @@ class SessionManager:
         label: str | None = None,
         expected_parent_terminal_id: str | None = None,
         expected_core_id: str | None = None,
+        expected_parent_instance: str | None = None,
+        expected_owner_digest: str | None = None,
     ) -> Session:
         """Create and activate a cross-process ``hc`` child session under an existing parent."""
-        resolved_parent_dir = parent_session_dir.resolve()
+        resolved_parent_dir = self._validate_store_dir(parent_session_dir)
         metadata_file = resolved_parent_dir / "session.json"
         with self._locks.auxiliary(resolved_parent_dir, "subagents", timeout=5.0):
             if not metadata_file.is_file():
                 raise FileNotFoundError(f"Parent session metadata missing: {metadata_file}")
-            with metadata_file.open(encoding="utf-8") as handle:
-                parent_snapshot = load_session_snapshot(json.load(handle))
+            saved = application.read_snapshot(resolved_parent_dir)
+            parent_snapshot = application.profile(saved)
+            if expected_parent_instance is not None and (
+                saved.manifest.instance != expected_parent_instance
+            ):
+                raise ValueError("Parent session instance no longer matches")
+            if expected_owner_digest is not None and (
+                not self.is_session_owned(resolved_parent_dir)
+                or not owner_matches(self._locks, resolved_parent_dir, expected_owner_digest)
+            ):
+                raise ValueError("Parent session owner no longer matches")
             if parent_snapshot.session_id != parent_session_id:
                 raise ValueError(
                     f"Parent session id mismatch: expected {parent_session_id!r}, "
@@ -1882,8 +1774,7 @@ class SessionManager:
                 continue
             child_count += 1
             try:
-                with metadata_file.open(encoding="utf-8") as handle:
-                    snapshot = load_session_snapshot(json.load(handle))
+                snapshot = application.read_profile(child_dir)
             except Exception:
                 continue
             ordinal = snapshot.metadata.extras.get(SUBAGENT_ORDINAL_KEY)
@@ -1894,9 +1785,8 @@ class SessionManager:
     def read_session(self, target: str | pathlib.Path) -> StoredSession | None:
         """Read an immutable, unleased ``StoredSession`` from disk (INV-2).
 
-        Returns ``None`` when the directory or ``session.json`` does not exist.
-        Raises ``ValueError`` / ``json.JSONDecodeError`` if ``session.json`` is corrupt
-        or if a ``Path`` points outside this manager's store directory.
+        Returns ``None`` when the journal does not exist. A corrupt journal
+        or a path outside this manager's store may raise ``ValueError``.
         """
         if isinstance(target, pathlib.Path):
             resolved_dir: pathlib.Path | None = self._validate_store_dir(target)
@@ -1907,9 +1797,8 @@ class SessionManager:
         metadata_file = resolved_dir / "session.json"
         if not resolved_dir.is_dir() or not metadata_file.is_file():
             return None
-        with metadata_file.open(encoding="utf-8") as handle:
-            snapshot = load_session_snapshot(json.load(handle))
-        return StoredSession(directory=resolved_dir, snapshot=snapshot)
+        workspace = self.workspace_dir if resolved_dir.parent == self.base_dir else None
+        return application.inspect_profile(resolved_dir, workspace=workspace)
 
     def list_child_sessions(
         self,
@@ -1938,8 +1827,7 @@ class SessionManager:
             if not child_dir.is_dir() or not metadata_file.is_file():
                 continue
             try:
-                with metadata_file.open(encoding="utf-8") as handle:
-                    snapshot = load_session_snapshot(json.load(handle))
+                stored = application.inspect_profile(child_dir)
             except Exception as exc:
                 logger.warning(
                     "Failed to load child session metadata",
@@ -1950,7 +1838,7 @@ class SessionManager:
                     },
                 )
                 continue
-            children.append(StoredSession(directory=child_dir.resolve(), snapshot=snapshot))
+            children.append(stored)
 
         children.sort(key=lambda child: (child.snapshot.created_at, child.session_id))
         return children
@@ -1969,8 +1857,8 @@ class SessionManager:
             if not metadata_file.is_file():
                 continue
             try:
-                with metadata_file.open(encoding="utf-8") as handle:
-                    snapshot = load_session_snapshot(json.load(handle))
+                stored = application.inspect_profile(session_dir, workspace=self.workspace_dir)
+                snapshot = stored.snapshot
             except Exception as exc:
                 logger.warning(f"Failed to load session metadata from {metadata_file}: {exc}")
                 continue
@@ -1979,10 +1867,10 @@ class SessionManager:
             if (
                 not include_empty
                 and snapshot.is_empty
-                and not _is_directory_user_visible(session_dir)
+                and not _is_directory_user_visible(session_dir, listed_snapshot=snapshot)
             ):
                 continue
-            sessions.append(StoredSession(directory=session_dir.resolve(), snapshot=snapshot))
+            sessions.append(stored)
 
         sessions.sort(key=lambda item: item.snapshot.last_activity, reverse=True)
         return sessions
@@ -1991,14 +1879,22 @@ class SessionManager:
         self,
         target: str | pathlib.Path | StoredSession,
         fn: Callable[[SessionSnapshot], None],
+        *,
+        expected_instance: str | None = None,
     ) -> SessionSnapshot | None:
-        """Apply a one-shot atomic patch to an owned or unowned session without creating a detached ``Session``."""
+        """Apply a one-shot patch; never write through a stale selection."""
+        if isinstance(target, StoredSession) and target.instance is not None:
+            if expected_instance is not None and target.instance != expected_instance:
+                return None
+            expected_instance = target.instance
         resolved_dir = self._validate_target(target)
         if resolved_dir is None or not resolved_dir.is_dir():
             return None
 
         owned = self.get_owned_session(resolved_dir)
         if owned is not None:
+            if expected_instance is not None and owned.journal.view.instance != expected_instance:
+                return None
             return owned.patch_snapshot(fn)
 
         metadata_file = resolved_dir / "session.json"
@@ -2013,23 +1909,17 @@ class SessionManager:
             session_id=resolved_dir.name,
         )
         try:
-            with self._locks.checkpoint(
-                resolved_dir,
-                timeout=_COMMIT_LOCK_RETRY_DEADLINE_S,
-                session_id=resolved_dir.name,
-            ):
-                if not metadata_file.is_file():
-                    return None
-                with metadata_file.open(encoding="utf-8") as handle:
-                    draft = load_session_snapshot(json.load(handle)).model_copy(deep=True)
+            journal = self._attach(resolved_dir, lease, expected_instance)
+            if journal is None:
+                return None
+            try:
+                draft = application.profile(journal.snapshot)
                 fn(draft)
                 validated = SessionSnapshot.model_validate(draft.model_dump(mode="python"))
-                atomic_write_json(
-                    metadata_file,
-                    validated.model_dump(mode="json"),
-                    indent=2,
-                )
+                application.publish(journal, validated)
                 return validated
+            finally:
+                journal.close_sync()
         finally:
             lease.release()
 
@@ -2059,8 +1949,23 @@ class SessionManager:
                 busy.append(result)
         return SessionPruneResult(removed=removed, busy=tuple(busy))
 
-    def load_session(self, name: str, *, activate: bool = True) -> Session | None:
-        """Acquire ownership, then load an existing session without mutating it."""
+    def _attach(
+        self, path: pathlib.Path, lease: SessionOwnerLease, expected_instance: str | None
+    ) -> Journal | None:
+        # Check the routing boundary before re-publishing any recovered pointer.
+        with retention.reading(path), local.directory(path) as folder:
+            manifest = local.read_manifest(folder, path.name)
+            if expected_instance is not None and manifest.instance != expected_instance:
+                return None
+            application.check_workspace(manifest, self.workspace_dir)
+            if manifest.tip is None:
+                raise local.CorruptJournal("incomplete journal creation")
+            return Journal.attach(path, self._locks, lease)
+
+    def load_session(
+        self, name: str, *, activate: bool = True, expected_instance: str | None = None
+    ) -> Session | None:
+        """Load under ownership, optionally requiring the journal seen at selection."""
         session_id = _normalize_explicit_session_id(name)
         if session_id is None:
             logger.warning(
@@ -2068,10 +1973,8 @@ class SessionManager:
                 data={"session_id": name},
             )
             return None
-        session_dir = (self.base_dir / session_id).resolve()
-        if session_dir == self.base_dir.resolve() or not session_dir.is_relative_to(
-            self.base_dir.resolve()
-        ):
+        session_dir = self._resolve_target_dir(name)
+        if session_dir is None:
             return None
         metadata_file = session_dir / "session.json"
         if not session_dir.is_dir() or not metadata_file.is_file():
@@ -2079,8 +1982,12 @@ class SessionManager:
 
         existing = self.get_owned_session(session_dir)
         if existing is not None and existing.state is HandleState.OPEN:
-            with metadata_file.open(encoding="utf-8") as handle:
-                existing._snapshot = load_session_snapshot(json.load(handle))
+            if (
+                expected_instance is not None
+                and existing.journal.view.instance != expected_instance
+            ):
+                return None
+            existing._snapshot = existing._read_disk_snapshot()
             if activate:
                 self._activate(existing)
             return existing
@@ -2096,9 +2003,16 @@ class SessionManager:
             if not metadata_file.is_file():
                 lease.release()
                 return None
-            with metadata_file.open(encoding="utf-8") as handle:
-                snapshot = load_session_snapshot(json.load(handle))
-            session = Session(snapshot, session_dir, manager=self, lease=lease)
+            journal = self._attach(session_dir, lease, expected_instance)
+            if journal is None:
+                lease.release()
+                return None
+            try:
+                snapshot = application.profile(journal.snapshot)
+            except BaseException:
+                journal.close_sync(abort=True)
+                raise
+            session = Session(snapshot, session_dir, manager=self, lease=lease, journal=journal)
             self._register_handle(session)
         except FileNotFoundError:
             lease.release()
@@ -2121,11 +2035,18 @@ class SessionManager:
         return self.delete_session_result(name).deleted
 
     def delete_session_result(
-        self, name: str, *, protect_pinned: bool = False
+        self,
+        name: str,
+        *,
+        protect_pinned: bool = False,
+        expected_instance: str | None = None,
     ) -> SessionDeleteResult:
-        """Delete an unowned session, optionally refusing pinned sessions under the deletion lock."""
+        """Delete an unowned session, checking any instance and pin under the deletion lock."""
         result = self._delete_session_result_impl(
-            name, only_if_empty=False, protect_pinned=protect_pinned
+            name,
+            only_if_empty=False,
+            protect_pinned=protect_pinned,
+            expected_instance=expected_instance,
         )
         assert result is not None
         return result
@@ -2137,6 +2058,11 @@ class SessionManager:
         if not session_id or session_id.startswith(".") or "/" in session_id or "\\" in session_id:
             return None, SessionDeleteResult(session_id, "invalid")
         raw_dir = self.base_dir / session_id
+        if sys.platform == "win32":
+            try:
+                self._validate_store_dir(raw_dir)
+            except (OSError, ValueError):
+                return None, SessionDeleteResult(session_id, "invalid")
         if raw_dir.is_symlink():
             return None, SessionDeleteResult(session_id, "invalid")
         if not raw_dir.exists():
@@ -2162,6 +2088,7 @@ class SessionManager:
         *,
         only_if_empty: bool,
         protect_pinned: bool = False,
+        expected_instance: str | None = None,
     ) -> SessionDeleteResult | None:
         session_id = _normalize_explicit_session_id(name)
         if session_id is None:
@@ -2169,6 +2096,8 @@ class SessionManager:
                 "Invalid session id provided for deletion",
                 data={"session_id": name},
             )
+            return SessionDeleteResult(name, "invalid")
+        if sys.platform == "win32" and session_id != name:
             return SessionDeleteResult(name, "invalid")
         session_dir, validation_error = self._validate_deletable_session_dir(session_id)
         if validation_error is not None or session_dir is None:
@@ -2196,25 +2125,14 @@ class SessionManager:
 
         deleted = False
         try:
-            with self._locks.checkpoint(session_dir, session_id=session_id):
-                with self._locks.auxiliary(session_dir, "subagents", timeout=2.0):
-                    rechecked_dir, recheck_error = self._validate_deletable_session_dir(session_id)
-                    if recheck_error is not None or rechecked_dir != session_dir:
-                        return recheck_error or SessionDeleteResult(session_id, "invalid")
-                    if protect_pinned:
-                        stored = self.read_session(session_dir)
-                        if stored is None:
-                            return SessionDeleteResult(session_id, "invalid")
-                        if is_session_pinned(stored):
-                            return SessionDeleteResult(session_id, "pinned")
-                    if only_if_empty and _is_directory_user_visible(session_dir):
-                        return None
-                    if self._has_owned_descendant(session_dir):
-                        return SessionDeleteResult(session_id, "busy")
-                    shutil.rmtree(session_dir)
-                    deleted = True
-            logger.info(f"Deleted session: {session_id}")
-            return SessionDeleteResult(session_id, "deleted")
+            result = self._delete_journal(
+                session_dir,
+                only_if_empty=only_if_empty,
+                protect_pinned=protect_pinned,
+                expected_instance=expected_instance,
+            )
+            deleted = result is not None and result.deleted
+            return result
         except Exception as exc:
             logger.error(f"Failed to delete session {session_id}: {exc}")
             return SessionDeleteResult(session_id, "error")
@@ -2223,6 +2141,70 @@ class SessionManager:
                 self._locks.release_and_cleanup_if_deleted(lease, session_dir)
             else:
                 lease.release()
+
+    def _delete_journal(
+        self,
+        directory: pathlib.Path,
+        *,
+        only_if_empty: bool,
+        protect_pinned: bool = False,
+        expected_instance: str | None = None,
+        owned: Session | None = None,
+    ) -> SessionDeleteResult | None:
+        """Owner is already held. Never race a tree reader or a pending committer."""
+        sid = directory.name
+        busy = SessionDeleteResult(sid, "busy")
+        try:
+            with (
+                retention.exclusive(directory),
+                self._locks.checkpoint(directory),
+                self._locks.auxiliary(directory, "subagents"),
+                contextlib.ExitStack() as stack,
+            ):
+                if owned is not None:
+                    # Never wait under checkpoint.lock for a publisher awaiting that lock.
+                    if not owned._commit_lock.acquire(blocking=False):
+                        return busy
+                    stack.callback(owned._commit_lock.release)
+                    if owned._gate.is_busy or owned.state is not HandleState.OPEN:
+                        return busy
+                saved = local.recover(directory)
+                application.check_workspace(saved.manifest, self.workspace_dir)
+                if expected_instance is not None and saved.manifest.instance != expected_instance:
+                    return SessionDeleteResult(sid, "not_found")
+                if owned is not None and owned.journal.snapshot.manifest != saved.manifest:
+                    return busy
+                snapshot = application.profile(saved, exclusive=True)
+                if protect_pinned and snapshot.is_pinned:
+                    return SessionDeleteResult(sid, "pinned")
+                if only_if_empty and (
+                    not snapshot.is_empty
+                    or any(
+                        path.is_dir() and any(path.iterdir())
+                        for path in (directory / TRAJECTORIES_DIR, directory / "children")
+                    )
+                ):
+                    return None
+                if self._has_owned_descendant(directory):
+                    return busy
+                if owned is not None:
+                    owned._gate.begin_delete()
+                shutil.rmtree(directory)
+                if owned is not None:
+                    owned._deleted = True
+                    att = snapshot.execution.terminal_attachment
+                    if att is not None and att.active and att.core_id:
+                        owned._unlink_terminal(att.core_id, att.terminal_id)
+            return SessionDeleteResult(sid, "deleted")
+        except (retention.Busy, SessionCheckpointBusyError, Timeout):
+            return busy
+        except (OSError, ValueError) as exc:
+            logger.error(f"Failed to delete journal {sid}: {exc}")
+            return SessionDeleteResult(sid, "error")
+        finally:
+            if owned is not None and owned._gate.is_deleting:
+                if owned._gate.finish_delete(on_idle=owned._finalize_closed):
+                    owned._finalize_closed()
 
     def delete_owned_session(self, session: Session, *, only_if_empty: bool = False) -> bool:
         """Delete a session owned by this manager as an explicit lifecycle action."""
@@ -2233,91 +2215,13 @@ class SessionManager:
             return False
         if self.get_owned_session(session.directory) is not session:
             return False
-
-        if only_if_empty:
-            if session._gate.is_busy:
-                return False
-            deleted_empty = False
-            try:
-                with self._locks.checkpoint(session.directory, session_id=session.session_id):
-                    with self._locks.auxiliary(session.directory, "subagents", timeout=2.0):
-                        with session._commit_lock:
-                            if session.state is HandleState.CLOSED:
-                                return False
-                            if session._gate.is_busy or _is_directory_user_visible(
-                                session.directory
-                            ):
-                                return False
-                            if self._has_owned_descendant(session.directory):
-                                return False
-                            session._gate.begin_delete()
-                        att = session.snapshot.execution.terminal_attachment
-                        if att is not None and att.active and att.core_id:
-                            remove_terminal_pointer(
-                                att.core_id,
-                                att.terminal_id,
-                                expected_session_id=session.session_id,
-                            )
-                        if session.directory.exists():
-                            shutil.rmtree(session.directory)
-                        session._deleted = True
-                        deleted_empty = True
-            except Exception as exc:
-                logger.error(f"Failed to delete owned session {session.session_id}: {exc}")
-                if session._gate.is_deleting:
-                    idle_now = session._gate.finish_delete(on_idle=session._finalize_closed)
-                    if idle_now:
-                        session._finalize_closed(cleanup_locks=False)
-                return False
-            if deleted_empty:
-                idle_now = session._gate.finish_delete(
-                    on_idle=session._finalize_closed_after_delete
-                )
-                if idle_now:
-                    session._finalize_closed(cleanup_locks=True)
-                logger.info(f"Deleted owned session: {session.session_id}")
-                return True
+        # An initialized agent always makes a journal nonempty. The harness
+        # asks on every exit; don't replay a whole live journal to refuse it.
+        # Actual deletion still requires the exclusive guard and a fresh read.
+        if only_if_empty and session.journal.view.agents:
             return False
-
-        if self._has_owned_descendant(session.directory):
-            return False
-
-        # Unconditional delete: fence off all future directory writes under _commit_lock
-        # while holding owner.lock until BOTH rmtree AND active Stage-2 unwinding complete.
-        with session._commit_lock:
-            if session.state is HandleState.CLOSED:
-                return False
-            session._gate.begin_delete()
-
-        att = session.snapshot.execution.terminal_attachment
-        if att is not None and att.active and att.core_id:
-            remove_terminal_pointer(
-                att.core_id,
-                att.terminal_id,
-                expected_session_id=session.session_id,
-            )
-
-        deleted = False
-        try:
-            with self._locks.checkpoint(session.directory, session_id=session.session_id):
-                with self._locks.auxiliary(session.directory, "subagents", timeout=2.0):
-                    if self._has_owned_descendant(session.directory):
-                        return False
-                    if session.directory.exists():
-                        shutil.rmtree(session.directory)
-                    session._deleted = True
-                    deleted = True
-        except Exception as exc:
-            logger.error(f"Failed to delete owned session {session.session_id}: {exc}")
-            return False
-        finally:
-            on_idle = session._finalize_closed_after_delete if deleted else session._finalize_closed
-            idle_now = session._gate.finish_delete(on_idle=on_idle)
-            if idle_now:
-                session._finalize_closed(cleanup_locks=deleted)
-
-        logger.info(f"Deleted owned session: {session.session_id}")
-        return True
+        result = self._delete_journal(session.directory, only_if_empty=only_if_empty, owned=session)
+        return result is not None and result.deleted
 
     async def save_current_session(
         self,
@@ -2332,25 +2236,26 @@ class SessionManager:
         """Save history to the current session (or explicit ``identity.session``)."""
         if identity is not None:
             target = identity.session
+            if (
+                identity.manager is not self
+                or target.manager is not self
+                or target.state is not HandleState.OPEN
+                or not target.directory.is_dir()
+            ):
+                raise SessionClosedError(target.session_id)
             if not self._retain_multiple or self._current_session is None:
                 self._current_session = target
-            if target.directory.exists() and target.state is HandleState.OPEN:
-                return await target.save_history(
-                    agent,
-                    filename,
-                    agent_registry=agent_registry,
-                    identity=identity,
-                    resolved_prompts=resolved_prompts,
-                    checkpoint=checkpoint,
-                )
+            return await target.save_history(
+                agent,
+                filename,
+                agent_registry=agent_registry,
+                identity=identity,
+                resolved_prompts=resolved_prompts,
+                checkpoint=checkpoint,
+            )
 
         if self._current_session and not self._current_session.directory.exists():
-            missing_session_id = self._current_session.session_id
-            logger.warning(
-                "Current session directory is missing; creating a replacement session",
-                data={"session": missing_session_id},
-            )
-            self.release_session(self._current_session)
+            raise SessionClosedError(self._current_session.session_id)
 
         if not self._current_session:
             agent_name = agent.name
@@ -2387,7 +2292,9 @@ class SessionManager:
         for stored in self.list_sessions(include_empty=not require_content):
             if self.owned_elsewhere(stored.directory):
                 continue
-            return self.load_session(stored.session_id, activate=activate)
+            return self.load_session(
+                stored.session_id, activate=activate, expected_instance=stored.instance
+            )
         return None
 
     async def _hydrate_session_agents_async(
@@ -2398,27 +2305,56 @@ class SessionManager:
         *,
         activate: bool = True,
     ) -> SessionHydrationResult | None:
-        from fast_agent.session.hydrator import SessionHydrator
+        from fast_agent.session.hydrator import SessionHydrationPolicy, SessionHydrator
 
-        session_name = self._resolve_session_name(name)
+        # A lease permits verification, not activation. In particular, rejecting a
+        # helper must not redirect the next turn or release an existing tab's lease.
+        session_name = self.resolve_session_name(name)
+        previous = self._current_session if activate else None
+        with self._map_lock:
+            retained = tuple(self._owned_by_dir.values())
         session = (
-            self.load_latest_session(require_content=True, activate=activate)
+            self.load_latest_session(require_content=True, activate=False)
             if session_name is None
-            else self.load_session(session_name, activate=activate)
+            else self.load_session(session_name, activate=False)
         )
         if session is None:
             return None
 
-        await session.wait_for_history_save()
-
-        hydration = SessionHydrator().hydrate_session(
-            session=session,
-            agents=agents,
-            fallback_agent_name=fallback_agent_name,
-        )
-        if inspect.isawaitable(hydration):
-            return await hydration
-        return hydration
+        switch_from = previous if previous is not session else None
+        try:
+            await session.wait_for_history_save()
+            if activate and previous is not self._current_session:
+                raise SessionClosedError(message="Active session changed during resume")
+            if switch_from is not None:
+                if (
+                    switch_from._gate.is_busy
+                    or switch_from._journal_moving
+                    or session._journal_moving
+                ):
+                    raise SessionCheckpointBusyError(switch_from.session_id)
+                # A managed turn must not observe the new transcript on the old handle.
+                switch_from._journal_moving = session._journal_moving = True
+            try:
+                hydration = SessionHydrator().hydrate_session(
+                    session=session,
+                    agents=agents,
+                    fallback_agent_name=fallback_agent_name,
+                    policy=SessionHydrationPolicy(reset_missing=switch_from is not None),
+                    switch_from=switch_from,
+                )
+                if inspect.isawaitable(hydration):
+                    hydration = await hydration
+                if activate:
+                    self.set_current_session(session)
+                return hydration
+            finally:
+                if switch_from is not None:
+                    switch_from._journal_moving = session._journal_moving = False
+        except BaseException:
+            if session not in retained:
+                session.abort()
+            raise
 
     def resume_session(
         self,
@@ -2536,7 +2472,7 @@ class SessionManager:
         if isinstance(source, (Session, StoredSession, pathlib.Path)):
             source_dir = self._validate_target(source)
         elif isinstance(source, str):
-            resolved_name = self._resolve_session_name(source)
+            resolved_name = self.resolve_session_name(source)
             source_dir = self._resolve_target_dir(resolved_name) if resolved_name else None
         elif self._current_session is not None:
             source_dir = self._current_session.directory
@@ -2547,18 +2483,12 @@ class SessionManager:
         if source_dir is None or not (source_dir / "session.json").is_file():
             return None
 
-        with self._locks.checkpoint(
-            source_dir,
-            timeout=_COMMIT_LOCK_RETRY_DEADLINE_S,
-            session_id=source_dir.name,
-        ):
-            with (source_dir / "session.json").open(encoding="utf-8") as handle:
-                source_snapshot = load_session_snapshot(json.load(handle))
-            new_session = self._publish_fork(
-                source_dir=source_dir,
-                source_snapshot=source_snapshot,
-                title=title,
-            )
+        expected_instance = None
+        if isinstance(source, StoredSession):
+            expected_instance = source.instance
+        elif isinstance(source, Session):
+            expected_instance = source.journal.view.instance
+        new_session = self._fork_journal(source_dir, title, expected_instance)
         if activate:
             try:
                 self._activate(new_session)
@@ -2567,86 +2497,66 @@ class SessionManager:
                 raise
         return new_session
 
-    def _publish_fork(
-        self,
-        *,
-        source_dir: pathlib.Path,
-        source_snapshot: SessionSnapshot,
-        title: str | None,
+    def _fork_journal(
+        self, source_dir: pathlib.Path, title: str | None, expected_instance: str | None
     ) -> Session:
+        from fast_agent.session.journal.branch_copy import prepare
+        from fast_agent.session.snapshot import SessionAnalysisSnapshot
+
         session_id = self.generate_session_id()
-        session_dir = (self.base_dir / session_id).resolve()
+        directory = self.base_dir / session_id
+        target = wire.Manifest.empty(session_id, workspace=self.workspace_dir)
+        # Immutable reads don't stall normal publication, and no destination
+        # lease is acquired until every source byte has been detached.
+        with retention.reading(source_dir):
+            source = application.read_snapshot(source_dir, workspace=self.workspace_dir)
+            if expected_instance is not None and source.view.instance != expected_instance:
+                raise ValueError("cannot fork a replaced session")
+            cloned = clone_session_snapshot_for_fork(
+                application.profile(source),
+                new_session_id=session_id,
+                cloned_at=target.created,
+                title=title,
+            )
+            cloned.analysis = SessionAnalysisSnapshot()
+            events, objects = prepare(source, self.home_dir, target, workspace=self.workspace_dir)
         lease = self._locks.acquire_owner(
-            session_dir,
+            directory,
             started_at=self._started_at,
             surface=self._surface,
             token=secrets.token_urlsafe(24),
             session_id=session_id,
         )
-        staging_root = self.base_dir / ".staging"
-        staging_root.mkdir(exist_ok=True)
-        staging_dir = staging_root / f"{session_id}-{lease.owner.token}"
+        created = False
         try:
-            staging_dir.mkdir()
-            created_at = datetime.now(timezone.utc)
-            copied_history_files = self._copy_fork_history_files(
-                source_dir=source_dir,
-                snapshot=source_snapshot,
-                dest_dir=staging_dir,
-            )
-            self._copy_fork_ptc_store_files(
-                source_dir=source_dir,
-                snapshot=source_snapshot,
-                dest_dir=staging_dir,
-            )
-            forked_snapshot = clone_session_snapshot_for_fork(
-                source_snapshot,
-                new_session_id=session_id,
-                copied_history_files=copied_history_files,
-                cloned_at=created_at,
-                title=title,
-            )
-            self._copy_fork_archives(
-                source_dir=source_dir,
-                snapshot=forked_snapshot,
-                dest_dir=staging_dir,
-            )
-            atomic_write_json(
-                staging_dir / "session.json",
-                forked_snapshot.model_dump(mode="json"),
-                indent=2,
-            )
-            os.replace(staging_dir, session_dir)
-            session = Session(forked_snapshot, session_dir, manager=self, lease=lease)
+            directory.mkdir(mode=0o700)
+            created = True
+            journal = Journal.attach(directory, self._locks, lease, new=target)
+            try:
+                application.publish(journal, cloned, events, objects)
+            except BaseException:
+                journal.close_sync(abort=True)
+                raise
+            session = Session(cloned, directory, manager=self, lease=lease, journal=journal)
             self._register_handle(session)
             return session
         except BaseException:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            self._locks.release_and_cleanup_if_deleted(lease, session_dir)
+            if created:
+                shutil.rmtree(directory, ignore_errors=True)
+            self._locks.release_and_cleanup_if_deleted(lease, directory)
             raise
 
-    def _prune_sessions(self, max_sessions: int | None = None) -> None:
-        """Remove older sessions beyond the rolling window."""
-        if max_sessions is None:
-            max_sessions = get_session_history_window()
-        if max_sessions <= 0:
-            return
-        sessions = self.list_sessions()
-        if len(sessions) <= max_sessions:
-            return
-        current_id = self._current_session.session_id if self._current_session else None
-        for stored in sessions[max_sessions:]:
-            if current_id and stored.session_id == current_id:
-                continue
-            if is_session_pinned(stored):
-                continue
-            self.delete_session(stored.session_id)
+    def resolve_session_selection(
+        self, name: str | None
+    ) -> tuple[str | None, StoredSession | None]:
+        """Resolve a selector and return the unleased profile if resolution read one.
 
-    def _resolve_session_name(self, name: str | None) -> str | None:
-        """Resolve a session name or ordinal index into a session id."""
+        Exact IDs may resolve without reading metadata. Only an omitted name
+        means resume latest. Owning or hydrating still requires a fresh load.
+        """
         session_name = strip_to_none(name)
         if not session_name:
-            return None
+            return None, None
         if session_name.isdigit():
             try:
                 ordinal = int(session_name)
@@ -2656,26 +2566,59 @@ class SessionManager:
             if ordinal > 0:
                 sessions = apply_session_window(self.list_sessions(include_empty=False))
                 if ordinal <= len(sessions):
-                    return sessions[ordinal - 1].session_id
+                    selected = sessions[ordinal - 1]
+                    return selected.session_id, selected
+        prefix = journal_selector_prefix(session_name)
+        if prefix:
+            # Count names before reading any profiles. Unreadable sessions must
+            # neither redirect exact IDs nor make shared prefixes look unique.
+            try:
+                names = os.listdir(self.base_dir)
+                candidates = [sid for sid in names if journal_id_matches(sid, prefix)]
+                if session_name in names or len(candidates) != 1:
+                    # None would resume latest rather than fail the requested lookup.
+                    return session_name, None
+                stored = self.read_session(candidates[0])
+            except (OSError, ValueError):
+                return session_name, None
+            if stored is None or stored.snapshot.execution.child_link is not None:
+                return session_name, None
+            return stored.session_id, stored
+        if _normalize_explicit_session_id(session_name) == session_name:
+            try:
+                if sys.platform == "win32":
+                    from fast_agent.session.journal import _windows
+
+                    _windows.validate_id(session_name)
+                if (self.base_dir / session_name).exists(follow_symlinks=False):
+                    return session_name, None
+            except (OSError, ValueError):
+                return session_name, None
         sessions = self.list_sessions()
-        if any(session.session_id == session_name for session in sessions):
-            return session_name
+        for session in sessions:
+            if session.session_id == session_name:
+                return session_name, session
         matches = [
-            session.session_id
+            session
             for session in sessions
             if session.session_id.endswith(f"-{session_name}")
             and SESSION_ID_PATTERN.match(session.session_id)
         ]
         if len(matches) == 1:
-            return matches[0]
+            return matches[0].session_id, matches[0]
         for session in sessions:
             if session.snapshot.continuation.lineage.acp_session_id == session_name:
-                return session.session_id
-        return session_name
+                return session.session_id, session
+        return session_name, None
 
     def resolve_session_name(self, name: str | None) -> str | None:
         """Public wrapper to resolve a session identifier or ordinal index."""
-        return self._resolve_session_name(name)
+        return self.resolve_session_selection(name)[0]
+
+    @staticmethod
+    def generate_child_session_id() -> str:
+        """Child receipts require a FileId, not a dated top-level session ID."""
+        return uuid4().hex
 
     def generate_session_id(self) -> str:
         """Generate a unique session identifier without creating a session."""
@@ -2687,120 +2630,33 @@ class SessionManager:
         return session_id
 
     def _generate_session_id(self) -> str:
-        """Generate a secure session identifier."""
-        timestamp = datetime.now().strftime(SESSION_TIMESTAMP_FORMAT)
-        random_suffix = "".join(
-            secrets.choice(SESSION_ID_ALPHABET) for _ in range(SESSION_ID_LENGTH)
-        )
-        return f"{timestamp}-{random_suffix}"
-
-    @staticmethod
-    def _copy_history_file(src_path: pathlib.Path, dest_dir: pathlib.Path) -> str:
-        dest_name = src_path.name
-        dest_path = _resolve_contained_session_file(dest_dir, dest_name, must_exist=False)
-        if dest_path.exists():
-            stem = src_path.stem
-            suffix = src_path.suffix
-            counter = 1
-            while dest_path.exists():
-                dest_name = f"{stem}_{counter}{suffix}"
-                dest_path = _resolve_contained_session_file(dest_dir, dest_name, must_exist=False)
-                counter += 1
-        atomic_write_bytes(dest_path, src_path.read_bytes())
-        return dest_name
-
-    def _copy_fork_history_files(
-        self,
-        *,
-        source_dir: pathlib.Path,
-        snapshot: SessionSnapshot,
-        dest_dir: pathlib.Path,
-    ) -> dict[str, str]:
-        copied_history_files: dict[str, str] = {}
-        for agent_snapshot in snapshot.continuation.agents.values():
-            history_file = agent_snapshot.history_file
-            if history_file is None or history_file in copied_history_files:
-                continue
-
-            src_path = _resolve_contained_session_file(source_dir, history_file, must_exist=False)
-            if not src_path.is_file():
-                logger.warning(
-                    "Session history file missing during fork",
-                    data={"session": snapshot.session_id, "file": history_file},
-                )
-                continue
-
-            copied_history_files[history_file] = self._copy_history_file(src_path, dest_dir)
-        return copied_history_files
-
-    @staticmethod
-    def _copy_fork_archives(
-        *,
-        source_dir: pathlib.Path,
-        snapshot: SessionSnapshot,
-        dest_dir: pathlib.Path,
-    ) -> None:
-        """Follow only the archive chains reachable from the staged histories."""
-        from fast_agent.history.atif_reconstruction import (
-            HistoryArchiveUnavailableError,
-            HistoryReconstructionError,
-            reconstruct_history,
-        )
-        from fast_agent.mcp.prompt_serialization import load_messages
-
-        def stage_archive(name: str, data: bytes) -> None:
-            if not name.startswith("compacted_") or not name.endswith(".json"):
-                raise ValueError(f"Invalid compaction archive filename: {name!r}")
-            target = _resolve_contained_session_file(dest_dir, name, must_exist=False)
-            if target.exists():
-                if target.read_bytes() != data:
-                    raise ValueError(f"Conflicting compaction archive: {name!r}")
-                return
-            atomic_write_bytes(target, data)
-
-        for agent_name, agent in snapshot.continuation.agents.items():
-            if agent.history_file is None:
-                continue
-            history = load_messages(str(dest_dir / agent.history_file))
-            try:
-                reconstruct_history(
-                    history, source_dir, agent_name, on_verified_archive=stage_archive
-                )
-            except HistoryArchiveUnavailableError as exc:
-                # Disabled persistence and old sessions may never have had an
-                # archive. Preserve resume without guessing or weakening export.
-                logger.warning(
-                    "Forking session without full compaction history",
-                    data={"session": source_dir.name, "agent": agent_name, "error": str(exc)},
-                )
-            except HistoryReconstructionError as exc:
-                raise ValueError(f"Cannot fork history for agent {agent_name!r}: {exc}") from exc
-
-    @staticmethod
-    def _copy_fork_ptc_store_files(
-        *,
-        source_dir: pathlib.Path,
-        snapshot: SessionSnapshot,
-        dest_dir: pathlib.Path,
-    ) -> None:
-        """Copy PTC store files under their own names, which the cloned snapshot keeps."""
-        for agent_snapshot in snapshot.continuation.agents.values():
-            filename = agent_snapshot.ptc_store_file
-            if filename is None:
-                continue
-            src_path = _resolve_contained_session_file(source_dir, filename, must_exist=False)
-            if not src_path.is_file():
-                continue
-            dest_path = _resolve_contained_session_file(dest_dir, filename, must_exist=False)
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(dest_path, src_path.read_bytes())
+        """Sort new folders by UTC creation time without using it for resume order."""
+        return f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-j{secrets.token_hex(8)}"
 
     def _has_owned_descendant(self, session_dir: pathlib.Path) -> bool:
         children_dir = session_dir / "children"
         if not children_dir.is_dir():
             return False
+        if sys.platform == "win32":
+            with local.directory(children_dir):
+                pass
         for child_dir in children_dir.iterdir():
+            if child_dir.is_symlink():
+                raise ValueError("unexpected symbolic link under children")
             if not child_dir.is_dir():
+                continue
+            if sys.platform == "win32":
+                with local.directory(child_dir):
+                    pass
+            if child_dir.name == "sessions-v9":
+                # Dedicated children have a private store and owner namespace.
+                child_locks = SessionLockStore(child_dir)
+                if any(
+                    child_locks.is_owned(path) or self._has_owned_descendant(path)
+                    for path in child_dir.iterdir()
+                    if not path.name.startswith(".") and path.is_dir()
+                ):
+                    return True
                 continue
             resolved_child = child_dir.resolve()
             if self.is_session_owned(resolved_child):
@@ -2823,8 +2679,12 @@ class SessionManager:
                 home_dir=self.home_dir,
                 session_id=session.session_id,
                 session_dir=session.directory,
-                agent_name=session.snapshot.continuation.active_agent,
+                # Workers can start before the first turn saves an active agent.
+                agent_name=session.snapshot.continuation.active_agent
+                or self._terminal_default_agent,
                 trace_context=self._terminal_trace,
+                instance=session.journal.view.instance,
+                owner_digest=owner_digest(session.journal.owner_token),
             )
         )
 
@@ -2845,8 +2705,11 @@ class SessionManager:
         finally:
             publish(previous)
 
-    def bind_terminal(self, terminal_id: str, *, core_id: str | None = None) -> None:
+    def bind_terminal(
+        self, terminal_id: str, *, core_id: str | None = None, default_agent: str | None = None
+    ) -> None:
         """Bind active interactive sessions in this manager to a terminal identity."""
+        self._terminal_default_agent = default_agent
         self._terminal_binding = SessionTerminalAttachmentSnapshot(
             core_id=core_id,
             terminal_id=terminal_id,
@@ -2876,27 +2739,17 @@ class SessionManager:
         unlink_core = core_id or binding.core_id
         unlink_terminal = terminal_id or binding.terminal_id
         if unlink_core:
-            remove_terminal_pointer(
-                unlink_core,
-                unlink_terminal,
-                expected_session_id=current.session_id,
-            )
+            current._unlink_terminal(unlink_core, unlink_terminal)
 
     def _activate(self, session: Session) -> None:
         current = self._current_session
         if not self._retain_multiple and current is not None and current is not session:
             if current.state is not HandleState.CLOSED:
                 idle_now = current._gate.defer_drain_close(current._finalize_after_drain)
-                if current.state is HandleState.DRAINING:
-                    core_id, terminal_id = current._commit_clean_close_metadata()
-                    if core_id and terminal_id:
-                        remove_terminal_pointer(
-                            core_id,
-                            terminal_id,
-                            expected_session_id=current.session_id,
-                        )
                 if idle_now:
-                    current._finalize_closed()
+                    current._finalize_after_drain()
+                else:
+                    current._detach_for_switch()
         self._current_session = session
         if self._terminal_binding is not None and self.owns_session(session):
             session.set_terminal_attachment(self._terminal_binding)
@@ -2907,7 +2760,7 @@ class SessionManager:
         resolved = self._validate_target(target)
         if resolved is None:
             return False
-        return self.get_owned_session(resolved) is not None
+        return self.get_owned_session(target) is not None
 
     def is_session_owned(self, target: str | pathlib.Path | StoredSession | Session) -> bool:
         """Return whether this manager or another live process holds the owner lease."""
@@ -2934,6 +2787,7 @@ class SessionManager:
         *,
         core_id: str | None = None,
         expected_updated_at: datetime | None = None,
+        expected_instance: str | None = None,
     ) -> None:
         """Mark a previously interrupted session's terminal binding inactive without loading it."""
         expected_utc = (
@@ -2960,7 +2814,7 @@ class SessionManager:
             )
 
         try:
-            self.patch_unowned(session_id, _retire)
+            self.patch_unowned(session_id, _retire, expected_instance=expected_instance)
         except SessionBusyError:
             return
 
@@ -3003,9 +2857,11 @@ class SessionManager:
         resolved = self._validate_target(target)
         if resolved is None:
             return
-        handle = self.get_owned_session(resolved)
+        handle = self.get_owned_session(target)
         if handle is not None:
-            handle.abort()
+            # Harness and ACP release rather than close_cleanly. Only index
+            # an idle journal, after fencing both host and journal admissions.
+            handle._abort(checkpoint_if_idle=True)
 
     def close(self) -> None:
         """Abort and release all owned session handles (keeping busy entries until lease release)."""
@@ -3022,6 +2878,8 @@ class SessionManager:
         if session.manager is not self:
             raise ValueError("Session handle does not belong to this SessionManager")
         self._validate_store_dir(session.directory)
+        if self.get_owned_session(session) is not session or session.state is not HandleState.OPEN:
+            raise SessionClosedError(session.session_id)
         self._activate(session)
 
 
@@ -3065,7 +2923,7 @@ def get_session_manager(
             "No active session manager has been registered. Create a SessionManager at the "
             "runtime/session boundary and pass it through Context or CommandContext."
         )
-    if _session_manager.base_dir != expected_paths.sessions:
+    if _session_manager.base_dir != session_root(expected_paths.root):
         raise RuntimeError(
             "Active session manager does not match the requested session store. Pass the "
             "correct SessionManager explicitly instead of resolving a new one."

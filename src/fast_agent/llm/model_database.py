@@ -15,7 +15,7 @@ from fast_agent.constants import (
     MAX_PROCESS_POLL_WAIT_SECONDS,
     MAX_TERMINAL_OUTPUT_BYTE_LIMIT,
 )
-from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS
+from fast_agent.llm.model_aliases import ANTHROPIC_VERTEX_MODEL_IDS, CASEFOLDED_MODEL_ALIASES
 from fast_agent.llm.model_mime_support import (
     RESPONSES_AUDIO_MIME_TYPES,
     ResourceSource,
@@ -41,6 +41,7 @@ from fast_agent.utils.text import strip_casefold, strip_to_none
 if TYPE_CHECKING:
     from openai.types.shared import ChatModel
 
+DEFAULT_PTC_ENABLED: Final = True
 GPT_63_ASTRA_MODEL: Final["ChatModel"] = "gpt-6.3-astra"
 
 # GPT-5.6 and later keep a prompt cache for at least 30 minutes, so a managed-process
@@ -100,8 +101,11 @@ class ModelParameters(BaseModel):
     shell_tool_profile: ResolvedShellToolProfile | None = None
     """Optional model-specific shell contract selected when shell tool profile is auto."""
 
-    ptc_enabled: bool = False
+    ptc_enabled: bool = DEFAULT_PTC_ENABLED
     """Default programmatic tool calling policy; explicit CLI/model/config settings win."""
+
+    ptc_function_persistence: bool = True
+    """Allow checked session helpers when ``ptc.function_persistence`` is auto."""
 
     ptc_tool_format: Literal["json", "freeform"] | None = None
     """Default input format of the programmatic tool calling code tool when
@@ -281,8 +285,7 @@ def _model_variant(params: ModelParameters, **changes: object) -> ModelParameter
 class ModelDatabase:
     """Centralized model configuration database"""
 
-    _RUNTIME_MODEL_DEFAULT_PROVIDERS: ClassVar[dict[str, Provider]] = {}
-    _RUNTIME_MODEL_PARAMS: ClassVar[dict[str, ModelParameters]] = {}
+    _RUNTIME_MODEL_PARAMS: ClassVar[dict[str, dict[Provider | None, ModelParameters]]] = {}
     REMOVED_MODEL_NAMES: frozenset[str] = frozenset(
         {
             "claude-3-haiku-20240307",
@@ -612,6 +615,7 @@ class ModelDatabase:
     )
 
     FAST_AGENT_STANDARD = ModelParameters(
+        ptc_enabled=False,
         context_window=1000000,
         max_output_tokens=100000,
         tokenizes=TEXT_ONLY,
@@ -735,8 +739,6 @@ class ModelDatabase:
     )
 
     OPENAI_GPT_6_ASTRA = ModelParameters(
-        # PTC is on by default for the current Astra/Sol/Terra/Luna generation.
-        ptc_enabled=True,
         json_mode="schema",
         structured_tool_policy="always",
         context_window=272_000,
@@ -797,6 +799,9 @@ class ModelDatabase:
     OPENAI_GPT_63_ASTRA_RESPONSES = _model_variant(
         OPENAI_GPT_63_ASTRA,
         tokenizes=[*OPENAI_MULTIMODAL, *RESPONSES_AUDIO_MIME_TYPES],
+        reasoning_effort_spec=_effort_spec(
+            ["low", "medium", "high", "xhigh", "max", "persistent"], default="medium"
+        ),
     )
 
     # Terra supports none through max effort, with medium as the API default.
@@ -888,7 +893,6 @@ class ModelDatabase:
     # Opus and Sonnet 5.6 share always-on adaptive thinking and medium effort.
     ANTHROPIC_56 = _model_variant(
         ANTHROPIC_OPUS_55,
-        ptc_enabled=True,
         anthropic_task_budget_supported=True,
         anthropic_web_search_version="web_search_20260318",
         anthropic_web_fetch_version="web_fetch_20260318",
@@ -993,10 +997,8 @@ class ModelDatabase:
         shell_tool_name="Shell",
         shell_edit_tool="write_text_file",
     )
-    # Flash defaults to PTC, where the direct writer/editor contract does not apply.
     DEEPSEEK_V4_FLASH = _model_variant(
         DEEPSEEK_V4_PRO,
-        ptc_enabled=True,
         model_specific=PYTHON_SANDBOX_REMINDER,
     )
     DEEPSEEK_V41_FLASH = _model_variant(DEEPSEEK_V4_FLASH, tokenizes=[*OPENAI_VISION, "image/gif"])
@@ -1077,7 +1079,7 @@ class ModelDatabase:
     # streaming output cap here; larger outputs require long-decode continuation.
     # https://aistudio.google.com/docs/models/gemini-4-argon
     GEMINI_4_STANDARD = GEMINI_38_FLASH.model_copy(
-        update={"reasoning_effort_spec": GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC, "ptc_enabled": True}
+        update={"reasoning_effort_spec": GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC}
     )
     # https://aistudio.google.com/docs/models/gemini-helium
     GEMINI_HELIUM = GEMINI_4_STANDARD.model_copy(
@@ -1166,9 +1168,8 @@ class ModelDatabase:
         model_specific="You have image understanding capabilities.",
     )
 
-    # K3.1 keeps K3's API limits and reasoning contract; PTC is validated on both routes.
-    KIMI_K31 = _model_variant(KIMI_K3, ptc_enabled=True)
-    KIMI_K31_HF = _model_variant(KIMI_K3_HF, ptc_enabled=True)
+    KIMI_K31 = KIMI_K3
+    KIMI_K31_HF = KIMI_K3_HF
 
     NEMOTRON_CASCADE_3 = ModelParameters(
         context_window=1_048_576,
@@ -1179,7 +1180,6 @@ class ModelDatabase:
         reasoning_effort_spec=GLM_REASONING_TOGGLE_SPEC,
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
-        ptc_enabled=True,
     )
 
     # Glimmer 1.5 has a 1M context and defaults to xhigh. Do not inherit
@@ -1223,7 +1223,6 @@ class ModelDatabase:
     NEMOCHONK_NANO = ModelParameters(
         context_window=1_048_576,
         max_output_tokens=262_144,
-        ptc_enabled=True,
         tokenizes=OPENAI_VISION,
         json_mode="schema",
         reasoning="reasoning_content",
@@ -1352,7 +1351,6 @@ class ModelDatabase:
     )
 
     GLM_5_3_FLASH = ModelParameters(
-        ptc_enabled=True,
         context_window=1_000_000,
         max_output_tokens=131072,
         tokenizes=ZAI_GLM_53_FLASH_MULTIMODAL,
@@ -1372,7 +1370,6 @@ class ModelDatabase:
         max_output_tokens=943_718,
         json_mode="schema",
         structured_tool_policy="defer",
-        ptc_enabled=True,
     )
 
     HY4_FLASH_DEV = ModelParameters(
@@ -1388,7 +1385,6 @@ class ModelDatabase:
     )
 
     HY4_HF = ModelParameters(
-        ptc_enabled=True,
         context_window=1_048_576,
         max_output_tokens=65536,
         tokenizes=OPENAI_VISION,
@@ -1507,7 +1503,6 @@ class ModelDatabase:
     )
 
     HF_PROVIDER_QWEN38_2_4T = ModelParameters(
-        ptc_enabled=True,
         context_window=1_000_000,
         max_output_tokens=131_072,
         tokenizes=TEXT_ONLY,
@@ -1531,7 +1526,6 @@ class ModelDatabase:
         compaction_trigger_tokens=300_000,
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
-        ptc_enabled=True,
     )
 
     # Groq-hosted Qwen3.6-27B. Groq's OpenAI-compatible API returns reasoning in
@@ -1565,6 +1559,20 @@ class ModelDatabase:
         ),
     )
 
+    # https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash
+    ALIYUN_QWEN38_FLASH = ModelParameters(
+        context_window=1_000_000,
+        max_output_tokens=131_072,
+        tokenizes=QWEN38_MULTIMODAL,
+        json_mode="schema",
+        reasoning="reasoning_content",
+        reasoning_effort_spec=ReasoningEffortSpec(
+            kind="toggle",
+            default=ReasoningEffortSetting(kind="toggle", value=False),
+        ),
+        default_provider=Provider.ALIYUN,
+        fast=True,
+    )
     ALIYUN_QWEN3_MODERN = ModelParameters(
         context_window=256_000,
         max_output_tokens=64_000,
@@ -1812,6 +1820,7 @@ class ModelDatabase:
         "deepseek-ai/deepseek-v3.2": HF_PROVIDER_DEEPSEEK32,
         "deepseek-ai/deepseek-v4-pro": HF_PROVIDER_DEEPSEEK4_PRO,
         # aliyun modern
+        "qwen3.8-flash": ALIYUN_QWEN38_FLASH,
         "qwen3-max": ALIYUN_QWEN3_MODERN,
     }
     _PROVIDER_MODEL_OVERRIDES: ClassVar[dict[tuple[Provider, str], ModelParameters]] = {
@@ -1873,6 +1882,10 @@ class ModelDatabase:
         GLM_5_2,
         default_provider=Provider.ZAI,
         process_poll_default_wait_seconds=240,
+    )
+    # https://console.groq.com/docs/model/openai/gpt-oss-120b
+    _PROVIDER_MODEL_OVERRIDES[Provider.GROQ, "openai/gpt-oss-120b"] = _model_variant(
+        OPENAI_GPT_OSS_SERIES, max_output_tokens=65_536, fast=True
     )
     # These HF routes can skip the tool or reject combined schema+tools requests.
     # Defer structured output: tools first, then a schema-only turn.
@@ -1959,17 +1972,25 @@ class ModelDatabase:
             return cls._PROVIDER_MODEL_OVERRIDES.get((Provider.COPILOT, spec.model_id))
         if effective_provider == Provider.GOOGLE_VERTEX:
             model = model.rsplit("publishers/google/models/", 1)[-1]
-        normalized = cls.normalize_model_name(model)
+        if effective_provider is Provider.OPENROUTER:
+            # A separated OpenRouter ID (e.g. openai/gpt-5.4 or openrouter/auto)
+            # is opaque. Only remove a provider prefix from a user-facing spec.
+            normalized = cls._normalize_provider_lookup_name(model)
+            if provider is None:
+                normalized = cls._model_name_without_explicit_prefix(normalized)
+            else:
+                normalized = normalized.removeprefix("openrouter.")
+        else:
+            normalized = cls.normalize_model_name(model)
         if normalized in cls.REMOVED_MODEL_NAMES:
             return None
-        if effective_provider is not None:
-            provider_override = cls._PROVIDER_MODEL_OVERRIDES.get((effective_provider, normalized))
-            if provider_override is not None:
-                return provider_override
-        params = cls.MODELS.get(normalized)
+        params = cls.get_static_model_params(normalized, provider=effective_provider)
         if params is not None:
             return params
-        return cls._RUNTIME_MODEL_PARAMS.get(normalized)
+        routes = cls._RUNTIME_MODEL_PARAMS.get(normalized, {})
+        if effective_provider is None and len(routes) > 1:
+            return None
+        return routes.get(effective_provider)
 
     @classmethod
     def get_static_model_params(
@@ -1995,18 +2016,8 @@ class ModelDatabase:
         *,
         request_provider: Provider,
     ) -> ModelParameters | None:
-        """Parameters for a request model that differs from the LLM's resolved model.
-
-        Keeps the provider-less lookup, except that Hugging Face route overrides apply only
-        to requests sent through Hugging Face; other providers see the shared catalog entry.
-        """
-        normalized = cls.normalize_model_name(model)
-        hf_override = cls._PROVIDER_MODEL_OVERRIDES.get((Provider.HUGGINGFACE, normalized))
-        if hf_override is None:
-            return cls.get_model_params(model)
-        if request_provider is Provider.HUGGINGFACE:
-            return hf_override
-        return cls.MODELS[normalized]
+        """Resolve a different request model on the provider actually sending it."""
+        return cls.get_model_params(model, provider=request_provider)
 
     @classmethod
     def normalize_model_name(cls, model: str) -> str:
@@ -2396,6 +2407,8 @@ class ModelDatabase:
     @classmethod
     def resolve_wire_model_name(cls, *, provider: Provider, model_name: str) -> str:
         stripped = model_name.strip()
+        if provider is Provider.OPENROUTER:
+            return stripped
         base_model = stripped
         route_suffix = ""
         if provider is Provider.HUGGINGFACE and ":" in stripped:
@@ -2465,17 +2478,13 @@ class ModelDatabase:
 
         return model_spec
 
-    @classmethod
-    def _preset_for_model_name(cls, model_spec: str) -> str | None:
-        from fast_agent.llm.model_factory import ModelFactory
-
-        return ModelFactory.MODEL_PRESETS.get(model_spec) or ModelFactory.MODEL_PRESETS.get(
-            strip_casefold(model_spec)
-        )
+    @staticmethod
+    def _preset_for_model_name(model_spec: str) -> str | None:
+        return CASEFOLDED_MODEL_ALIASES.get(strip_casefold(model_spec))
 
     @classmethod
     def _normalize_provider_lookup_key(cls, model_key: str) -> tuple[str, Provider | None]:
-        if model_key in cls.MODELS or model_key in cls._RUNTIME_MODEL_PARAMS:
+        if model_key in cls.MODELS:
             return model_key, None
 
         explicit_provider = cls._provider_from_explicit_prefix(model_key)
@@ -2511,60 +2520,45 @@ class ModelDatabase:
         if normalized in cls.REMOVED_MODEL_NAMES:
             return None
 
-        runtime_provider = cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.get(normalized)
-        if runtime_provider is not None:
-            return runtime_provider
-
-        params = cls.MODELS.get(normalized) or cls._RUNTIME_MODEL_PARAMS.get(normalized)
-        return cls._default_provider_for_lookup(
-            model_key=model_key,
-            normalized=normalized,
-            parsed_provider=parsed_provider,
-            params=params,
-        )
+        # Explicit routes, including those in presets, take precedence over the
+        # shared catalog default. Only infer a runtime route if it is unique.
+        if parsed_provider is not None:
+            return parsed_provider
+        if params := cls.MODELS.get(normalized):
+            return params.default_provider
+        routes = cls._RUNTIME_MODEL_PARAMS.get(normalized, {})
+        return next(iter(routes)) if len(routes) == 1 else None
 
     @classmethod
-    def _default_provider_for_lookup(
-        cls,
-        *,
-        model_key: str,
-        normalized: str,
-        parsed_provider: Provider | None,
-        params: ModelParameters | None,
-    ) -> Provider | None:
-        if model_key == normalized and params is not None:
-            return params.default_provider
-
-        explicit_provider = cls._provider_from_explicit_prefix(model_key)
-        if explicit_provider is not None:
-            return explicit_provider
-
-        if params is None:
-            return None
-        if params.default_provider is not None:
-            return params.default_provider
-
-        return parsed_provider
+    def _runtime_model_key(cls, model: str) -> tuple[str, Provider | None]:
+        model_key = cls._normalize_provider_lookup_name(model)
+        provider = cls._provider_from_explicit_prefix(model_key)
+        if provider is Provider.OPENROUTER:
+            return cls._model_name_without_explicit_prefix(model_key), provider
+        return cls.normalize_model_name(model), provider
 
     @classmethod
     def register_runtime_model_params(cls, model: str, params: ModelParameters) -> None:
         """Register runtime model parameters for dynamic providers."""
-        model_key = cls.normalize_model_name(model)
-        if not model_key:
-            return
-        cls._RUNTIME_MODEL_PARAMS[model_key] = params
-
-        if params.default_provider is not None:
-            cls._RUNTIME_MODEL_DEFAULT_PROVIDERS[model_key] = params.default_provider
+        model_key, provider = cls._runtime_model_key(model)
+        if model_key:
+            routes = cls._RUNTIME_MODEL_PARAMS.setdefault(model_key, {})
+            routes[provider or params.default_provider] = params
 
     @classmethod
     def unregister_runtime_model_params(cls, model: str) -> None:
-        """Remove runtime model parameter metadata for a model."""
-        model_key = cls.normalize_model_name(model)
-        if not model_key:
+        """Remove one route; a bare model name must be unambiguous."""
+        model_key, provider = cls._runtime_model_key(model)
+        routes = cls._RUNTIME_MODEL_PARAMS.get(model_key)
+        if not routes:
             return
-        cls._RUNTIME_MODEL_PARAMS.pop(model_key, None)
-        cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.pop(model_key, None)
+        if provider is None:
+            if len(routes) != 1:
+                return
+            provider = next(iter(routes))
+        routes.pop(provider, None)
+        if not routes:
+            del cls._RUNTIME_MODEL_PARAMS[model_key]
 
     @classmethod
     def clear_runtime_model_params(cls, provider: Provider | None = None) -> None:
@@ -2575,13 +2569,12 @@ class ModelDatabase:
         """
         if provider is None:
             cls._RUNTIME_MODEL_PARAMS.clear()
-            cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.clear()
             return
 
-        for model_key, params in list(cls._RUNTIME_MODEL_PARAMS.items()):
-            if params.default_provider == provider:
-                cls._RUNTIME_MODEL_PARAMS.pop(model_key, None)
-                cls._RUNTIME_MODEL_DEFAULT_PROVIDERS.pop(model_key, None)
+        for model_key, routes in list(cls._RUNTIME_MODEL_PARAMS.items()):
+            routes.pop(provider, None)
+            if not routes:
+                del cls._RUNTIME_MODEL_PARAMS[model_key]
 
     @classmethod
     def list_runtime_models(cls, provider: Provider | None = None) -> list[str]:
@@ -2591,8 +2584,8 @@ class ModelDatabase:
 
         return sorted(
             model_key
-            for model_key, params in cls._RUNTIME_MODEL_PARAMS.items()
-            if params.default_provider == provider
+            for model_key, routes in cls._RUNTIME_MODEL_PARAMS.items()
+            if provider in routes
         )
 
     @classmethod

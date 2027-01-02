@@ -37,6 +37,13 @@ class PassthroughLLM(FastAgentLLM):
         self._correlation_id: int = 0
         self._synthetic_turn_count = 0
 
+    def clear(self, *, clear_prompts: bool = False) -> None:
+        super().clear(clear_prompts=clear_prompts)
+        if clear_prompts:
+            # A fixed reply belongs to the conversation that set it. A full
+            # history replacement must not leak it into the next selection.
+            self._fixed_response = None
+
     async def initialize(self) -> None:
         pass
 
@@ -66,7 +73,7 @@ class PassthroughLLM(FastAgentLLM):
             except json.JSONDecodeError as exc:
                 raise ValueError(f"Invalid JSON arguments: {parts[2]}") from exc
 
-        self.logger.info(f"Calling tool {tool_name} with arguments {arguments}")
+        self.logger.info("Calling tool", tool_name=tool_name)
         return tool_name, arguments
 
     async def _apply_prompt_provider_specific(

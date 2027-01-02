@@ -218,6 +218,10 @@ class InstalledSkillEntry:
     def is_live_mcp(self) -> bool:
         return self.provenance_status == "live_mcp"
 
+    @property
+    def inactive_label(self) -> str:
+        return "disabled" if self.is_live_mcp else "shadowed"
+
     def matches(self, query: str) -> bool:
         """Multi-word case-insensitive match across metadata, provenance, resources, and update status."""
         return _matches_skill_fields(
@@ -231,7 +235,7 @@ class InstalledSkillEntry:
                 self.source_origin or "",
                 " ".join(self.resource_dirs),
                 self.update_status or "",
-                "shadowed" if not self.active_for_agent else "active",
+                "active" if self.active_for_agent else self.inactive_label,
             ),
         )
 
@@ -903,8 +907,13 @@ def build_skill_capability_model(
             )
         )
 
-    mcp_skills_enabled = (
-        bool(getattr(agent_cfg, "mcp_skills", True)) if agent_cfg is not None else True
+    # Keep disabled entries visible for management, but only count skills this
+    # agent could use. A registry may advertise more than runtime policy allows.
+    runtime_registries = getattr(agent_obj, "runtime_mcp_skill_registries", None)
+    available_mcp = (
+        {(reg.server_name, skill.uri) for reg in runtime_registries() for skill in reg.skills}
+        if callable(runtime_registries)
+        else None
     )
     mcp_runtime = getattr(getattr(agent_obj, "aggregator", None), "mcp_skills", None)
     for reg in mcp_registries:
@@ -948,7 +957,11 @@ def build_skill_capability_model(
                     group_key=group_key,
                     is_managed_dir=False,
                     is_override=False,
-                    active_for_agent=mcp_skills_enabled,
+                    active_for_agent=(
+                        (server_name, skill_uri) in available_mcp
+                        if available_mcp is not None
+                        else bool(getattr(agent_cfg, "mcp_skills", True))
+                    ),
                     provenance_status="live_mcp",
                     provenance_summary=f"mcp-server {server_name} (live)",
                     source_origin="mcp",

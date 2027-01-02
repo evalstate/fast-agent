@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import typer
 from ruamel.yaml import YAML
@@ -17,7 +17,6 @@ from fast_agent.cli.mcp_config_migration import (
     write_mcp_migration,
 )
 from fast_agent.config import (
-    SHELL_WRITE_TEXT_FILE_MODE_HELP,
     SHELL_WRITE_TEXT_FILE_MODES,
     LoggerSettings,
     ShellSettings,
@@ -33,34 +32,21 @@ from fast_agent.home import (
     discover_config_files,
     resolve_fast_agent_home,
 )
-from fast_agent.human_input.form_fields import FormSchema, boolean, integer, string
+from fast_agent.human_input.form_fields import FormSchema, boolean, choice, integer, string
 from fast_agent.human_input.simple_form import form_sync
-from fast_agent.types.streaming import STREAMING_MODE_HELP, normalize_streaming_mode
+from fast_agent.types.streaming import STREAMING_MODES, normalize_streaming_mode
 from fast_agent.utils.numeric import nonnegative_int_or_none, positive_int_or_none
+from fast_agent.utils.path_display import format_relative_path
 from fast_agent.utils.text import strip_to_none
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 app = typer.Typer(help="Configure fast-agent settings interactively.", add_completion=False)
 
-DISPLAY_BOOL_DEFAULTS: dict[str, bool] = {
-    "render_fences_with_syntax": True,
-    "code_word_wrap": True,
-    "progress_display": True,
-    "show_chat": True,
-    "stream_reprint_banner": True,
-    "show_tools": True,
-    "truncate_tools": True,
-    "enable_markup": True,
-    "enable_prompt_marks": True,
-}
-
-SHELL_FORM_BOOL_DEFAULTS: dict[str, bool] = {
-    "show_bash": True,
-    "retain_truncated_output": True,
-    "prefer_local_shell": False,
-    "enable_read_text_file": True,
-}
-
 SHELL_FORM_POSITIVE_INTEGER_FIELDS = (
+    "timeout_seconds",
+    "warning_interval_seconds",
     "retained_output_max_bytes",
     "durable_output_max_bytes",
     "process_poll_max_wait_seconds",
@@ -97,41 +83,18 @@ def _default_config_file() -> Path:
 
 
 def _load_config(config_path: Path | None = None) -> tuple[dict[str, Any], Path]:
-    """Load config file, creating if needed. Returns (config, path).
-
-    Args:
-        config_path: Optional explicit path to config file. If not provided,
-                     edits the discovered config (env, cwd, legacy), creating
-                     the environment-dir config if none exist.
-    """
-    if config_path is not None:
-        # Use explicit path
-        resolved_path = config_path.resolve()
-        if resolved_path.exists():
-            with resolved_path.open(encoding="utf-8") as f:
-                config = _yaml.load(f) or {}
-            return config, resolved_path
-        # File doesn't exist yet - will be created
-        return {}, resolved_path
-
-    found_path = _default_config_file().resolve()
-
-    if found_path.exists():
-        with found_path.open(encoding="utf-8") as f:
-            config = _yaml.load(f) or {}
-        return config, found_path
-
-    return {}, found_path
+    """Read the selected file, leaving a missing path untouched until submission."""
+    path = (config_path or _default_config_file()).resolve()
+    if not path.exists():
+        return {}, path
+    with path.open(encoding="utf-8") as f:
+        return _yaml.load(f) or {}, path
 
 
 def _load_effective_config(config_path: Path | None = None) -> dict[str, Any]:
     """Load the effective settings used to prefill interactive forms."""
     if config_path is not None:
-        resolved_path = config_path.resolve()
-        if resolved_path.exists():
-            with resolved_path.open(encoding="utf-8") as f:
-                return _yaml.load(f) or {}
-        return {}
+        return _load_config(config_path)[0]
 
     discovered_config, _ = load_implicit_settings(start_path=Path.cwd())
     return discovered_config
@@ -156,48 +119,33 @@ def show_mcp_config(
         if view == "source"
         else {"servers": mcp.effective_server_view()}
     )
+    # A custom HTTP header may carry an environment secret under any name.
+    # Keep the names for diagnostics, never print the resolved values.
+    for server in payload.get("servers", {}).values():
+        if headers := server.get("headers"):
+            server["headers"] = dict.fromkeys(headers, "[REDACTED]")
     output = YAML()
     output.default_flow_style = False
     output.dump({"mcp": payload}, sys.stdout)
 
 
-def _overlay_section_updates(
-    *,
-    minimal_write: bool,
-    updates: dict[str, Any],
-    baseline: ShellSettings | LoggerSettings,
-) -> dict[str, Any]:
-    """Return the raw section contents to persist for the target file."""
-    if not minimal_write:
-        return updates
-
-    baseline_values = baseline.model_dump(mode="python")
-    return {key: value for key, value in updates.items() if baseline_values.get(key) != value}
-
-
-def _replace_config_section(
+def _update_config_section(
     config_data: dict[str, Any],
     *,
     section_name: str,
+    edited_fields: set[str],
     section_updates: dict[str, Any],
 ) -> None:
-    """Replace a config section in-place, removing cleared keys and empty sections."""
+    """Update only form fields, leaving other settings and their YAML comments intact."""
     current_section = config_data.get(section_name)
-    if current_section is None or not isinstance(current_section, dict):
+    if not isinstance(current_section, dict):
         current_section = {}
-        if section_updates:
-            config_data[section_name] = current_section
-
-    if not section_updates:
+        config_data[section_name] = current_section
+    for key in edited_fields - section_updates.keys():
+        current_section.pop(key, None)
+    current_section.update(section_updates)
+    if not current_section:
         config_data.pop(section_name, None)
-        return
-
-    for key in list(current_section):
-        if key not in section_updates:
-            current_section.pop(key, None)
-
-    for key, value in section_updates.items():
-        current_section[key] = value
 
 
 def _save_config(config: dict[str, Any], config_path: Path) -> None:
@@ -205,15 +153,6 @@ def _save_config(config: dict[str, Any], config_path: Path) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     with config_path.open("w", encoding="utf-8") as f:
         _yaml.dump(config, f)
-
-
-def _settings_field_description(
-    settings_type: type[ShellSettings] | type[LoggerSettings],
-    field_name: str,
-) -> str:
-    """Get description from a settings model field."""
-    field_info = settings_type.model_fields.get(field_name)
-    return field_info.description if field_info and field_info.description else ""
 
 
 def _field_title(field_name: str) -> str:
@@ -241,11 +180,11 @@ def _build_shell_form(current: ShellSettings) -> FormSchema:
         annotation = field_info.annotation
 
         if name == "write_text_file_mode":
-            fields[name] = string(
+            fields[name] = choice(
+                list(SHELL_WRITE_TEXT_FILE_MODES),
                 title=_field_title(name),
-                description=f"{desc} ({SHELL_WRITE_TEXT_FILE_MODE_HELP})",
+                description="Select local file editing tools. Auto follows the model's preferences.",
                 default=str(current_value or "auto"),
-                max_length=max(len(mode) for mode in SHELL_WRITE_TEXT_FILE_MODES),
             )
             continue
 
@@ -274,38 +213,32 @@ def _build_shell_form(current: ShellSettings) -> FormSchema:
                 minimum=(0 if name in SHELL_FORM_NONNEGATIVE_INTEGER_FIELDS else 1),
                 maximum=maximum,
             )
-        elif annotation == int | None:
-            # Handle optional integers (like output_display_lines, output_byte_limit)
-            max_val = 1000 if "lines" in name else 1048576
-            if name == "output_display_lines":
-                fields[name] = integer(
-                    title=_field_title(name),
-                    description=f"{desc} (-1 = show all, 0 = show none)",
-                    default=current_value if current_value is not None else -1,
-                    minimum=-1,
-                    maximum=max_val,
-                )
-                continue
-
-            if name == "output_byte_limit":
-                fields[name] = integer(
-                    title=_field_title(name),
-                    description=f"{desc} (0 = auto)",
-                    default=current_value if current_value is not None else 0,
-                    minimum=0,
-                    maximum=max_val,
-                )
-                continue
-
+        elif name == "output_display_lines":
             fields[name] = integer(
                 title=_field_title(name),
-                description=desc,
-                default=current_value if current_value is not None else 0,
+                description="Number of lines to display (-1 = show all, 0 = show none).",
+                default=current_value if current_value is not None else -1,
+                minimum=-1,
+            )
+        elif name == "output_byte_limit":
+            # An omitted limit allows the catalog to override the global default.
+            fields[name] = integer(
+                title=_field_title(name),
+                description="Leave blank for the model catalog or use 0 for automatic sizing.",
+                default=(
+                    None if current.output_byte_limit_selection == "default" else current_value or 0
+                ),
                 minimum=0,
-                maximum=max_val,
+            )
+        elif name == "running_output_byte_limit":
+            fields[name] = integer(
+                title=_field_title(name),
+                description="Preview bytes for running commands. Leave blank to use the normal preview.",
+                default=current_value,
+                minimum=256,
             )
 
-    return FormSchema(**fields)
+    return FormSchema(**fields).required("write_text_file_mode")
 
 
 def _build_display_form(current: LoggerSettings) -> FormSchema:
@@ -313,44 +246,37 @@ def _build_display_form(current: LoggerSettings) -> FormSchema:
     return FormSchema(
         theme_file=string(
             title="Theme File",
-            description=f"{_settings_field_description(LoggerSettings, 'theme_file')} (blank = default)",
+            description="Path to a Rich theme file, relative to the config file. Leave blank for the default.",
             default=current.theme_file or "",
             max_length=240,
+            multiline=False,
         ),
         code_theme=string(
             title="Code Theme",
-            description=(
-                f"{_settings_field_description(LoggerSettings, 'code_theme')} "
-                "(examples: native, monokai, emacs, ansi_dark)"
-            ),
-            default=current.code_theme or "native",
+            description="Syntax highlighting theme, e.g. ansi_dark or native. Leave blank for the default.",
+            default=current.code_theme,
             max_length=80,
+            multiline=False,
         ),
-        streaming=string(
+        streaming=choice(
+            list(STREAMING_MODES),
             title="Streaming Mode",
-            description=(
-                f"{_settings_field_description(LoggerSettings, 'streaming')} "
-                f"({STREAMING_MODE_HELP})"
-            ),
+            description="Choose how the console displays a reply as it arrives.",
             default=current.streaming,
-            max_length=16,
         ),
         render_fences_with_syntax=boolean(
             title="Syntax Fences",
-            description=_settings_field_description(LoggerSettings, "render_fences_with_syntax"),
+            description="Apply syntax highlighting to fenced code blocks.",
             default=current.render_fences_with_syntax,
         ),
         code_word_wrap=boolean(
             title="Wrap Code",
-            description=_settings_field_description(LoggerSettings, "code_word_wrap"),
+            description="Wrap long lines in code blocks to fit the terminal.",
             default=current.code_word_wrap,
         ),
         apply_patch_preview_max_lines=integer(
             title="Apply Patch Preview Lines",
-            description=(
-                f"{_settings_field_description(LoggerSettings, 'apply_patch_preview_max_lines')} "
-                "(0 = show all)"
-            ),
+            description="Limit the number of lines in patch and write previews. Use 0 for all lines.",
             default=current.apply_patch_preview_max_lines
             if current.apply_patch_preview_max_lines is not None
             else 0,
@@ -359,230 +285,142 @@ def _build_display_form(current: LoggerSettings) -> FormSchema:
         ),
         progress_display=boolean(
             title="Progress Display",
-            description=_settings_field_description(LoggerSettings, "progress_display"),
+            description="Show progress while the agent is working.",
             default=current.progress_display,
         ),
         show_chat=boolean(
             title="Show Chat",
-            description=_settings_field_description(LoggerSettings, "show_chat"),
+            description="Show your messages and assistant replies in the console.",
             default=current.show_chat,
         ),
         stream_reprint_banner=boolean(
             title="Stream Reprint Banner",
-            description=_settings_field_description(LoggerSettings, "stream_reprint_banner"),
+            description="Show a banner when the console prints the finished reply again.",
             default=current.stream_reprint_banner,
         ),
         show_tools=boolean(
             title="Show Tools",
-            description=_settings_field_description(LoggerSettings, "show_tools"),
+            description="Show tool calls and their results.",
             default=current.show_tools,
         ),
         truncate_tools=boolean(
             title="Truncate Tools",
-            description=_settings_field_description(LoggerSettings, "truncate_tools"),
+            description="Shorten long tool calls in the console.",
             default=current.truncate_tools,
         ),
         enable_markup=boolean(
             title="Enable Markup",
-            description=_settings_field_description(LoggerSettings, "enable_markup"),
+            description="Interpret Rich formatting tags in console output.",
             default=current.enable_markup,
         ),
         enable_prompt_marks=boolean(
             title="Prompt Marks",
-            description=_settings_field_description(LoggerSettings, "enable_prompt_marks"),
+            description="Add prompt markers in terminals that support OSC 133.",
             default=current.enable_prompt_marks,
         ),
-    )
+    ).required("streaming")
 
 
 def _normalize_shell_updates(result: dict[str, Any]) -> dict[str, Any]:
-    """Normalize shell form results into config values."""
-    shell_updates: dict[str, Any] = {}
-
-    timeout_seconds = positive_int_or_none(result.get("timeout_seconds"))
-    if timeout_seconds is not None:
-        shell_updates["timeout_seconds"] = timeout_seconds
-
-    warning_interval_seconds = positive_int_or_none(result.get("warning_interval_seconds"))
-    if warning_interval_seconds is not None:
-        shell_updates["warning_interval_seconds"] = warning_interval_seconds
-
-    # output_display_lines: -1 means show all (None), 0 means show none, >0 means show amount.
-    output_lines = result.get("output_display_lines", -1)
-    if output_lines == -1:
-        shell_updates["output_display_lines"] = None
-    else:
-        shell_updates["output_display_lines"] = output_lines
-
-    # output_byte_limit: 0 means auto (None), >0 means explicit cap.
-    byte_limit = result.get("output_byte_limit", 0)
-    if byte_limit == 0:
-        shell_updates["output_byte_limit"] = None
-    else:
-        shell_updates["output_byte_limit"] = byte_limit
-
-    for key, default in SHELL_FORM_BOOL_DEFAULTS.items():
-        shell_updates[key] = bool(result.get(key, default))
-
+    """Translate the editor's sentinel values to the shell settings schema."""
+    updates = result.copy()
     for key in SHELL_FORM_POSITIVE_INTEGER_FIELDS:
-        value = positive_int_or_none(result.get(key))
-        if value is not None:
-            shell_updates[key] = value
-
+        if positive_int_or_none(result.get(key)) is None:
+            updates.pop(key, None)
     for key in SHELL_FORM_NONNEGATIVE_INTEGER_FIELDS:
-        value = nonnegative_int_or_none(result.get(key))
-        if value is not None:
-            shell_updates[key] = value
+        if nonnegative_int_or_none(result.get(key)) is None:
+            updates.pop(key, None)
 
-    # File-edit tool mode: auto|on|off|apply_patch|edit_file (defaults to auto).
-    mode_raw = result.get("write_text_file_mode", "auto")
-    shell_updates["write_text_file_mode"] = normalize_shell_write_text_file_mode(mode_raw) or "auto"
-
-    return shell_updates
-
-
-def _preserve_unedited_section_values(
-    config_data: dict[str, Any],
-    *,
-    section_name: str,
-    edited_fields: set[str],
-    updates: dict[str, Any],
-) -> dict[str, Any]:
-    """Carry forward raw values for fields omitted from an interactive form."""
-    current_section = config_data.get(section_name)
-    if not isinstance(current_section, dict):
-        return updates
-    preserved = {key: value for key, value in current_section.items() if key not in edited_fields}
-    preserved.update(updates)
-    return preserved
+    if result.get("output_display_lines") == -1:
+        updates["output_display_lines"] = None
+    if result.get("output_byte_limit") == 0:
+        updates["output_byte_limit"] = None
+    # An empty running preview field explicitly disables the separate running limit.
+    updates.setdefault("running_output_byte_limit", None)
+    mode = normalize_shell_write_text_file_mode(result.get("write_text_file_mode"))
+    updates["write_text_file_mode"] = mode or "auto"
+    return updates
 
 
 def _normalize_display_updates(result: dict[str, Any]) -> dict[str, Any]:
-    """Normalize display form results into logger config values."""
-    logger_updates: dict[str, Any] = {}
-
-    theme_file = result.get("theme_file", "")
-    if isinstance(theme_file, str):
-        logger_updates["theme_file"] = strip_to_none(theme_file)
-
-    code_theme = result.get("code_theme", "")
-    if isinstance(code_theme, str):
-        logger_updates["code_theme"] = strip_to_none(code_theme) or "native"
-
-    streaming = result.get("streaming", "markdown")
-    if isinstance(streaming, str):
-        logger_updates["streaming"] = normalize_streaming_mode(streaming)
-
-    apply_patch_preview_max_lines = result.get("apply_patch_preview_max_lines", 120)
-    if isinstance(apply_patch_preview_max_lines, int):
-        logger_updates["apply_patch_preview_max_lines"] = (
-            None if apply_patch_preview_max_lines == 0 else apply_patch_preview_max_lines
-        )
-
-    for key, default in DISPLAY_BOOL_DEFAULTS.items():
-        logger_updates[key] = bool(result.get(key, default))
-
-    return logger_updates
+    """Remove blank theme overrides and translate the unlimited preview setting."""
+    updates = result.copy()
+    for name in ("theme_file", "code_theme"):
+        value = strip_to_none(result.get(name))
+        if value is None:
+            updates.pop(name, None)
+        else:
+            updates[name] = value
+    updates["streaming"] = normalize_streaming_mode(result.get("streaming", "markdown"))
+    if result.get("apply_patch_preview_max_lines") == 0:
+        updates["apply_patch_preview_max_lines"] = None
+    return updates
 
 
-def _form_message(action: str, config_path: Path) -> str:
-    return f"{action}\n\nEditing: {config_path}"
+def _edit_settings[T: (LoggerSettings, ShellSettings)](
+    config: Path | None,
+    *,
+    section: str,
+    label: str,
+    settings: type[T],
+    build_form: Callable[[T], FormSchema],
+    normalize: Callable[[dict[str, Any]], dict[str, Any]],
+) -> None:
+    from fast_agent.ui.console import rich_print as rprint
+
+    config_data, config_path = _load_config(config)
+    effective = config_data if config is not None else _load_effective_config()
+    schema = build_form(settings(**(effective.get(section) or {})))
+    result = form_sync(
+        schema,
+        message=f"Editing {format_relative_path(config_path)}",
+        title=f"{label} Settings",
+    )
+    if result is None:
+        rprint("[yellow]Configuration cancelled.[/yellow]")
+        raise typer.Exit(0)
+
+    updates = normalize(result)
+    if config is None and not config_path.exists():
+        # Compare editor defaults so typing an explicit 16000-byte limit differs
+        # from leaving the limit blank for catalog selection.
+        defaults = build_form(settings()).fields
+        updates = {k: v for k, v in updates.items() if result.get(k) != defaults[k].default}
+
+    _update_config_section(
+        config_data,
+        section_name=section,
+        edited_fields=set(schema.fields),
+        section_updates=updates,
+    )
+    _save_config(config_data, config_path)
+    rprint(f"[green]{label} settings saved to {config_path}[/green]")
 
 
 @app.command("shell")
 def config_shell(config: ConfigOption = None) -> None:
     """Configure shell execution settings interactively."""
-    from fast_agent.ui.console import rich_print as rprint
-
-    config_data, config_path = _load_config(config)
-    effective_config = _load_effective_config(config)
-    minimal_write = config is None and not config_path.exists()
-
-    # Load current settings
-    current = ShellSettings(**(effective_config.get("shell_execution", {}) or {}))
-
-    # Build and show form
-    schema = _build_shell_form(current)
-    result = form_sync(
-        schema,
-        message=_form_message("Configure shell execution behavior", config_path),
-        title="Shell Settings",
+    _edit_settings(
+        config,
+        section="shell_execution",
+        label="Shell",
+        settings=ShellSettings,
+        build_form=_build_shell_form,
+        normalize=_normalize_shell_updates,
     )
-
-    if result is None:
-        rprint("[yellow]Configuration cancelled.[/yellow]")
-        raise typer.Exit(0)
-
-    # Process results - handle special cases
-    shell_updates = _normalize_shell_updates(result)
-    baseline = ShellSettings()
-    persisted_updates = _overlay_section_updates(
-        minimal_write=minimal_write,
-        updates=shell_updates,
-        baseline=baseline,
-    )
-    persisted_updates = _preserve_unedited_section_values(
-        config_data,
-        section_name="shell_execution",
-        edited_fields=set(result),
-        updates=persisted_updates,
-    )
-
-    _replace_config_section(
-        config_data,
-        section_name="shell_execution",
-        section_updates=persisted_updates,
-    )
-
-    # Save
-    _save_config(config_data, config_path)
-    rprint(f"[green]Shell settings saved to {config_path}[/green]")
 
 
 @app.command("display")
 def config_display(config: ConfigOption = None) -> None:
     """Configure display and markdown rendering settings interactively."""
-    from fast_agent.ui.console import rich_print as rprint
-
-    config_data, config_path = _load_config(config)
-    effective_config = _load_effective_config(config)
-    minimal_write = config is None and not config_path.exists()
-
-    current = LoggerSettings(**(effective_config.get("logger", {}) or {}))
-
-    schema = _build_display_form(current)
-    result = form_sync(
-        schema,
-        message=_form_message("Configure display and markdown rendering behavior", config_path),
-        title="Display Settings",
+    _edit_settings(
+        config,
+        section="logger",
+        label="Display",
+        settings=LoggerSettings,
+        build_form=_build_display_form,
+        normalize=_normalize_display_updates,
     )
-
-    if result is None:
-        rprint("[yellow]Configuration cancelled.[/yellow]")
-        raise typer.Exit(0)
-
-    logger_updates = _normalize_display_updates(result)
-    baseline = LoggerSettings()
-    persisted_updates = _overlay_section_updates(
-        minimal_write=minimal_write,
-        updates=logger_updates,
-        baseline=baseline,
-    )
-
-    _replace_config_section(
-        config_data,
-        section_name="logger",
-        section_updates=persisted_updates,
-    )
-    logger_config = config_data.get("logger")
-    if isinstance(logger_config, dict):
-        if logger_config.get("theme_file") in ("", None):
-            logger_config.pop("theme_file", None)
-        if logger_config.get("code_theme") in ("", "native"):
-            logger_config.pop("code_theme", None)
-
-    _save_config(config_data, config_path)
-    rprint(f"[green]Display settings saved to {config_path}[/green]")
 
 
 @app.command("migrate-mcp")

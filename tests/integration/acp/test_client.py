@@ -12,6 +12,7 @@ from acp.schema import (
     EnvVariable,
     KillTerminalResponse,
     PermissionOption,
+    QuotaPool,
     ReadTextFileResponse,
     ReleaseTerminalResponse,
     RequestPermissionResponse,
@@ -38,8 +39,11 @@ class TestClient(Client):
 
     def __init__(self) -> None:
         self.permission_outcomes: list[RequestPermissionResponse] = []
+        self.permission_requests: list[ToolCallUpdate] = []
+        self.permission_options: list[list[PermissionOption]] = []
         self.files: dict[str, str] = {}
         self.file_reads: list[str] = []
+        self.file_read_errors: set[str] = set()
         self.file_writes: list[tuple[str, str]] = []
         self.notifications: list[dict[str, Any]] = []  # Store as dicts for flexibility
         self.ext_calls: list[tuple[str, dict[str, Any]]] = []
@@ -49,8 +53,11 @@ class TestClient(Client):
 
     def reset(self) -> None:
         self.permission_outcomes.clear()
+        self.permission_requests.clear()
+        self.permission_options.clear()
         self.files.clear()
         self.file_reads.clear()
+        self.file_read_errors.clear()
         self.file_writes.clear()
         self.notifications.clear()
         self.ext_calls.clear()
@@ -78,6 +85,8 @@ class TestClient(Client):
         options: list[PermissionOption],
         **kwargs: Any,
     ) -> RequestPermissionResponse:
+        self.permission_requests.append(tool_call)
+        self.permission_options.append(options)
         if self.permission_outcomes:
             return self.permission_outcomes.pop()
         return RequestPermissionResponse(outcome=DeniedOutcome(outcome="cancelled"))
@@ -102,6 +111,8 @@ class TestClient(Client):
         **kwargs: Any,
     ) -> ReadTextFileResponse:
         self.file_reads.append(str(path))
+        if path in self.file_read_errors:
+            raise RequestError.resource_not_found()
         content = self.files.get(str(path), "default content")
         return ReadTextFileResponse(content=content)
 
@@ -246,6 +257,9 @@ class TestClient(Client):
         **kwargs: Any,
     ) -> None:
         """Ignore auth status update notifications in tests."""
+
+    async def quota_status_update(self, pools: list[QuotaPool], **kwargs: Any) -> None:
+        """Ignore unadvertised quota notifications."""
 
     async def create_elicitation(self, message: str, mode: ElicitationMode, **kwargs: Any) -> Never:
         raise RequestError.method_not_found("elicitation/create")

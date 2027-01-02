@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 _TRIPLE_QUOTES = ('"""', "'''")
 
 
-def describe_syntax_error(code: str, *, direct_functions: Sequence[str] = ()) -> str | None:
+def describe_syntax_error(
+    code: str, *, direct_functions: Sequence[str] = (), text_hint: str = ""
+) -> str | None:
     """Return a CPython syntax error report for ``code``, or None when CPython accepts it.
 
     ``direct_functions`` names sandbox functions the model can also call directly as tools,
@@ -36,6 +38,13 @@ def describe_syntax_error(code: str, *, direct_functions: Sequence[str] = ()) ->
     except SyntaxError as exc:
         report = "".join(traceback.format_exception_only(exc)).rstrip()
         hint = _nested_quote_hint(exc, direct_functions) or _backtick_hint(exc)
+        if text_hint:
+            # A stray JSON closing sequence is a framing mistake, not embedded text.
+            suffix = (exc.text or "")[(exc.offset or 1) - 1 :].rstrip()
+            if suffix == '"}':
+                hint = 'Hint: Check for an extra JSON ending (`"}`) after the Python code.'
+            elif hint or "unterminated string" in exc.msg:
+                hint = (hint + " " if hint else "Hint: ") + text_hint
         return f"{report}\n{hint}" if hint else report
     except (ValueError, RecursionError, MemoryError):
         return None

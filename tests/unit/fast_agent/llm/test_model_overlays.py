@@ -935,6 +935,30 @@ def test_exported_codexresponses_overlay_with_output_capability_is_loadable(tmp_
     assert resolved.max_output_tokens is None
 
 
+def test_overlay_suffix_cannot_drop_the_connection(tmp_path: Path) -> None:
+    home = tmp_path / ".fast-agent"
+    _write_overlay(
+        home,
+        "private-kimi.yaml",
+        """
+name: private-kimi
+provider: hf
+model: moonshotai/Kimi-K3.1-Pro:deepinfra
+connection:
+  base_url: https://private.example/v1
+  auth: none
+""".strip(),
+    )
+    with _isolated_overlay_environment(home, cleanup_base=tmp_path):
+        resolved = ModelFactory.resolve_model_spec("private-kimi?reasoning=high")
+        assert resolved.llm_init_kwargs["base_url"] == "https://private.example/v1"
+        for suffix in (":novita", ":novita?reasoning=high", ":"):
+            with pytest.raises(ModelConfigError, match="overlay"):
+                ModelFactory.resolve_model_spec("private-kimi" + suffix)
+            with pytest.raises(ModelConfigError, match="overlay"):
+                ModelFactory.parse_model_string("private-kimi" + suffix)
+
+
 def test_overlay_resolution_precedence_beats_custom_preset(tmp_path: Path) -> None:
     home = tmp_path / ".fast-agent"
     _write_overlay(
@@ -1048,16 +1072,19 @@ metadata:
 
 
 @pytest.mark.parametrize(
-    "configured_home", [".fast-agent", None], ids=["explicit-home", "default-home"]
+    ("configured_home", "config_in_home"),
+    [(".fast-agent", False), (None, False), ("profiles/local", True)],
+    ids=["explicit-home", "default-home", "config-inside-custom-home"],
 )
 def test_overlay_resolution_uses_config_relative_home_when_cwd_differs(
     configured_home: str | None,
+    config_in_home: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    home = project_dir / ".fast-agent"
+    home = project_dir / (configured_home or ".fast-agent")
     _write_overlay(
         home,
         "picker-overlay.yaml",
@@ -1076,7 +1103,7 @@ metadata:
 
     previous_settings = get_settings()
     settings = Settings(home=configured_home)
-    settings._config_file = str(project_dir / "fastagent.config.yaml")
+    settings._config_file = str((home if config_in_home else project_dir) / "fastagent.config.yaml")
     update_global_settings(settings)
 
     work_dir = tmp_path / "work"

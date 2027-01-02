@@ -24,6 +24,7 @@ from fast_agent.event_progress import ProgressAction
 from fast_agent.interfaces import ModelT
 from fast_agent.llm.fastagent_llm import FastAgentLLM
 from fast_agent.llm.provider.bedrock.multipart_converter_bedrock import BedrockConverter
+from fast_agent.llm.provider.ptc_arguments import literal_tool_match
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import (
@@ -2259,6 +2260,11 @@ class BedrockLLM(FastAgentLLM[BedrockMessageParam, BedrockMessage]):
         Process a query using Bedrock and available tools.
         Returns PromptMessageExtended with tool calls for external execution.
         """
+        if literal_tool_match(tools):
+            raise ValueError(
+                "Bedrock's tool schema and prompt fallbacks cannot preserve PTC literals. "
+                "Set ptc.literal_blocks to 'off' or 'auto'."
+            )
         client = self._get_bedrock_runtime_client()
         messages, params = self._bedrock_completion_inputs(
             message_param,

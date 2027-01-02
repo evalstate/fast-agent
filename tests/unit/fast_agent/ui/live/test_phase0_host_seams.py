@@ -517,7 +517,8 @@ async def test_multiline_slash_command_normalization_and_dispatch(
 @pytest.mark.asyncio
 async def test_direct_dispatch_guards_agent_switch_and_process_termination_mid_turn() -> None:
     store = SessionActivityStore()
-    io_obj = LiveCommandIO(store=store, agent_name="dev")
+    emitted = []
+    io_obj = LiveCommandIO(emit_callback=emitted.append, store=store, agent_name="dev")
 
     # Direct dispatch_live_slash_command("@other", is_turn_active=True) must defer, not switch agent
     res_at = await dispatch_live_slash_command(
@@ -531,7 +532,7 @@ async def test_direct_dispatch_guards_agent_switch_and_process_termination_mid_t
     )
     assert res_at.handled is True
     assert res_at.switch_agent is None
-    assert "Wait for the active turn" in io_obj.emitted_messages[-1].text
+    assert "Wait for the active turn" in emitted[-1].text
 
     res_proc = await dispatch_live_slash_command(
         "/process terminate 1",
@@ -543,7 +544,7 @@ async def test_direct_dispatch_guards_agent_switch_and_process_termination_mid_t
         is_turn_active=True,
     )
     assert res_proc.handled is True
-    assert "Wait for the active turn" in io_obj.emitted_messages[-1].text
+    assert "Wait for the active turn" in emitted[-1].text
 
 
 @pytest.mark.asyncio

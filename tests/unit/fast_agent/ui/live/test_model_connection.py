@@ -111,6 +111,89 @@ async def test_no_auth_never_uses_ambient_credentials(
     assert resolved.overlay.resolved_api_key() == ""
 
 
+@pytest.mark.asyncio
+async def test_no_home_allows_a_session_route_but_never_offers_to_save(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(model_overlays, "_EPHEMERAL_MODEL_OVERLAYS", {})
+    requests = _transport(monkeypatch)
+    sheet = ModelConnection(
+        initial_url="http://localhost:8000",
+        home=tmp_path,
+        no_home=True,
+        config_payload={"compaction": {"auto": False}},
+    )
+    await _effect(sheet)
+    probes = len(requests)
+    assert "ctrl+s" not in _render(sheet)
+    _keys(sheet, "ctrl_s")
+    assert "--no-home" in sheet.frame().status
+    assert len(requests) == probes
+    await _effect(sheet, "f3")
+    assert "Automatic compaction is off" in sheet.frame().status
+    _keys(sheet, "ctrl_s")
+    assert sheet.frame().title == "tune model"
+    _keys(sheet, "escape")
+    selected = sheet.handle(KeyEvent("enter"))
+    assert selected and selected.done and selected.result
+    assert ModelFactory.resolve_model_spec(selected.result).wire_model_name == "acme/edge"
+    assert not (tmp_path / "model-overlays").exists()
+
+
+@pytest.mark.asyncio
+async def test_filter_and_tune_a_discovered_model_without_changing_the_wire_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _transport(monkeypatch, ids=("first", "team/Qwen-4B", "team/Qwen-7B"))
+    sheet = ModelConnection(initial_url="http://localhost:8000")
+    await _effect(sheet)
+    probes = len(requests)
+    sheet.handle(TextEvent("q"))
+    sheet.handle(PasteEvent("wen\r\nTEAM"))
+    assert [r.label for r in sheet.frame().rows] == ["team/Qwen-4B", "team/Qwen-7B"]
+    assert len(requests) == probes
+
+    host = SheetHost(sheet)
+    frame, lines = host.layout(40, 16, reserved_rows=1)
+    assert frame.query == "qwen TEAM"
+    assert "esc clear" in "\n".join(line.plain for line, _ in lines)
+    sheet.handle(KeyEvent("focus_row", row_index=1))
+    _keys(sheet, "ctrl_x")
+    tune = sheet.handle(TextEvent("3"))
+    assert tune is not None and tune.effect is not None
+    await tune.effect()
+    assert sheet.frame().title == "tune model"
+    _keys(sheet, "escape")
+    assert sheet.frame().query == "qwen TEAM" and sheet.frame().cursor == 1
+    chosen = sheet.handle(KeyEvent("enter"))
+    assert chosen is not None and chosen.done and chosen.result
+    assert ModelFactory.resolve_model_spec(chosen.result).wire_model_name == "team/Qwen-7B"
+    await host.aclose()
+
+
+@pytest.mark.asyncio
+async def test_no_discovered_match_cannot_act_and_escape_clears_then_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests = _transport(monkeypatch, ids=("team/Qwen", "team/Llama"))
+    sheet = ModelConnection(initial_url="http://localhost:8000")
+    await _effect(sheet)
+    probes = len(requests)
+    sheet.handle(PasteEvent("llxama"))
+    assert not sheet.frame().rows and "No matching models" in _render(sheet)
+    for key in ("down", "enter", "f3", "ctrl_s"):
+        step = sheet.handle(KeyEvent(key))
+        assert step is not None and not step.done and step.effect is None
+    _keys(sheet, "home", "right", "right", "delete")
+    assert [r.label for r in sheet.frame().rows] == ["team/Llama"]
+    _keys(sheet, "escape")
+    assert len(sheet.frame().rows) == 2 and not sheet.frame().query
+    assert sheet.frame().cursor == 1  # Clearing a search should keep the selected route.
+    assert len(requests) == probes
+    cancelled = sheet.handle(KeyEvent("escape"))
+    assert cancelled is not None and cancelled.done and cancelled.result is None
+
+
 @pytest.mark.parametrize(
     ("url", "message"),
     [
@@ -182,7 +265,7 @@ async def test_escape_cancels_nested_discovery_without_closing_picker(
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond))
     provider = ProviderOption(provider=Provider.GENERIC, active=True, curated_entries=())
-    controller = ModelPickerController(ModelPickerSnapshot((provider,), {}), unified=True)
+    controller = ModelPickerController(ModelPickerSnapshot((provider,), {}))
     host = SheetHost(ModelPickerSheet(controller))
     try:
         host.handle_event(PasteEvent("http://localhost:8000"))
@@ -231,16 +314,27 @@ async def test_bearer_is_masked_and_not_forwarded_to_redirects(
 
 
 @pytest.mark.asyncio
-async def test_insert_blocks_memory_only_routes_and_ignores_reflected_token(
+@pytest.mark.parametrize("reference", [None, "$team.writer"])
+async def test_portable_choices_block_memory_only_routes_and_ignore_reflected_token(
     monkeypatch: pytest.MonkeyPatch,
+    reference: str | None,
 ) -> None:
     secret = "raw-bearer-reflection"
     _transport(monkeypatch, ids=(f"reflected/{secret}", "acme/edge"))
-    sheet = ModelConnection(initial_url="https://127.0.0.1:8000", insert=True)
+    sheet = ModelConnection(
+        initial_url="https://127.0.0.1:8000", insert=reference is None, reference=reference
+    )
     _enter_bearer(sheet, secret)
     await _effect(sheet)
     assert [row.label for row in sheet.frame().rows] == ["acme/edge"]
     assert secret not in _render(sheet)
+    sheet.handle(PasteEvent("reflected"))
+    assert not sheet.frame().rows
+    _keys(sheet, "ctrl_u")
+    assert [row.label for row in sheet.frame().rows] == ["acme/edge"]
+    assert "Reconnect" in sheet.frame().status
+    keys = {hint.key for hint in sheet.frame().hints}
+    assert "ctrl+r" in keys and "enter" not in keys and "ctrl+s" not in keys
     for key in ("enter", "ctrl+s"):
         step = sheet.handle(KeyEvent(key))
         assert step is not None and not step.done and step.effect is None
@@ -282,7 +376,7 @@ async def test_session_bearer_is_registered_only_when_the_route_is_used(
     # Reopening Insert resolves the registered model without carrying the
     # discovery sheet. Do not offer to persist a memory-only bearer token.
     snapshot = build_snapshot(config_payload={}, defer_oauth=True, defer_adc=True)
-    controller = ModelPickerController(snapshot, unified=True)
+    controller = ModelPickerController(snapshot)
     picker = ModelPickerSheet(controller, insert=True)
     controller.select_tab("overlays")
     picker.handle(TextEvent(overlay.name))
@@ -296,8 +390,9 @@ async def test_session_bearer_is_registered_only_when_the_route_is_used(
 
 
 @pytest.mark.asyncio
-async def test_tune_and_save_env_alias_then_explicitly_insert(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("reference", [None, "$team.writer"])
+async def test_tune_and_save_env_alias_then_explicitly_insert_or_assign(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reference: str | None
 ) -> None:
     monkeypatch.setenv("EXPLICIT_API_KEY", "chosen-key-not-for-disk")
     monkeypatch.setenv("GENERIC_API_KEY", "ambient-key-not-for-network")
@@ -306,15 +401,21 @@ async def test_tune_and_save_env_alias_then_explicitly_insert(
     monkeypatch.setattr(model_overlays, "_EPHEMERAL_MODEL_OVERLAYS", {})
     requests = _transport(monkeypatch)
     sheet = ModelConnection(
-        initial_url="https://api.example.test", insert=True, start_path=tmp_path
+        initial_url="https://api.example.test",
+        insert=reference is None,
+        reference=reference,
+        start_path=tmp_path,
     )
     _enter_env(sheet, "EXPLICIT_API_KEY")
     assert "Environment variable" in _render(sheet)
     await _effect(sheet)
+    assert "enter save first" in _render(sheet)
+    assert (reference or "draft") in sheet.frame().status
     assert requests and all(
         request.headers["authorization"] == "Bearer chosen-key-not-for-disk" for request in requests
     )
 
+    sheet.handle(TextEvent("edge"))
     await _effect(sheet, "f3")
     assert sheet.frame().title == "tune model"
     assert any(row.key == "profile" for row in sheet.frame().rows)
@@ -332,14 +433,17 @@ async def test_tune_and_save_env_alias_then_explicitly_insert(
     assert "endpoint-model" not in tuned.echo
     assert "cost unknown" in tuned.summary
 
-    # Unsaved endpoints cannot be inserted into the draft; Enter opens Save.
+    # A worker or a reference must have a portable name before selection.
     opened = sheet.handle(KeyEvent("enter"))
     assert opened is not None and not opened.done
     assert sheet.frame().title == "Save as…"
     assert not list(tmp_path.rglob("*.yaml"))
     saved = sheet.handle(KeyEvent("enter"))
     assert saved is not None and not saved.done
+    assert sheet.frame().query == "edge"
     assert "Model saved" in sheet.frame().status
+    assert ("enter assign" if reference else "enter insert name") in _render(sheet)
+    assert (reference or "insert its name") in sheet.frame().status
 
     (manifest_path,) = tmp_path.rglob("*.yaml")
     manifest = manifest_path.read_text()
@@ -381,6 +485,7 @@ async def test_router_list_and_tune_distinguish_configured_from_training_context
                 "data": [
                     {
                         "id": "gemma-4-26B-A4B-it",
+                        "aliases": ["local assistant"],
                         "owned_by": "llamacpp",
                         "status": {"value": "unloaded"},
                         "context_length": 8192,
@@ -393,6 +498,7 @@ async def test_router_list_and_tune_distinguish_configured_from_training_context
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(respond))
     sheet = ModelConnection(initial_url="http://localhost:8080")
     await _effect(sheet)
+    sheet.handle(PasteEvent("ASSISTANT gemma"))
     assert "unloaded · configured ctx 8,192" in _render(sheet)
     await _effect(sheet, "f3")
     assert "google/gemma-4-26b-a4b-it" in _render(sheet)
@@ -548,7 +654,7 @@ async def test_unified_local_entry_opens_my_models_and_keeps_configured_servers(
         {"openresponses": {"base_url": "http://localhost:9001/edge"}},
     )
     picker = ModelPickerSheet(
-        ModelPickerController(snapshot, unified=True, initial_provider="llamacpp"), insert=insert
+        ModelPickerController(snapshot, initial_provider="llamacpp"), insert=insert
     )
     frame = picker.frame()
     assert [tab.label for tab in frame.tabs] == ["Ready", "My Models", "Not ready"]
@@ -582,9 +688,7 @@ async def test_my_models_inline_discovery_and_refresh(
     local_catalogs: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     snapshot = ModelPickerSnapshot((ProviderOption(Provider.GENERIC, True, ()),), {})
-    picker = ModelPickerSheet(
-        ModelPickerController(snapshot, unified=True, initial_provider="ready")
-    )
+    picker = ModelPickerSheet(ModelPickerController(snapshot, initial_provider="ready"))
     assert picker.initial_effect() is None
     assert not local_catalogs
     step = picker.handle(KeyEvent("tab"))
@@ -623,9 +727,7 @@ async def test_missing_local_server_prefills_editable_url(
 ) -> None:
     requests = _transport(monkeypatch, models_status=404)
     snapshot = ModelPickerSnapshot((ProviderOption(Provider.GENERIC, True, ()),), {})
-    picker = ModelPickerSheet(
-        ModelPickerController(snapshot, unified=True, initial_provider="ready")
-    )
+    picker = ModelPickerSheet(ModelPickerController(snapshot, initial_provider="ready"))
     step = picker.handle(KeyEvent("f4"))
     assert step and step.effect
     await step.effect()

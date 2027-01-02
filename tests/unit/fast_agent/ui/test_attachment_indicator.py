@@ -2,12 +2,6 @@ from __future__ import annotations
 
 from fast_agent.llm.provider_types import Provider
 from fast_agent.ui.prompt.status_bar.attachment import (
-    ATTACHMENT_GLYPH,
-    ATTACHMENT_IDLE_COLOR,
-    ATTACHMENT_QUESTIONABLE_COLOR,
-    ATTACHMENT_SUPPORTED_COLOR,
-    DraftAttachmentSummary,
-    render_attachment_indicator,
     summarize_draft_attachments,
 )
 
@@ -116,35 +110,3 @@ def test_summarize_draft_attachments_marks_unknown_remote_url_questionable() -> 
     assert summary.count == 1
     assert summary.any_questionable is True
     assert summary.mime_types == ("application/octet-stream",)
-
-
-def test_render_attachment_indicator_uses_red_count_for_questionable_summary() -> None:
-    indicator = render_attachment_indicator(
-        DraftAttachmentSummary(count=2, mime_types=("image/png",), any_questionable=True)
-    )
-
-    assert indicator == (
-        f"<style bg='{ATTACHMENT_QUESTIONABLE_COLOR}'> {ATTACHMENT_GLYPH}2</style>"
-    )
-
-
-def test_render_attachment_indicator_formats_supported_indicator() -> None:
-    indicator = render_attachment_indicator(
-        DraftAttachmentSummary(count=1, mime_types=("image/png",), any_questionable=False)
-    )
-
-    assert indicator == (f"<style bg='{ATTACHMENT_SUPPORTED_COLOR}'> {ATTACHMENT_GLYPH}1</style>")
-
-
-def test_render_attachment_indicator_compacts_double_digit_counts() -> None:
-    indicator = render_attachment_indicator(
-        DraftAttachmentSummary(count=10, mime_types=("image/png",), any_questionable=False)
-    )
-
-    assert indicator == (f"<style bg='{ATTACHMENT_SUPPORTED_COLOR}'> {ATTACHMENT_GLYPH}+</style>")
-
-
-def test_render_attachment_indicator_formats_idle_indicator() -> None:
-    indicator = render_attachment_indicator(None)
-
-    assert indicator == f"<style bg='{ATTACHMENT_IDLE_COLOR}'> {ATTACHMENT_GLYPH} </style>"

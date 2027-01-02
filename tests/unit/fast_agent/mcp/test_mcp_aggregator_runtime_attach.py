@@ -2,6 +2,7 @@ import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import pytest
 from mcp.client import CacheMode
 from mcp_types import (
@@ -18,19 +19,24 @@ from mcp_types import (
 
 from fast_agent.config import MCPServerSettings, Settings
 from fast_agent.context import Context
+from fast_agent.core.exceptions import ServerInitializationError
 from fast_agent.mcp.app_integrations import AppServerConfig
 from fast_agent.mcp.client_callback_runtime import MCPClientCallbackRuntime
 from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.mcp_aggregator import (
     MCPAggregator,
     MCPAttachOptions,
-    MCPAttachResult,
-    MCPDetachResult,
     NamespacedTool,
+    _AttachmentDiscovery,
 )
+from fast_agent.mcp.oauth_client import OAuthCallbackTimeoutError
+from fast_agent.mcp.server_entry import McpServerDraft
+from fast_agent.mcp.server_lifecycle import ServerPhase
 from fast_agent.mcp.skills_extension import ListSkillsResult, SkillEntry, SkillResource
+from fast_agent.mcp.stdio_startup import observe_stdio_startups
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ui.console_display import ConsoleDisplay
+from tests.support.mcp_lifecycle import seed_attachment
 
 if TYPE_CHECKING:
     from fast_agent.mcp.mcp_connection_manager import MCPConnectionManager
@@ -47,49 +53,54 @@ class _RecordingAggregator(MCPAggregator):
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
         self.attach_calls: list[str] = []
+        self.errors: dict[str, BaseException] = {}
 
-    async def attach_server(self, *, server_name: str, server_config=None, options=None):
+    async def get_capabilities(self, server_name: str):
+        return ServerCapabilities.model_validate({"tools": {}})
+
+    async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
+        assert detail_label == "list_tools"
         self.attach_calls.append(server_name)
-        if server_name not in self._attached_server_names:
-            self._attached_server_names.append(server_name)
-        return MCPAttachResult(
-            server_name=server_name,
-            transport="stdio",
-            attached=True,
-            already_attached=False,
-            tools_added=[],
-            prompts_added=[],
-            warnings=[],
-        )
-
-
-class _FailingStartupAggregator(_RecordingAggregator):
-    def __init__(self, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self.detach_calls: list[str] = []
-
-    async def attach_server(self, *, server_name: str, server_config=None, options=None):
-        if server_name == "beta":
-            raise RuntimeError("beta failed")
-        return await super().attach_server(
-            server_name=server_name,
-            server_config=server_config,
-            options=options,
-        )
-
-    async def detach_server(self, server_name: str) -> MCPDetachResult:
-        self.detach_calls.append(server_name)
-        self._attached_server_names.remove(server_name)
-        return MCPDetachResult(
-            server_name=server_name,
-            detached=True,
-            tools_removed=[],
-            prompts_removed=[],
-        )
+        if server_name in self.errors:
+            raise self.errors[server_name]
+        return ListToolsResult(tools=[Tool(name="ping", input_schema={})])
 
 
 @pytest.mark.asyncio
-async def test_load_servers_routes_startup_connections_through_attach_server() -> None:
+async def test_session_package_edits_survive_failed_attachment_and_disconnect() -> None:
+    settings = Settings()
+    settings._fast_agent_no_home = True
+    registry = ServerRegistry(settings)
+    context = Context(config=settings, server_registry=registry)
+    async with _RecordingAggregator(
+        server_names=[], context=context, connection_persistence=False
+    ) as agent:
+        config = agent.mcp_config
+        first = config.save(McpServerDraft("pkg", "npx", "-y @example/docs --path 'a b'"))
+        assert not agent.attach_calls
+        agent.errors["pkg"] = ConnectionError("offline")
+        with pytest.raises(ConnectionError, match="offline"):
+            await agent.attach_server(server_name="pkg")
+        assert config.get("pkg") == first
+        del agent.errors["pkg"]
+        await agent.attach_server(server_name="pkg")
+        attached = agent.attached_server_configs()["pkg"]
+        assert attached.command == "npx"
+        assert attached.args == ["-y", "@example/docs", "--path", "a b"]
+        await agent.detach_server("pkg")
+
+        updated = config.save(McpServerDraft("pkg", "uvx", "docs@1.0"), replacing=config.get("pkg"))
+        await agent.attach_server(server_name="pkg")
+        current = agent.attached_server_configs()["pkg"]
+        assert current.command == "uvx" and current.args == ["docs@1.0"]
+        await agent.detach_server("pkg")
+        config.remove(updated)
+        assert agent.list_configured_detached_servers() == []
+        assert not registry.registry
+
+
+@pytest.mark.asyncio
+async def test_load_servers_defers_lazy_servers_until_forced() -> None:
     context = _build_context(
         {
             "alpha": MCPServerSettings(name="alpha", transport="stdio", command="echo"),
@@ -124,18 +135,395 @@ async def test_load_servers_rolls_back_cli_owned_startup_batch() -> None:
         for name in ("alpha", "beta")
     }
     registry.register_runtime_batch(configs, owner="cli-startup")
-    aggregator = _FailingStartupAggregator(
+    aggregator = _RecordingAggregator(
         server_names=["alpha", "beta"],
         connection_persistence=False,
         context=Context(server_registry=registry),
     )
 
+    aggregator.errors["beta"] = RuntimeError("beta failed")
     with pytest.raises(RuntimeError, match="beta failed"):
         await aggregator.load_servers()
 
-    assert aggregator.detach_calls == ["alpha"]
+    assert not registry.get_attachment_owners("alpha")
     assert aggregator.list_attached_servers() == []
     assert registry.registry == {}
+
+
+@pytest.mark.asyncio
+async def test_interactive_startup_keeps_healthy_tools_and_failed_targets_until_close() -> None:
+    registry = ServerRegistry()
+    configs = {
+        name: MCPServerSettings(name=name, command="echo")
+        for name in ("first", "broken", "last", "offline")
+    }
+    registry.register_runtime_batch(configs, owner="cli-startup")
+    settings = Settings()
+    settings._mcp_startup_mode = "interactive"
+    settings._fast_agent_no_home = True
+    attempts: list[str] = []
+    errors = {"broken": "missing dependency", "offline": "connection refused"}
+
+    class Servers(MCPAggregator):
+        async def get_capabilities(self, server_name: str):
+            return ServerCapabilities.model_validate({"tools": {}})
+
+        async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
+            assert detail_label == "list_tools"
+            attempts.append(server_name)
+            if server_name in errors:
+                raise ServerInitializationError(
+                    "Server unavailable",
+                    "Authorization: Bearer secret",
+                    stdio_stderr=f"Recent stderr from stdio server:\n  {errors[server_name]}",
+                )
+            return ListToolsResult(tools=[Tool(name="ping", input_schema={})])
+
+    async with Servers(
+        server_names=list(configs),
+        context=Context(server_registry=registry, config=settings),
+        connection_persistence=False,
+    ) as agg:
+        assert agg.list_attached_servers() == ["first", "last"]
+        assert attempts == list(configs)
+        assert {t.name for t in (await agg.list_tools()).tools} == {"first__ping", "last__ping"}
+        assert not registry.get_attachment_owners("broken")
+        assert "cli-startup" not in registry.get_runtime_owners("broken")
+        assert agg.cached_server_status()["broken"].is_connected is False
+        failed = (await agg.collect_server_status())["broken"]
+        assert failed.error_message == "missing dependency"
+        assert failed.startup_failure and "secret" not in failed.startup_failure.details
+        assert attempts.count("broken") == attempts.count("offline") == 1
+        attempts.clear()
+
+        errors["broken"] = "still unavailable"
+        with pytest.raises(ServerInitializationError):
+            await agg.attach_server(server_name="broken")
+        assert agg.cached_server_status()["broken"].error_message == "still unavailable"
+
+        del errors["broken"]
+        await agg.attach_server(server_name="broken")
+        assert attempts == ["broken", "broken"]
+        assert [s.key for s in agg.mcp_server_inventory().servers if s.failure] == ["offline"]
+        assert (await agg.collect_server_status())["broken"].startup_failure is None
+        assert {t.name for t in (await agg.list_tools()).tools} == {
+            "first__ping",
+            "last__ping",
+            "broken__ping",
+        }
+        assert "offline" not in attempts
+
+    assert registry.registry == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["central", "cli", "ad-hoc"])
+async def test_disconnect_failed_server_frees_only_runtime_names(origin: str) -> None:
+    settings = Settings()
+    settings._mcp_startup_mode = "interactive"
+    registry = ServerRegistry()
+    original = MCPServerSettings(name="docs", command="typo")
+    if origin == "cli":
+        registry.register_runtime("docs", original, owner="cli-startup")
+    elif origin == "central":
+        registry.register_central("docs", original)
+    agg = _RecordingAggregator(
+        server_names=[] if origin == "ad-hoc" else ["docs"],
+        context=Context(config=settings, server_registry=registry),
+        connection_persistence=False,
+    )
+    agg.errors["docs"] = ConnectionError("missing launcher")
+    await agg.load_servers()
+    if origin == "ad-hoc":
+        agg.errors.clear()
+        await agg.attach_server(server_name="docs", server_config=original)
+        agg.errors["docs"] = ConnectionError("launcher went away")
+        with pytest.raises(ConnectionError):
+            await agg.attach_server(
+                server_name="docs", options=MCPAttachOptions(force_reconnect=True)
+            )
+
+    assert agg.mcp_server_inventory().failure("docs")
+    assert (await agg.detach_server("docs")).detached
+    assert not (await agg.detach_server("docs")).detached
+    assert not agg.mcp_server_inventory().reconnectable
+    assert "docs" not in agg.cached_server_status()
+    assert not registry.get_attachment_owners("docs")
+    assert not registry.get_runtime_owners("docs")
+    agg.errors.clear()
+    if origin == "central":
+        assert registry.get_server_config("docs") == original
+        assert agg.list_configured_detached_servers() == ["docs"]
+        await agg.attach_server(server_name="docs")
+    else:
+        assert "docs" not in registry.registry
+        assert not agg.list_configured_detached_servers()
+        await agg.load_servers(force_connect=True)
+        fixed = MCPServerSettings(name="docs", command="corrected")
+        await agg.attach_server(server_name="docs", server_config=fixed)
+        assert registry.get_server_config("docs") == fixed
+    assert agg.list_attached_servers() == ["docs"]
+    await agg.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        anyio.EndOfStream(),
+        anyio.ClosedResourceError(),
+        anyio.BrokenResourceError(),
+        OAuthCallbackTimeoutError("authorization timed out"),
+    ],
+)
+async def test_discovery_io_failure_is_retryable_only_in_interactive_startup(
+    error: Exception,
+) -> None:
+    context = _build_context(
+        {key: MCPServerSettings(name=key, command="echo") for key in ("ok", "bad")}
+    )
+    context.config = Settings()
+    agg = _RecordingAggregator(
+        server_names=["ok", "bad"], context=context, connection_persistence=False
+    )
+    agg.errors["bad"] = error
+    with pytest.raises(type(error)):
+        await agg.load_servers()
+    assert not agg.mcp_server_inventory().reconnectable
+    context.config._mcp_startup_mode = "interactive"
+    await agg.load_servers()
+    assert agg.list_attached_servers() == ["ok"]
+    assert agg.mcp_server_inventory().failure("bad")
+    agg.errors.clear()
+    await agg.attach_server(server_name="bad")
+    assert agg.list_attached_servers() == ["ok", "bad"]
+    await agg.close()
+
+
+@pytest.mark.asyncio
+async def test_failure_cannot_be_reopened_by_probes_or_background_operations() -> None:
+    context = _build_context({"key": MCPServerSettings(name="alias", command="echo")})
+    context.config = Settings()
+    context.config._mcp_startup_mode = "interactive"
+    attempts: list[str] = []
+
+    class Manager:
+        async def get_server(self, name, **kwargs):
+            attempts.append(name)
+            raise ConnectionError("offline")
+
+        async def disconnect_server(self, name):
+            pass
+
+    async def operation(client):
+        raise AssertionError("unexpected operation")
+
+    agg = MCPAggregator(server_names=["key"], context=context)
+    agg._persistent_connection_manager = cast("MCPConnectionManager", Manager())
+    await agg.load_servers()
+    assert await agg.get_capabilities("alias") is None
+    with pytest.raises(ValueError, match="explicit reconnect"):
+        await agg.run_on_server("key", operation, operation_type="tools/list", replay_safe=True)
+    assert attempts == ["key"]
+    inventory = agg.mcp_server_inventory()
+    assert inventory.resolve("alias") in inventory.reconnectable
+    await agg.close()
+
+
+@pytest.mark.asyncio
+async def test_interactive_publication_error_is_fatal_and_rolls_back_whole_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = ServerRegistry()
+    configs = {key: MCPServerSettings(name=key, command="echo") for key in ("first", "last")}
+    registry.register_runtime_batch(configs, owner="cli-startup")
+    settings = Settings()
+    settings._mcp_startup_mode = "interactive"
+    agg = _RecordingAggregator(
+        server_names=list(configs),
+        context=Context(config=settings, server_registry=registry),
+        connection_persistence=False,
+    )
+
+    def persist(name, fetched):
+        if name == "last":
+            assert agg.list_attached_servers() == ["first"]
+            raise OSError("failed writing local catalog")
+
+    monkeypatch.setattr(agg, "_persist_server_tools_snapshot", persist)
+    with pytest.raises(OSError, match="local catalog"):
+        await agg.load_servers()
+    assert not agg.initialized
+    assert not agg.mcp_server_inventory().reconnectable
+    assert not agg.get_tool_cache_states()
+    assert not registry.registry
+    for key in configs:
+        assert not registry.get_attachment_owners(key)
+        assert registry.get_server_capabilities(key) is None
+
+
+@pytest.mark.asyncio
+async def test_failed_publication_leaves_other_owners_capabilities_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _build_context({"docs": MCPServerSettings(name="docs", command="echo")})
+    first = _RecordingAggregator(
+        server_names=["docs"], context=context, connection_persistence=False
+    )
+    await first.load_servers()
+    registry = context.server_registry
+    assert registry is not None
+    original = registry.get_server_capabilities("docs")
+    assert original is not None
+
+    second = _RecordingAggregator(server_names=[], context=context, connection_persistence=False)
+
+    async def changed(name):
+        return ServerCapabilities.model_validate({"tools": {"listChanged": True}})
+
+    def persist(name, fetched):
+        raise OSError("failed writing catalog")
+
+    monkeypatch.setattr(second, "get_capabilities", changed)
+    monkeypatch.setattr(second, "_persist_server_tools_snapshot", persist)
+    with pytest.raises(OSError, match="writing catalog"):
+        await second.attach_server(server_name="docs")
+    assert registry.get_server_capabilities("docs") == original
+    assert len(registry.get_attachment_owners("docs")) == 1
+    await first.close()
+
+
+@pytest.mark.asyncio
+async def test_late_rollback_restores_tools_shadowed_by_a_display_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _build_context({"docs": MCPServerSettings(name="docs", command="echo")})
+    agg = _RecordingAggregator(server_names=["docs"], context=context, connection_persistence=False)
+    await agg.load_servers()
+    before = agg.mcp_server_inventory()
+
+    def persist(name, fetched):
+        if name == "shadow":
+            raise RuntimeError("commit interrupted")
+
+    monkeypatch.setattr(agg, "_persist_server_tools_snapshot", persist)
+    with pytest.raises(RuntimeError, match="commit interrupted"):
+        await agg.attach_server(
+            server_name="shadow", server_config=MCPServerSettings(name="docs", command="other")
+        )
+
+    assert agg.mcp_server_inventory().servers == before.servers
+    assert agg._namespaced_tool_map["docs__ping"].server_name == "docs"
+    assert [t.name for t in (await agg.list_tools()).tools] == ["docs__ping"]
+    assert context.server_registry is not None
+    assert context.server_registry.get_server_config("shadow") is None
+    assert context.server_registry.get_server_capabilities("shadow") is None
+    assert not context.server_registry.get_attachment_owners("shadow")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_retry_keeps_the_selected_alias_and_its_diagnostic() -> None:
+    registry = ServerRegistry()
+    configs = {key: MCPServerSettings(name="docs", command=key) for key in ("docs", "card_docs")}
+    registry.register_runtime_batch(configs, owner="cli-startup")
+    settings = Settings()
+    settings._mcp_startup_mode = "interactive"
+    agg = _RecordingAggregator(
+        server_names=list(configs),
+        context=Context(config=settings, server_registry=registry),
+        connection_persistence=False,
+    )
+    agg.errors["card_docs"] = ConnectionError("offline")
+    async with agg:
+        initial = agg.mcp_server_inventory()
+        failure = initial.failure("card_docs")
+        assert failure is not None
+        with pytest.raises(ValueError, match="Ambiguous"):
+            initial.resolve("docs")
+        assert initial.resolve("docs [card_docs]") == initial.failed[0]
+        assert set(agg.cached_server_status()) == {"docs [docs]", "docs [card_docs]"}
+        assert not registry.get_attachment_owners("card_docs")
+        agg.errors["card_docs"] = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await agg.attach_server(server_name="card_docs")
+        assert agg.mcp_server_inventory().failure("card_docs") is failure
+        assert agg.attached_server_keys == ("docs",)
+        assert registry.get_server_config("card_docs") is not None
+        agg.errors.clear()
+        await agg.attach_server(server_name="card_docs")
+        assert agg.attached_server_keys == ("docs", "card_docs")
+        assert agg.mcp_server_inventory().failure("card_docs") is None
+        assert initial.failure("card_docs") is failure
+        assert agg.attach_calls == ["docs", "card_docs", "card_docs", "card_docs"]
+    assert not registry.registry
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconnect_does_not_resurrect_a_dead_attachment() -> None:
+    context = _build_context({})
+    assert context.server_registry is not None
+    async with _RecordingAggregator(
+        server_names=[], context=context, connection_persistence=False
+    ) as agg:
+        await agg.attach_server(
+            server_name="extra", server_config=MCPServerSettings(name="extra", command="echo")
+        )
+        agg.errors["extra"] = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await agg.attach_server(
+                server_name="extra", options=MCPAttachOptions(force_reconnect=True)
+            )
+        assert not agg.list_attached_servers()
+        assert not (await agg.list_tools()).tools
+        inventory = agg.mcp_server_inventory()
+        assert inventory.resolve("extra") in inventory.reconnectable
+        assert not context.server_registry.get_attachment_owners("extra")
+        agg.errors.clear()
+        await agg.attach_server(server_name="extra")
+        assert [t.name for t in (await agg.list_tools()).tools] == ["extra__ping"]
+    assert not context.server_registry.registry
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reload_keeps_owned_definitions_including_lazy_clients() -> None:
+    registry = ServerRegistry()
+    configs = {
+        key: MCPServerSettings(name=key, command="echo", load_on_start=key != "lazy")
+        for key in ("first", "last", "lazy")
+    }
+    registry.register_runtime_batch(configs, owner="cli-startup")
+    async with _RecordingAggregator(
+        server_names=list(configs),
+        context=Context(config=Settings(), server_registry=registry),
+        connection_persistence=False,
+    ) as agg:
+        assert agg.attached_server_keys == ("first", "last")
+        assert "cli-startup" not in registry.get_runtime_owners("lazy")
+        agg.errors["last"] = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await agg.load_servers(force_connect=True)
+        assert not agg.initialized
+        assert not agg.attached_server_keys
+        assert registry.registry.keys() == configs.keys()
+        assert not any(registry.get_attachment_owners(key) for key in configs)
+        agg.errors.clear()
+        await agg.load_servers(force_connect=True)
+        assert agg.attached_server_keys == ("first", "last", "lazy")
+    assert not registry.registry
+
+
+@pytest.mark.asyncio
+async def test_interactive_startup_still_rejects_unknown_server() -> None:
+    settings = Settings()
+    settings._mcp_startup_mode = "interactive"
+    agg = MCPAggregator(
+        server_names=["missing"],
+        context=Context(config=settings, server_registry=ServerRegistry()),
+        connection_persistence=False,
+    )
+    with pytest.raises(ValueError, match="not found in registry"):
+        await agg.load_servers()
+    assert not any(s.failure for s in agg.mcp_server_inventory().servers)
 
 
 @pytest.mark.asyncio
@@ -153,8 +541,7 @@ async def test_detach_server_removes_runtime_indexes() -> None:
         server_name="alpha",
         namespaced_tool_name="alpha.demo",
     )
-    aggregator.server_names = ["alpha"]
-    aggregator._attached_server_names = ["alpha"]
+    seed_attachment(aggregator, "alpha")
     aggregator._namespaced_tool_map = {"alpha.demo": namespaced_tool}
     aggregator._server_to_tool_map = {"alpha": [namespaced_tool]}
     aggregator._prompt_cache = {"alpha": []}
@@ -185,10 +572,95 @@ def test_list_configured_detached_servers_includes_registry_entries() -> None:
         connection_persistence=False,
         context=context,
     )
-    aggregator.server_names = ["alpha"]
-    aggregator._attached_server_names = ["alpha"]
+    seed_attachment(aggregator, "alpha")
 
     assert aggregator.list_configured_detached_servers() == ["beta"]
+
+
+def test_inventory_does_not_offer_another_agents_runtime_servers_as_configuration() -> None:
+    context = _build_context({"docs": MCPServerSettings(name="docs", command="echo")})
+    registry = context.server_registry
+    assert registry is not None
+    registry.register_runtime("client", MCPServerSettings(name="docs", command="echo"), owner="one")
+    first = MCPAggregator(server_names=["client"], context=context)
+    second = MCPAggregator(server_names=[], context=context)
+
+    assert first.list_configured_detached_servers() == ["docs [client]", "docs [docs]"]
+    assert second.list_configured_detached_servers() == ["docs"]
+
+
+@pytest.mark.asyncio
+async def test_command_runtime_cannot_adopt_a_peer_definition_by_name() -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.mcp.runtime import AgentMcpRuntime
+
+    context = _build_context({})
+    registry = context.server_registry
+    assert registry is not None
+    registry.register_runtime(
+        "client", MCPServerSettings(name="client", command="echo"), owner="one"
+    )
+    agent = McpAgent(AgentConfig("second"), context=context)
+    runtime = AgentMcpRuntime(lambda _: agent)
+
+    with pytest.raises(ValueError, match="not found"):
+        await runtime.attach("second", "client")
+    assert registry.get_runtime_owners("client") == {"one"}
+
+
+@pytest.mark.asyncio
+async def test_shared_startup_definition_can_be_reattached_only_by_its_selected_agents() -> None:
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.mcp_agent import McpAgent
+    from fast_agent.mcp.runtime import AgentMcpRuntime
+
+    context = _build_context({})
+    registry = context.server_registry
+    assert registry is not None
+    config = MCPServerSettings(name="shared", command="echo")
+    registry.register_runtime("shared", config, owner="cli-startup")
+    agents = {
+        name: McpAgent(AgentConfig(name), context=context) for name in ("one", "two", "other")
+    }
+    for name in ("one", "two"):
+        agent = agents[name]
+        agent._aggregator = _RecordingAggregator(
+            server_names=["shared"], connection_persistence=False, context=context
+        )
+        await agent.aggregator.load_servers()
+    runtime = AgentMcpRuntime(agents.__getitem__)
+    assert (await runtime.detach("one", "shared")).detached
+    assert (await runtime.inventory("one")).resolve("shared") is not None
+    assert (await runtime.attach("one", "shared")).attached
+    assert (await runtime.inventory("other")).resolve("shared") is None
+    with pytest.raises(ValueError, match="not found"):
+        await runtime.attach("other", "shared")
+
+    await runtime.detach("one", "shared")
+    await runtime.detach("two", "shared")
+    assert (await runtime.inventory("one")).resolve("shared") is None
+    registry.register_runtime("shared", config, owner="unrelated")
+    assert (await runtime.inventory("one")).resolve("shared") is None
+
+
+def test_detached_definition_label_round_trips_without_shadowing_an_active_server() -> None:
+    context = _build_context(
+        {
+            "docs": MCPServerSettings(name="docs", command="one"),
+            "card_docs": MCPServerSettings(name="docs", command="two"),
+        }
+    )
+    aggregator = MCPAggregator(
+        server_names=["card_docs"], connection_persistence=False, context=context
+    )
+    seed_attachment(aggregator, "card_docs")
+    inventory = aggregator.mcp_server_inventory()
+    assert aggregator.list_configured_detached_servers() == ["docs [docs]"]
+    assert inventory.resolve("docs [docs]") in inventory.attachable
+    assert inventory.resolve("docs [card_docs]") in inventory.reconnectable
+    with pytest.raises(ValueError, match="Ambiguous"):
+        inventory.resolve("docs")
 
 
 def test_supplemental_attached_servers_are_not_reported_as_detached() -> None:
@@ -209,7 +681,7 @@ def test_supplemental_attached_servers_are_not_reported_as_detached() -> None:
         connection_persistence=False,
         context=context,
     )
-    aggregator._attached_server_names = ["alpha"]
+    seed_attachment(aggregator, "alpha")
     aggregator.set_supplemental_attached_servers(["stripe"])
 
     assert aggregator.list_attached_servers() == ["alpha", "stripe"]
@@ -234,8 +706,9 @@ async def test_fetch_server_tools_optimistic_fallback_when_capability_missing() 
         context=context,
     )
 
-    tools = await aggregator._fetch_server_tools("alpha")
-    assert [tool.name for tool in tools] == ["echo"]
+    snapshot = await aggregator._fetch_server_tools_snapshot("alpha")
+    assert [tool.name for tool in snapshot.tools] == ["echo"]
+    assert snapshot.is_partial is False
 
 
 @pytest.mark.asyncio
@@ -257,15 +730,6 @@ async def test_runtime_server_is_published_only_after_discovery() -> None:
                 assert context.server_registry.get_server_config("runtime") is None
                 return SimpleNamespace(prompts=[SimpleNamespace(name="demo-prompt")])
             raise AssertionError(f"Unexpected MCP method: {detail_label}")
-
-        async def _evaluate_app_integrations_for_server(
-            self,
-            server_name: str,
-            *,
-            cache_mode: CacheMode = "use",
-        ) -> tuple[str, AppServerConfig]:
-            del cache_mode
-            return server_name, AppServerConfig(server_name=server_name)
 
     aggregator = _CapabilityAwareAggregator(
         server_names=[],
@@ -373,7 +837,7 @@ async def test_failed_forced_reconnect_clears_stale_attachment_indexes() -> None
         server_name="central",
         namespaced_tool_name="central-stale",
     )
-    aggregator._attached_server_names = ["central"]
+    seed_attachment(aggregator, "central")
     aggregator._server_to_tool_map["central"] = [tool]
     aggregator._namespaced_tool_map[tool.namespaced_tool_name] = tool
 
@@ -401,11 +865,15 @@ async def test_attachment_reconnect_override_is_local_and_not_published() -> Non
         reconnect_on_disconnect=False,
     )
 
+    offline = False
+
     class _OverrideAggregator(MCPAggregator):
         async def get_capabilities(self, server_name: str):
             config = self._server_config(server_name)
             assert config is not None
             assert config.reconnect_on_disconnect is True
+            if offline:
+                raise ConnectionError("offline")
             return ServerCapabilities()
 
         async def run_on_server(self, server_name, call, *, detail_label=None, **kwargs):
@@ -423,6 +891,14 @@ async def test_attachment_reconnect_override_is_local_and_not_published() -> Non
         server_config=supplied,
         options=MCPAttachOptions(reconnect_on_disconnect=True),
     )
+
+    offline = True
+    with pytest.raises(ConnectionError, match="offline"):
+        await aggregator.attach_server(
+            server_name="runtime", options=MCPAttachOptions(force_reconnect=True)
+        )
+    offline = False
+    await aggregator.attach_server(server_name="runtime")
 
     assert supplied.reconnect_on_disconnect is False
     assert context.server_registry is not None
@@ -452,9 +928,10 @@ async def test_detach_removes_only_runtime_owned_definition() -> None:
     context.server_registry.register_runtime(
         "runtime",
         MCPServerSettings(name="runtime", transport="stdio", command="echo"),
-        owner=aggregator._runtime_definition_owner,
+        owner=aggregator._attachment_owner,
     )
-    aggregator._attached_server_names = ["central", "card", "runtime"]
+    for key in ("central", "card", "runtime"):
+        seed_attachment(aggregator, key)
 
     for name in ["central", "card", "runtime"]:
         result = await aggregator.detach_server(name)
@@ -468,31 +945,18 @@ async def test_detach_removes_only_runtime_owned_definition() -> None:
 @pytest.mark.asyncio
 async def test_interactive_startup_definition_transfers_to_attachment_owner() -> None:
     context = _build_context({})
-    aggregator = MCPAggregator(
+    aggregator = _RecordingAggregator(
         server_names=["runtime"],
         connection_persistence=False,
         context=context,
     )
     assert context.server_registry is not None
     config = MCPServerSettings(name="runtime", transport="stdio", command="echo")
-    context.server_registry.register_runtime(config.name or "runtime", config, owner="cli-startup")
-
-    await aggregator._commit_server_attachment(
-        "runtime",
-        cast(
-            "Any",
-            SimpleNamespace(
-                tools=[],
-                prompts=[],
-                skill_registry=None,
-                app_integration_config=AppServerConfig(server_name="runtime"),
-                capabilities=ServerCapabilities(),
-            ),
-        ),
-    )
+    context.server_registry.register_runtime("runtime", config, owner="cli-startup")
+    await aggregator.load_servers()
 
     assert context.server_registry.get_runtime_owners("runtime") == frozenset(
-        {aggregator._runtime_definition_owner}
+        {aggregator._attachment_owner}
     )
 
     await aggregator.detach_server("runtime")
@@ -581,7 +1045,7 @@ async def test_subscription_refresh_uses_public_refresh_mode_and_commits_canonic
         connection_persistence=False,
         context=context,
     )
-    aggregator._attached_server_names = ["alpha"]
+    seed_attachment(aggregator, "alpha")
     runtime = MCPClientCallbackRuntime(
         server_name="alpha",
         server_config=context.server_registry.get_server_config("alpha")
@@ -723,14 +1187,14 @@ async def test_close_releases_runtime_definition_owner() -> None:
     context.server_registry.register_runtime(
         "runtime",
         config,
-        owner=aggregator._runtime_definition_owner,
+        owner=aggregator._attachment_owner,
     )
-    aggregator._attachment_configs["runtime"] = config
+    seed_attachment(aggregator, "runtime", config)
 
     await aggregator.close()
 
     assert context.server_registry.get_server_config("runtime") is None
-    assert aggregator._attachment_configs == {}
+    assert aggregator._servers.config("runtime") is None
 
 
 @pytest.mark.asyncio
@@ -746,7 +1210,7 @@ async def test_detach_closes_local_runtime_but_keeps_shared_definition() -> None
     context.server_registry.register_runtime(
         "runtime",
         config,
-        owner=aggregator._runtime_definition_owner,
+        owner=aggregator._attachment_owner,
     )
     context.server_registry.register_runtime("runtime", config, owner="other")
     context.server_registry.register_attachment(
@@ -754,7 +1218,7 @@ async def test_detach_closes_local_runtime_but_keeps_shared_definition() -> None
         owner=aggregator._attachment_owner,
     )
     context.server_registry.register_attachment("runtime", owner="other")
-    aggregator._attached_server_names = ["runtime"]
+    seed_attachment(aggregator, "runtime")
     disconnected: list[str] = []
 
     class _Manager:
@@ -790,9 +1254,9 @@ async def test_attached_result_uses_cached_mcp_skill_registry() -> None:
         connection_persistence=False,
         context=context,
     )
-    aggregator._attached_server_names = ["runtime"]
+    seed_attachment(aggregator, "runtime")
 
-    result = await aggregator._attached_result(
+    result = aggregator._attached_result(
         server_name="runtime",
         resolved_config=MCPServerSettings(
             name="runtime", transport="http", url="https://example.com/mcp"
@@ -800,7 +1264,13 @@ async def test_attached_result_uses_cached_mcp_skill_registry() -> None:
         already_attached=False,
         existing_tool_names=set(),
         existing_prompt_names=set(),
-        app_integration_config=AppServerConfig(server_name="runtime"),
+        discovery=_AttachmentDiscovery(
+            tools=[],
+            prompts=[],
+            skill_registry=None,
+            capabilities=ServerCapabilities(),
+            app_integration_config=AppServerConfig(server_name="runtime"),
+        ),
     )
 
     assert result.skills_total is None
@@ -852,31 +1322,21 @@ async def test_refresh_attached_server_cache_discovers_mcp_skill_registry() -> N
                 )
             )
 
-        async def _evaluate_app_integrations_for_server(
-            self,
-            server_name: str,
-            *,
-            cache_mode: CacheMode = "use",
-        ) -> tuple[str, AppServerConfig]:
-            del cache_mode
-            return server_name, AppServerConfig(server_name=server_name)
-
     aggregator = _RegistryCachingAggregator(
         server_names=["runtime"],
         connection_persistence=False,
         context=context,
     )
 
+    seed_attachment(aggregator, "runtime")
     await aggregator._refresh_attached_server_cache("runtime")
     aggregator.initialized = True
-    aggregator._attached_server_names = ["runtime"]
 
     registries = await aggregator.list_mcp_skill_registries()
 
     assert len(registries) == 1
     assert registries[0].server_name == "runtime"
     assert [skill.name for skill in registries[0].skills] == ["demo"]
-    assert await aggregator._mcp_skills_total("runtime") == 1
 
 
 @pytest.mark.asyncio
@@ -900,7 +1360,7 @@ async def test_cached_server_status_tracks_attached_health_without_discovery() -
     aggregator._persistent_connection_manager = cast(
         "MCPConnectionManager", SimpleNamespace(running_servers=connections)
     )
-    aggregator._attached_server_names = ["internal"]
+    seed_attachment(aggregator, "internal")
     aggregator._server_to_tool_map["internal"] = [
         NamespacedTool(
             tool=Tool(name="run", input_schema={"type": "object"}),
@@ -998,7 +1458,7 @@ async def test_list_mcp_skill_registries_scans_only_attached_servers() -> None:
         context=context,
     )
     aggregator.initialized = True
-    aggregator._attached_server_names = ["attached"]
+    seed_attachment(aggregator, "attached")
 
     registries = await aggregator.list_mcp_skill_registries()
 
@@ -1014,13 +1474,12 @@ async def test_rollback_server_attachment_stops_tracked_tasks_and_clears_attachm
 
     cfg = MCPServerSettings(name="jobs", transport="http", url="https://jobs.example/mcp")
     context = _build_context({"jobs": cfg})
-    aggregator = MCPAggregator(
+    aggregator = _RecordingAggregator(
         server_names=["jobs"],
         connection_persistence=False,
         context=context,
     )
-    aggregator._attached_server_names = ["jobs"]
-    aggregator._attachment_configs["jobs"] = cfg
+    await aggregator.load_servers()
     entry = aggregator.tasks.register_created(
         server_name="jobs",
         tool_name="run_job",
@@ -1036,16 +1495,20 @@ async def test_rollback_server_attachment_stops_tracked_tasks_and_clears_attachm
     aggregator.tasks.start_background_watcher(entry.handle)
     assert entry.watcher_task is not None
 
-    await aggregator._rollback_server_attachment("jobs", clear_existing=True)
+    aggregator.errors["jobs"] = ConnectionError("offline")
+    with pytest.raises(ConnectionError, match="offline"):
+        await aggregator.attach_server(
+            server_name="jobs", options=MCPAttachOptions(force_reconnect=True)
+        )
 
     assert entry.watcher_task is None
-    assert "jobs" not in aggregator._attachment_configs
-    assert "jobs" not in aggregator._attached_server_names
+    assert aggregator._servers.config("jobs") is None
+    assert "jobs" not in aggregator.attached_server_keys
+    assert aggregator.mcp_server_inventory().servers[0].phase is ServerPhase.FAILED
 
 
 @pytest.mark.asyncio
 async def test_force_reconnect_stops_tasks_only_when_server_identity_changes() -> None:
-    from fast_agent.mcp.mcp_aggregator import _AttachmentDiscovery
     from fast_agent.mcp.tasks_extension import ModernCreateTaskResult
 
     cfg_v1 = MCPServerSettings(name="jobs", transport="http", url="https://jobs-a.example/mcp")
@@ -1123,12 +1586,13 @@ async def test_force_reconnect_stops_tasks_only_when_server_identity_changes() -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["ready", "failure", "cancel", "deferred"])
-@pytest.mark.parametrize("fullscreen", [False, True])
+@pytest.mark.parametrize(
+    "outcome", ["ready", "failure", "cancel", "deferred", "registration", "cancel_cleanup"]
+)
+@pytest.mark.parametrize("interactive", [False, True])
 async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
-    monkeypatch: pytest.MonkeyPatch, outcome: str, fullscreen: bool
+    outcome: str, interactive: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("fast_agent.mcp.mcp_aggregator.startup_screen_pending", lambda: fullscreen)
     configs = {
         name: MCPServerSettings(
             name=name, transport="stdio", command="echo", load_on_start=name != "lazy"
@@ -1140,6 +1604,8 @@ async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
     )
     second_started = asyncio.Event()
     first_can_finish = asyncio.Event()
+    draining = asyncio.Event()
+    drained = asyncio.Event()
     connected: list[str] = []
     disconnected: list[str] = []
     discovered: list[str] = []
@@ -1148,8 +1614,10 @@ async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
         async def disconnect_server(self, server_name: str) -> None:
             disconnected.append(server_name)
 
-    class Servers(MCPAggregator):
-        async def _connect_persistent_server(self, server_name, server_config, attach_options):
+        async def get_server(
+            self, server_name, *, callback_runtime, startup_timeout_seconds, **kwargs
+        ):
+            assert startup_timeout_seconds == (10.0 if server_name == "remote" else 15.0)
             connected.append(server_name)
             if server_name == "alpha":
                 await first_can_finish.wait()
@@ -1157,10 +1625,17 @@ async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
                     raise RuntimeError("startup failed")
             else:
                 second_started.set()
-                if outcome == "cancel":
-                    await asyncio.Event().wait()
-            return self._create_callback_runtime(server_name)
+                if outcome in ("cancel", "registration", "cancel_cleanup"):
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        draining.set()
+                        if outcome == "cancel_cleanup":
+                            await asyncio.Event().wait()
+                        drained.set()
+            return SimpleNamespace(negotiation=None, _callback_runtime=callback_runtime)
 
+    class Servers(MCPAggregator):
         async def get_capabilities(self, server_name: str):
             return ServerCapabilities.model_validate({"tools": {}})
 
@@ -1171,22 +1646,41 @@ async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
 
     context = _build_context(configs)
     context.config = Settings()
-    context.config._parallel_stdio_startup = not fullscreen
+    context.config._mcp_startup_mode = "interactive" if interactive else "one-shot"
     agg = Servers(server_names=list(configs), context=context)
     agg._persistent_connection_manager = cast("MCPConnectionManager", Manager())
     agg._owns_connection_manager = True
-    task = asyncio.create_task(agg.load_servers())
+    events = []
+    with observe_stdio_startups(events.append):
+        task = asyncio.create_task(agg.load_servers())
     try:
         await asyncio.wait_for(second_started.wait(), timeout=2)
         assert sorted(connected) == ["alpha", "beta"]
+        inventory = agg.mcp_server_inventory()
+        assert [s.key for s in inventory.servers if s.phase is ServerPhase.CONNECTING] == [
+            "alpha",
+            "beta",
+        ]
+        assert not inventory.reconnectable
+        assert any(s.server_name == "alpha" for s in events if not s.finished)
         assert agg.list_attached_servers() == []
         if outcome == "deferred":
             # A registry change while alpha is attaching must not strand beta's connection.
-            beta = agg._require_server_registry().get_server_config("beta")
-            assert beta is not None
-            beta.load_on_start = False
-        if outcome == "cancel":
+            assert context.server_registry is not None
+            context.server_registry.register_central(
+                "beta", configs["beta"].model_copy(update={"load_on_start": False})
+            )
+        if outcome == "registration":
+
+            def reject(name, *, owner):
+                raise RuntimeError("registration failed")
+
+            monkeypatch.setattr(context.server_registry, "register_attachment", reject)
+        if outcome in ("cancel", "cancel_cleanup"):
             task.cancel()
+            if outcome == "cancel_cleanup":
+                await asyncio.wait_for(draining.wait(), timeout=2)
+                task.cancel()
         else:
             first_can_finish.set()
         if outcome == "ready":
@@ -1197,11 +1691,18 @@ async def test_stdio_startup_overlaps_handshakes_but_commits_in_order(
             await task
             assert agg.list_attached_servers() == ["alpha", "remote"]
             assert disconnected == ["beta"]
+            assert agg.list_configured_detached_servers() == ["beta", "lazy"]
         else:
-            with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+            error = asyncio.CancelledError if outcome.startswith("cancel") else RuntimeError
+            with pytest.raises(error):
                 await task
+            if outcome == "registration":
+                assert drained.is_set()
             assert sorted(disconnected) == ["alpha", "beta"]
             assert agg.list_attached_servers() == []
+        assert {s.attempt_id for s in events if not s.finished} == {
+            s.attempt_id for s in events if s.finished
+        }
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

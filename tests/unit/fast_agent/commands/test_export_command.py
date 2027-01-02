@@ -1,73 +1,44 @@
 from __future__ import annotations
 
+import asyncio
 import json
-from datetime import datetime
 from typing import TYPE_CHECKING
 
-from mcp_types import TextContent
 from typer._click.utils import strip_ansi
 from typer.testing import CliRunner
 
 import fast_agent.cli.commands.export as export_command
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.cli.main import app
-from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_serialization import save_json
-from fast_agent.session import (
-    SessionAgentSnapshot,
-    SessionContinuationSnapshot,
-    SessionRequestSettingsSnapshot,
-    SessionSnapshot,
-)
+from fast_agent.mcp.prompt import Prompt
+from fast_agent.session import SessionManager
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
 def _write_session_fixture(root: Path, *, session_id: str) -> None:
-    session_dir = root / "sessions" / session_id
-    session_dir.mkdir(parents=True)
-    save_json(
-        [
-            PromptMessageExtended(
-                role="user",
-                content=[TextContent(type="text", text="hello")],
-            ),
-            PromptMessageExtended(
-                role="assistant",
-                content=[TextContent(type="text", text="done")],
-            ),
-        ],
-        str(session_dir / "history_dev.json"),
-    )
-    snapshot = SessionSnapshot(
-        session_id=session_id,
-        created_at=datetime(2026, 4, 20, 13, 3, 0),
-        last_activity=datetime(2026, 4, 20, 13, 8, 0),
-        continuation=SessionContinuationSnapshot(
-            active_agent="dev",
-            agents={
-                "dev": SessionAgentSnapshot(
-                    history_file="history_dev.json",
-                    resolved_prompt="You are dev.",
-                    model="gpt-5.4",
-                    provider="codexresponses",
-                    request_settings=SessionRequestSettingsSnapshot(use_history=True),
-                )
-            },
-        ),
-    )
-    (session_dir / "session.json").write_text(
-        json.dumps(snapshot.model_dump(mode="json"), indent=2),
-        encoding="utf-8",
-    )
+    async def save() -> None:
+        manager = SessionManager(home_override=root)
+        agent = ToolAgent(AgentConfig("dev"))
+        try:
+            session = manager.create_session_with_id(session_id)
+            agent.load_message_history([Prompt.user("hello"), Prompt.assistant("done")])
+            await session.save_history(agent, checkpoint=True)
+        finally:
+            manager.close()
+            await agent.shutdown()
+
+    asyncio.run(save())
 
 
 def test_export_command_exports_latest_session(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     home = tmp_path / "env"
     session_id = "2604201303-x5MNlH"
     _write_session_fixture(home, session_id=session_id)
     output_path = tmp_path / "cli-trace.jsonl"
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         "fast_agent.session.get_session_manager",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected global manager")),
@@ -99,11 +70,11 @@ def test_export_command_exports_latest_session(tmp_path: Path, monkeypatch) -> N
 
 
 def test_export_command_implicit_target_uses_latest_session(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
     home = tmp_path / "env"
     session_id = "2604201303-x5MNlH"
     _write_session_fixture(home, session_id=session_id)
     output_path = tmp_path / "implicit-trace.jsonl"
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(
         "fast_agent.session.get_session_manager",
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected global manager")),

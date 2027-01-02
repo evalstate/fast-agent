@@ -20,7 +20,7 @@ from fast_agent.ptc.search import ToolSearchResult, ToolSearchSourceResult
 from fast_agent.types import PromptMessageExtended
 from fast_agent.ui import console
 from fast_agent.ui.console_display import ConsoleDisplay
-from fast_agent.ui.history_actions import display_history_turn
+from fast_agent.ui.live.history_formatters import format_history_turn_markdown
 from fast_agent.ui.progress_display import progress_display
 from fast_agent.ui.streaming.display import StreamingMessageHandle
 
@@ -667,9 +667,7 @@ def test_primary_edit_preview_streaming_is_on_only_for_default_agent() -> None:
         progress_display.set_default_agent_name(None)
 
 
-@pytest.mark.asyncio
-async def test_history_review_forces_full_tool_bodies() -> None:
-    config = Settings(logger=LoggerSettings(tool_display=ToolDisplaySettings(layout="compact")))
+def test_history_review_forces_full_tool_bodies() -> None:
     text_tail = "history-text-tail"
     structured_tail = "structured-history-tail"
     turn = [
@@ -711,14 +709,11 @@ async def test_history_review_forces_full_tool_bodies() -> None:
         ),
     ]
 
-    with console.console.capture() as capture:
-        await display_history_turn("dev", turn, config=config)
-
-    rendered = capture.get()
+    rendered, _ = format_history_turn_markdown(turn)
     assert "history needle" in rendered
     assert "history text content body" in rendered
     assert text_tail in rendered
-    assert "■ structured content" in rendered
+    assert "Structured content" in rendered
     assert rendered.count("structured-history-record") == 1
     assert structured_tail in rendered
 

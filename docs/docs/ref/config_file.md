@@ -49,7 +49,15 @@ git_aware: false
 
 --8<-- "_generated/session_history_config_snippet.md"
 
-Set `session_history_window: 0` to disable automatic pruning.
+`session_history` controls session persistence. Sessions use the v9 journal
+under `.fast-agent/sessions-v9/` on both POSIX and Windows.
+`go --atif2 PATH` disables session saving for that run, even if `session_history` is true.
+Add `--atif2-with-session` to record both a session and an [ATIF v2 trace](../guides/atif.md).
+
+`session_history_window` limits resume completions and ordinal selection
+(e.g. `/session resume 1`). It does not delete old sessions. Use
+`session_history_window: 0` for an unlimited window. See [Sessions](../guides/sessions.md)
+for migration, rewind and explicit journal maintenance.
 
 You can [export a saved session as an agent trace](../guides/agent-traces.md) or
 [an ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
@@ -71,12 +79,51 @@ Enablement precedence (highest first):
 1. CLI `--ptc`, `--ptc-search` or `--ptc-all` to enable, or `--no-ptc` to disable.
 2. Model query `ptc=on|true|off|false`, for example `glm53flash?ptc=off`.
 3. YAML `ptc.enabled: true` or `false`.
-4. Model database default (see [PTC model defaults](#ptc-model-defaults)).
+4. On in supported local POSIX and Windows environments, with [model exceptions](#ptc-model-defaults).
+
+On [native Windows](../guides/ptc.md#native-windows-experimental), PTC is
+experimental. Use `--no-ptc` to disable it, including on resume. Direct Python file access
+and `@persist` are unavailable.
 
 Omit `ptc.enabled` or set it to `null` to use model defaults. Limits and tool
 exposure settings are independent of enablement:
 
 --8<-- "_generated/ptc_config_snippet.md"
+
+[`ptc.literal_blocks`](../guides/ptc.md#passing-file-and-script-text) lets
+`exec_sandbox` receive text separately from Python. `auto` enables it for
+canonical PTC except on Bedrock or when reserved names conflict on resume.
+Use `"off"` for the previous input format, or `"on"` to require literals.
+Bedrock and legacy `profile` names do not support `"on"`. Quote these YAML values. The environment
+equivalent is `PTC__LITERAL_BLOCKS=off` or `PTC__LITERAL_BLOCKS=on`.
+
+`ptc.literal_example` selects the example shown to the model, not the
+input format. The default is `file`. With a supported shell, `shell`
+shows a shell example, `multiline` also recommends literals for every
+multiline argument, and `multiline_edit` adds a two-key JSON example
+when the built-in editor is available. For example, set
+`PTC__LITERAL_EXAMPLE=multiline_edit` for a DeepSeek session.
+
+`ptc.function_persistence` controls whether the model can
+[save checked helpers by name](../guides/ptc.md#calling-a-helper-by-name).
+It does not switch PTC on. Helpers require canonical names, type checking
+and a local POSIX host.
+
+- `auto` (default): enable `@persist` when compatible, unless the model opts
+  out or an existing session tool already uses a helper name.
+- `"off"`: disable `@persist`. To opt out across projects, set
+  `PTC__FUNCTION_PERSISTENCE=off` in your shell. Explicit project YAML takes
+  precedence over the environment.
+- `session`: enable `@persist` even if the model opts out. Explicitly disabling
+  PTC or type checking, or selecting profile names, conflicts with this setting.
+
+[Local session resume](../guides/ptc.md#resuming-a-saved-helper) restores
+verified definitions without running them. An explicit fork gets an independent
+copy. New sessions start empty.
+
+`~/.fast-agent/fast-agent.yaml` can contribute plugin settings and
+[MCP shortcuts](../mcp/client-servers.md#global-shortcuts-for-connect). It isn't a general defaults layer for project configs. Selecting it
+with `--home ~/.fast-agent` makes it the active home instead.
 
 #### Sandbox environment
 
@@ -165,10 +212,12 @@ With local shell access, every model gets the same keyword-only functions:
   `replace_all=True` for all matches. Only `shell_execution.write_text_file_mode: off`
   disables both tools in PTC. Model edit preferences and `apply_patch` are
   direct-mode only.
-- No `read_text_file`: code reads files with `open()`/`pathlib`, and the skills prompt,
-  `attach_media` and retained-output notices say so. Add `read_text_file` to
-  `ptc.direct_tools` to keep it as a direct tool. In the sandbox, keep file I/O
-  out of generator expressions. Use `f.readlines()` before `enumerate` or `zip`.
+- When ACP tool permissions are active, code uses the permission-checked
+  `read_text_file`, `write_text_file`, and `edit_file` functions when enabled.
+  Otherwise, code reads local files with `open()`/`pathlib` instead of
+  `read_text_file`. Add `read_text_file` to `ptc.direct_tools` to keep it as a
+  direct tool. In the sandbox, keep file I/O out of generator expressions.
+  Use `f.readlines()` before `enumerate` or `zip`.
 - `subagent`, `attach_media`, `get_resource`, `generate_image`, and `edit_image` keep their names when enabled.
   The code tool remains `exec_sandbox` (JSON `code` or freeform `input`).
 
@@ -229,19 +278,21 @@ ACP local-shell users with persisted allows for old names will be prompted
 once for `shell`; hooks still see the outer code tool. MCP tools merely named
 `bash`/`Shell` no longer receive local-shell dict-result guidance.
 
-!!! warning "Local POSIX only"
-    PTC does not yet support Docker, remote, ACP-owned terminal/filesystem, custom
-    execution environments or non-POSIX hosts (including native Windows, even
-    when using `pwsh`). A model default falls back to direct tools there; an
+!!! warning "Local execution only"
+    PTC does not yet support Docker, remote, ACP-owned terminal/filesystem or
+    custom execution environments. A model default falls back to direct tools there; an
     explicit `--ptc`, `--ptc-search`, `--ptc-all`, `ptc=on` or
-    `ptc.enabled: true` is rejected. With local shell/filesystem access
-    enabled, sandbox file operations access the host working directory directly,
-    without tool permission prompts; this is not a filesystem sandbox.
+    `ptc.enabled: true` is rejected. On POSIX, when local shell/filesystem
+    access is enabled, sandbox file operations access the host working directory directly;
+    this is not a filesystem sandbox. ACP sessions with tool permissions enabled
+    disable these direct file operations; pure code and permission-checked tool
+    calls remain available.
 
 PTC is decided when a session starts and stays fixed for it: when the model is
 attached (including `/model`, which starts a new session) and, for ACP, when the
 client's terminal or filesystem is bound. A resumed session keeps the setting it was
-saved with, falling back to direct tools (with a warning) where it cannot be served.
+saved with unless overridden by `--ptc` or `--no-ptc` on Windows. Where PTC cannot be
+served, it falls back to direct tools with a warning.
 
 See the [PTC example](https://github.com/evalstate/fast-agent/tree/main/examples/ptc)
 for a runnable demonstration.
@@ -323,6 +374,8 @@ Prompt-cache warming defaults are generated from `fast_agent.config.CacheWarmSet
 
 Use `model_references` to create exact-token model references such as `$system.fast` and reuse them in
 `default_model`, `--model`, environment overrides, and agent card `model` fields.
+Use [`fast-agent model setup`](../models/index.md#set-a-model-reference) to edit
+assignments interactively, or `/model references` to inspect them during a chat.
 
 ```yaml
 default_model: "$system.fast"
@@ -406,7 +459,9 @@ For a complete guide, see [Model Overlays](../models/model_overlays/).
 ## Runtime Environment Variables
 
 - `FAST_AGENT_DISABLE_UV_LOOP=1`: Disable uvloop even if installed (non-Windows). By default, uvloop is used when available.
-`session_history` controls whether fast-agent persists session metadata and history files in the environment sessions folder (default `.fast-agent/sessions`). `session_history_window` limits how many recent sessions are kept; older sessions are pruned when new sessions are created. The same window is used for session resume completions and ordinal selection (e.g. `/session resume 1`).
+- `FAST_AGENT_SESSION_FORMAT` no longer selects a store. Remove this setting from old launch scripts. See [upgrading older sessions](../guides/sessions.md#resume-or-import-an-older-session).
+
+### Workspace and persistence
 
 `git_aware` adds best-effort git provenance to persisted sessions and exported traces. When enabled and the session working directory is inside a git repository, fast-agent records the repository root, commit, capture time, branch, dirty state, GitHub `owner/repo` when available, and a sanitized `origin` remote URL. The first captured state is kept as `started`; later saves update `current`.
 
@@ -414,7 +469,7 @@ For a complete guide, see [Model Overlays](../models/model_overlays/).
 
 ### History Compaction
 
-When a conversation grows large, fast-agent can compact older turns into a single checkpoint summary, freeing context while preserving the work done so far. The summary is produced by the agent's own model and inserted into history as a clearly-marked message (shown as `compacted` in `/history`); the most recent turns are kept verbatim.
+When a conversation grows large, fast-agent can compact older turns into a single checkpoint summary, freeing context while preserving the work done so far. The summary is produced by the agent's own model and inserted into history as a clearly-marked message (shown as `compacted` in the visible transcript); the most recent turns are kept verbatim.
 
 --8<-- "_generated/compaction_settings_reference.md"
 
@@ -558,8 +613,13 @@ responses:
 - `responses.gpt-5-mini?web_search=off`
 - `responses.gpt-5.3-codex?transport=ws`
 
-Websocket transport is available for all models used through the `responses` provider. When
-websocket transport is active, follow-up turns may be sent incrementally for efficiency.
+WebSocket transport allows incremental follow-ups and, on GPT-6 models,
+[Live steering](../models/providers/openai.md#steering-in-live). SSE queues input instead.
+
+Only GPT-6.3 Astra supports [Persistent reasoning](../models/providers/openai.md#persistent-reasoning).
+Set `responses.reasoning: persistent` with `responses.gpt-6.3-astra` for **metered API**
+usage or `codexresponses.reasoning: persistent` with `codexresponses.gpt-6.3-astra`
+for **Codex subscription** usage. Explicit effort in a model string or alias wins.
 
 ### Azure OpenAI
 
@@ -679,12 +739,35 @@ aliyun:
 
 ### Hugging Face (Inference Providers)
 
+Omit `hf.api_key` to use the [selected Hub identity](../models/providers/huggingface.md#choosing-a-hub-identity).
+Setting `api_key: "${HF_TOKEN}"` explicitly overrides `--agent-profile` and
+`HF_PROFILE` for inference.
+
 ```yaml
 hf:
-  api_key: "${HF_TOKEN}"  # Can also use HF_TOKEN env var
   base_url: "https://router.huggingface.co/v1"  # Optional
   default_provider: null  # Optional: groq, fireworks-ai, cerebras, etc.
+  image_max_dimension: 2048
+  image_reencode_min_bytes: 300000
+  max_request_bytes: 10485760
 ```
+
+`default_provider` overrides `HF_DEFAULT_PROVIDER` for router requests
+[without a provider suffix](../models/providers/huggingface.md#choose-a-model).
+
+The [HF router image limits](../models/providers/huggingface.md#inline-images-and-the-request-size-limit)
+apply when fast-agent constructs a request, not to the saved attachments.
+Set a field to `null` to disable that step:
+
+- `image_max_dimension` limits the longest side in pixels.
+- `image_reencode_min_bytes` sets the threshold for recompressing images.
+  Transparent images stay PNG.
+- `max_request_bytes` limits the request body. fast-agent replaces the oldest
+  images first. If this field is omitted, `HF_MAX_REQUEST_BYTES` accepts a
+  byte count, `none` or `0` (disabled).
+
+Dedicated endpoints use [image count limits](../models/providers/additional.md#images-per-prompt)
+instead. If you know the limit, set `hf.max_prompt_images` alongside `hf.base_url`.
 
 ### Generic (Ollama, etc.)
 
@@ -788,7 +871,19 @@ mcp:
 
 `target` cannot be combined with the expanded source fields `transport`, `url`,
 `command`, `args`, or `connector_id`. Non-source settings such as `headers`,
-`auth`, `protocol_mode`, and `load_on_start` may accompany it.
+`auth`, `protocol_mode`, `load_on_start`, and `auto_connect` may accompany it.
+
+- `auto_connect` (default `false`) selects this client server for the primary
+  interactive `fast-agent go` agent. It works in both project and global config.
+- `load_on_start` (default `true` for project servers) controls whether a selected
+  server starts immediately. `false` defers connection even with `auto_connect: true`.
+  Imported global shortcuts stay detached unless they explicitly opt in with
+  `auto_connect: true`.
+
+You can [save an ad-hoc connection](../mcp/client-servers.md#save-an-ad-hoc-connection)
+from **F5 → MCP Config** without restarting the current transport. The **HTTP header**
+and **Environment** fields save [variable references](#environment-variables)
+under `headers` and `env`, respectively.
 
 `target` must be a pure target string. Do not embed fast-agent CLI flags
 (`--auth`, `--oauth`, `--timeout`, etc.) inside `target`; use structured fields
@@ -915,7 +1010,7 @@ mcp:
       http_timeout_seconds: 300  # Overall HTTP timeout (StreamableHTTP)
       http_read_timeout_seconds: 300  # Read timeout (StreamableHTTP)
       headers:  # Optional HTTP headers
-        Authorization: "Bearer token"
+        Authorization: "Bearer ${MCP_TOKEN}"
       auth:  # Optional authentication
         oauth: true
       include_instructions: true  # Whether to include instructions in {{serverInstructions}}
@@ -931,7 +1026,7 @@ mcp:
       url: "http://localhost:8000/sse"
       read_transport_sse_timeout_seconds: 300  # Timeout for SSE connections
       headers:  # Optional HTTP headers
-        Authorization: "Bearer token"
+        Authorization: "Bearer ${MCP_TOKEN}"
       auth:  # Optional authentication
         oauth: true
 
@@ -981,14 +1076,14 @@ Enable installed command plugins and configure plugin registries:
 ```yaml
 plugins:
   enabled:
-    - agent-finder
+    - usage-tracker
     - edit-assistant
   marketplace_urls:
     - "https://github.com/fast-agent-ai/card-packs"
   config:
-    agent-finder:
-      page_size: 10
-      prompt_when_multiple: true
+    usage-tracker:
+      show_cost: true
+      show_perf: false
 ```
 
 | Setting | Description | Default |
@@ -1014,7 +1109,7 @@ Global plugins are layered separately from the active fast-agent home. When
 including when `--home <dir>` selects a different active fast-agent home. If
 `FAST_AGENT_HOME` is not set, `~/.fast-agent/fast-agent.yaml` is used as the
 global plugin layer when it exists. The same file can provide
-[on-demand MCP servers](../mcp/client-servers.md#global-shortcuts-for-connect).
+[MCP shortcuts](../mcp/client-servers.md#global-shortcuts-for-connect).
 Global plugins load from the global `plugins/` directory, and
 project-enabled plugins load from the active fast-agent home's `plugins/`
 directory. Project plugin commands override global commands with the same name,
@@ -1023,6 +1118,10 @@ See [Command Plugins](../agents/plugins/) for install, update, and card-pack
 usage.
 
 ## OpenTelemetry Settings
+
+Install `fast-agent-mcp[otel]` before setting `otel.enabled` to `true`.
+See [OpenTelemetry setup](open_telemetry.md#install-the-tracing-extra) for CLI
+and Python installation instructions.
 
 ```yaml
 otel:
@@ -1039,13 +1138,17 @@ does not apply to those spans. Leave `otel.enabled` off if you cannot export tha
 
 ## Terminal Display Settings
 
+Choose how [Live](../guides/tui.md#choose-a-terminal-view) starts under `tui`.
+For rendering options such as code wrapping, see [Logging Settings](#logging-settings).
+
 ```yaml
 tui:
-  live_mode: fullscreen  # Or scrollback for native terminal history
+  live_mode: fullscreen  # Or scrollback for native terminal history on POSIX
   detail: clean          # Or compact, standard, or detailed
 ```
 
-`live_mode` selects fullscreen or scrollback. `detail` sets the starting
+`live_mode` selects fullscreen or scrollback on POSIX. Windows uses fullscreen.
+`detail` sets the starting
 [View Mode](terminal.md#working-in-live) for interactive Live sessions.
 `TUI__LIVE_MODE` and `TUI__DETAIL` supply values for settings not explicitly
 set in the loaded YAML. For example, `TUI__DETAIL=compact` shows completed-turn
@@ -1055,11 +1158,14 @@ the current session only.
 The CLI `--live-mode` option overrides `live_mode`. One-shot prompts use
 the [one-shot display rules](go_command.md#terminal-display).
 
-The existing `tui.live: false` opt-out still works for interactive runs in 0.11.x.
-Remove it before 0.12.0, when the classic interactive interface is retired. See
-[Migrating to 0.11](../guides/migrating-to-0-11.md).
-
 ## Logging Settings
+
+Run `fast-agent config display` to edit console and Markdown output. The form
+shows which file you're editing and explains the selected field at the bottom.
+Press **Tab** to move, **Space** to toggle a switch, **Ctrl+S** to save or
+**Esc** to cancel.
+
+![Display Settings shows the config file, rendering options and help for Theme File](../assets/tui/display-settings.png)
 
 ```yaml
 logger:
@@ -1146,6 +1252,9 @@ skills:
 
 ## Shell Execution Settings
 
+Use `fast-agent config shell` to edit timeouts and preview limits. It uses the
+same [form controls](../mcp/elicitations.md#form-controls) as `config display`.
+
 ```yaml
 shell_execution:
   tool_profile: auto  # Direct mode: select the model's catalog profile; PTC uses shell + process
@@ -1182,6 +1291,14 @@ When `output_byte_limit` is omitted, a model-catalog override is used when
 available, followed by the global 16,000-byte default. An explicit positive
 value always wins. Set the field to `null` to use automatic sizing from model
 output-token metadata.
+
+In `fast-agent config shell`, use **Tab** to reach these fields and **Ctrl+U**
+to clear a prefilled value. Press **Ctrl+S** to save or **Esc** to cancel.
+
+| Field | Leave blank | Enter a value |
+| --- | --- | --- |
+| **Output Byte Limit** | Omit the setting to use the catalog or global default | `0` saves `null` for automatic sizing. A positive number sets an explicit byte limit. |
+| **Running Output Byte Limit** | Save `null` to use the normal preview for running commands | Enter at least `256` bytes. The default is `6000`. |
 
 `running_output_byte_limit` changes the preview of a command that is still running
 (it outlasted the foreground wait, or a `process` wait/status returned it running):

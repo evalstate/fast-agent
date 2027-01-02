@@ -192,18 +192,20 @@ async def test_url_elicitation_preserves_pending_link_but_not_in_diagnostics(
 
     callback = runtime.elicitation_callback
     assert callback is not None
-    result = await callback(context, params)
-    assert isinstance(result, ElicitResult)
-    assert result.action == "accept"
+    with runtime.url_elicitation_scope() as scope:
+        result = await callback(context, params)
+        assert isinstance(result, ElicitResult)
+        assert result.action == "accept"
 
-    captured = capsys.readouterr()
-    assert captured.out.strip() == ""
+        captured = capsys.readouterr()
+        assert captured.out.strip() == ""
 
-    items = runtime.consume_pending_url_elicitations()
-    assert len(items) == 1
-    assert items[0].message == params.message
-    assert items[0].url == url
-    assert items[0].elicitation_id == "form-url-1"
+        items = runtime.consume_url_elicitations(scope)
+        assert len(items) == 1
+        assert items[0].message == params.message
+        assert items[0].url == url
+        assert items[0].elicitation_id == "form-url-1"
+        assert runtime.consume_url_elicitations(scope) == []
     assert diagnostics
     assert "elicitation-query-secret" not in repr(diagnostics)
 

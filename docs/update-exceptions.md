@@ -13,46 +13,48 @@ When upgrading any dependency listed below:
 
 ---
 
-## `prompt-toolkit`
+## `huggingface_hub`
 
-- **Inline toolbar, dynamic menu height, CPR drain, and resize debounce (`src/fast_agent/ui/prompt/input_runtime.py`, `src/fast_agent/ui/prompt/keybindings.py`)**
-  - `_configure_inline_toolbar()` sets `renderer.cpr_support = CPR_Support.NOT_SUPPORTED`,
-    zeros `renderer._min_available_height`, wraps `renderer.render` in DEC Mode 2026
-    synchronized output on `Vt100_Output`, replaces the `class:bottom-toolbar`
-    `ConditionalContainer.filter` to drop `renderer_height_is_known`, and overrides
-    `session._get_default_buffer_control_height` / `current_window.height` to keep
-    one blank line below the prompt (`Dimension(min=2)`) and expand to
-    `reserve_space_for_menu` only when `complete_state.completions` is non-empty.
-  - `_install_resilient_resize_handler()` wraps `session.app._on_resize` with a
-    50 ms debounce, flushes any pending/unprocessed PTY resize synchronously on
-    `session.app.key_processor.before_key_press` (so viewer-switch resizes apply
-    before echoing the first keystroke), skips redundant resize notifications when
-    `renderer.output.get_size() == renderer._last_size`, drains
-    `renderer._waiting_for_cpr_futures`, zeros `renderer._min_available_height`,
-    and wraps `erase()` + redraw in a single DEC Mode 2026 synchronized frame.
-  - `reset_renderer_cpr_state()` drains `renderer._waiting_for_cpr_futures` and
-    optionally resets `renderer.cpr_support`; `_clear_terminal_screen()` resets
-    scroll region/SGR and scrolls the visible viewport into scrollback on
-    `Vt100_Output` before clearing.
-  - Check on upgrade: verify `Renderer._waiting_for_cpr_futures`,
-    `Renderer.cpr_support`, `Renderer._min_available_height`,
-    `Renderer._last_screen`, `Renderer._last_size`, `Renderer.render`,
-    `Application._on_resize`,
-    `PromptSession._get_default_buffer_control_height`, and the
-    `class:bottom-toolbar` `ConditionalContainer` layout structure.
-  - Tests: `tests/unit/fast_agent/ui/test_prompt_input_runtime.py`,
-    `tests/unit/fast_agent/ui/test_prompt_keybindings.py`.
+- **CLI profile selection (`src/fast_agent/utils/huggingface_hub.py`)**:
+  Hub 2.9 reads `HF_PROFILE` at import, before some CLI commands are parsed.
+  `use_huggingface_profile` uses `huggingface_hub.utils._auth._set_profile`
+  (the selector used by `hf --profile`) to validate and switch the in-memory
+  profile, then restores `_auth._PROFILE` on command exit. This is process-wide,
+  not a per-request switch. Never use `auth_switch` here: it changes the saved login.
+  - On upgrade, look for a public scoped profile selector and recheck that
+    `get_token()` and existing `HfApi` instances honor the selection.
+  - Tests: `tests/unit/fast_agent/cli/test_agent_profile.py`.
 
-- **Typeahead replay (`src/fast_agent/ui/prompt/turn_input.py`)**
-  - Uses `prompt_toolkit.input.typeahead.get_typeahead`, `store_typeahead`, and
-    `prompt_toolkit.application.current.get_app_session` to capture and replay
-    buffered input into the next prompt.
-  - Check on upgrade: verify `typeahead` module helpers remain intact.
-  - Tests: `tests/unit/fast_agent/ui/test_prompt_turn_outcomes.py`.
+---
+
+## `typer`
+
+- **Lazy commands and omitted `go` (`src/fast_agent/cli/main.py`, `src/fast_agent/cli/routing.py`)**:
+  Typer 0.35.0 uses its vendored `typer._click` command/context types. The
+  root registers help-only commands for lazy help and typo suggestions, then
+  resolves the selected Typer app once. Routing and terminal resume replay use
+  `TyperOption` spellings, flag/count behavior and `nargs` to skip literal values.
+  Typer still requires a value for a non-flag option, so `go` expands bare
+  `--model`, `--models` and `--resume` before parsing.
+  - On upgrade, recheck the group/command `parse_args` and `get_command` hooks,
+    help and suggestions, and whether optional values are supported natively.
+    Run `tests/unit/fast_agent/commands/test_cli_main_routing.py`,
+    `tests/unit/fast_agent/cli/test_lazy_root_help.py` and
+    `tests/unit/fast_agent/integrations/test_program_resume.py`.
 
 ---
 
 ## `rich`
+
+- **Reusing the progress display (`src/fast_agent/ui/progress/display.py`)**
+  - Rich 15 retains nesting across restarts and pops the last renderer on
+    stop. Reusing a progress display while a stream unwinds can register it
+    twice and make refresh recurse into itself. Check `Console._live_stack`
+    before starting or resuming progress. A later event retries the start.
+  - On upgrade, check for a public way to tell whether the console is busy
+    and whether it supports restarting nested displays in a different order.
+  - Tests in `tests/unit/fast_agent/ui/test_rich_progress.py` cover restarting
+    after a nested display and resuming after a stream unwinds.
 
 - **Live transcript writes (`src/fast_agent/ui/progress/display.py`)**
   - `print_transcript()` holds `Live._lock` across `Console.print()`. The Live
@@ -67,22 +69,37 @@ When upgrading any dependency listed below:
 
 ## `uvloop`
 
-- **Python 3.13 only (`pyproject.toml`)**: keep `uvloop==0.22.1`. Version 0.23.0
-  forwards `eager_start` to the task factory on Python 3.13, where the standard
+- **Python 3.13 only (`pyproject.toml`)**: keep `uvloop==0.22.1`. Both 0.23.0 and
+  0.24.0 forward `eager_start` to the task factory on 3.13, where the standard
   `asyncio.eager_task_factory` installed by Textual does not accept it. This
   breaks Workbench startup and shutdown. Before unifying the pins, run
   `uv run --python 3.13 pytest tests/unit/fast_agent/ui/live/test_live_nonblocking_tty_and_signatures.py`
   on Linux with the candidate version.
+- **Blocking mode for PTYs (`src/fast_agent/ui/live/stream_terminal.py`, `ui/terminal_streams.py`)**
+  - `uvloop.add_reader()` can set `O_NONBLOCK` on the file description shared by
+    stdin, stdout and stderr. Large frames then risk stopping Textual's writer.
+    `ensure_blocking_tty_outputs()` separates terminal writes before registering
+    the reader. `ScrollbackTerminal` restores the original stdin flags and TTY
+    attributes on exit and before handing the terminal to an editor or plugin.
+    Plain line input and plugin sessions use `preserve_tty_blocking()` around
+    their own readers so the shell gets its original flags even after cancellation.
+    Recheck quiet mode, chat, plugins and standalone sheets with a shared PTY.
 
 ---
 
 ## `textual`
 
 - **Fullscreen terminal driver and Workbench sticky scroll (`src/fast_agent/ui/live/fullscreen.py`, `workbench_app.py`)**
-  - `StartupModelPickerApp`, `WorkbenchApp` and `SplashPlayground` share `FullscreenApp` so the picker
-    uses the same cell-coordinate taps and PTY size as the session it launches.
-    Recheck with an attached mobile viewer and stale desktop `$COLUMNS`/`$LINES`;
-    Textual headless tests bypass this driver.
+  - `StartupModelPickerApp`, `WorkbenchApp`, `StandaloneSheetApp` and `SplashPlayground`
+    share `FullscreenApp` so the picker uses the same cell-coordinate taps and PTY
+    size as the session it launches. Textual headless tests bypass this driver.
+    Recheck with an attached mobile viewer and stale desktop `$COLUMNS`/`$LINES`.
+  - Textual's Linux driver sets `_file` to `sys.__stderr__` even when redirected.
+    `fullscreen_output_stream()` keeps stderr when it is a terminal and selects
+    a TTY stdout when stderr is redirected. Plugin handoffs use the same stream.
+    On upgrade, check that `WriterThread` still reads `_file` at startup and resume.
+    Exercise the picker, workbench and a plugin with stderr redirected to a file.
+    Windows uses Textual's native console driver.
   - `WorkbenchApp.on_event` maps Textual's internal `CursorPosition(x=1, y=0)`
     back to Shift+F3 in fullscreen. The xterm sequence `CSI 1;2R` is identical
     to a cursor report, which fullscreen does not request. Recheck on upgrade
@@ -123,10 +140,11 @@ When upgrading any dependency listed below:
     Check on upgrade that LinuxDriver still sends these separately, restores input
     independently, and the first workbench frame covers the entire screen without
     an extra post-mount clear. Picker input polls at 20 ms to bound shutdown latency.
-    `App.run_async()` installs `asyncio.eager_task_factory` on the shared loop;
-    restore the previous factory when leaving the picker and before the mounted
-    workbench releases agent startup. Recheck on Textual upgrades so MCP tasks
-    keep the caller's scheduling semantics.
+  - `App.run_async()` installs `asyncio.eager_task_factory` on the shared event loop.
+    `run_sheet_app()` in `sheets.py` restores the caller's factory when the startup
+    picker or a standalone sheet exits, including cancellation. `run_workbench()`
+    restores it before the mounted workbench releases agent startup and on exit.
+    Recheck on Textual upgrades so MCP tasks keep the caller's scheduling semantics.
   - On hangup, `close()` avoids `WriterThread.stop()` (which can block enqueueing
     its sentinel to a dead writer) and polls the driver's `_file` and standard
     output/error descriptors for `POLLHUP` / `POLLERR`. Only disconnected outputs
@@ -153,12 +171,15 @@ When upgrading any dependency listed below:
     `VerticalScroll._anchored` / `_anchor_released` behavior or migrate to public
     Textual APIs if added.
   - `suspend_application_mode()` / `resume_application_mode()` track `_suspended` so
-    `App.suspend()` (used for `!` subshells, fullscreen TTY commands and plugin pickers)
+    `App.suspend()` (used for `!` subshells, fullscreen TTY commands, editors and plugin pickers)
     suppresses hangup false-positives while `_writer_thread` is stopped and re-syncs
-    PTY dimensions upon resume. The picker handoff closes the suspension normally
-    even when the picker raises: Textual 8.2.8 resumes the driver *after* the
-    context manager's `yield`, not in a `finally`. Recheck this on upgrade.
+    PTY dimensions upon resume. The shared editor and picker handoff closes the
+    suspension normally even on error or cancellation. Textual 8.2.8 resumes the
+    driver only after a normal return from the context manager's `yield`.
+    Recheck this on upgrade.
   - Tests: `tests/integration/ui/test_live_plugin_terminal_interaction.py`, `tests/unit/fast_agent/ui/live/test_workbench_app.py`,
+    `tests/unit/fast_agent/ui/live/test_standalone_sheet.py`,
+    `tests/unit/fast_agent/ui/live/test_phase3_host_parity.py`,
     `tests/unit/fast_agent/ui/live/test_sheets_completions_and_views.py`,
     `tests/unit/fast_agent/ui/live/test_live_runner.py`.
 
@@ -196,6 +217,15 @@ When upgrading any dependency listed below:
     FIFO order with printable inserts so `_dispatch_inline_edit_key()` can be removed.
   - Tests: `tests/unit/fast_agent/ui/live/test_composer_ime_key_order.py`.
 
+- **Herdr paste and Enter ordering (`src/fast_agent/ui/live/widgets.py`)**
+  - `_ComposerTextArea._on_paste()` immediately tells the workbench to consume
+    Herdr's trailing Enter. Textual can deliver both events in one read, before
+    the report bubbles up to the app. Waiting for that message can submit a
+    draft and swallow the user's next Enter.
+  - On Textual upgrades, check that `_on_paste` still runs before `_on_key` with
+    `test_hc_paste_and_enter_in_one_read_preserve_draft_and_next_submit` in
+    `tests/unit/fast_agent/ui/live/test_workbench_app.py`.
+
 ---
 
 ## `textual-image`
@@ -204,10 +234,12 @@ When upgrading any dependency listed below:
   - Imports private module `textual_image._terminal` (`probe_terminal`,
     `get_cell_size`, `CellSize`, `TerminalCapabilities`, `TerminalError`) and
     temporarily scopes a compatibility wrapper around its batched terminal probe
-    in `probe.py`; if a live Textual `active_app` (`textual._context.active_app`)
-    or `StreamSession` already owns raw `stdin`, `probe.py` populates
+    in `probe.py`. If a live Textual `active_app` (`textual._context.active_app`)
+    or `live_stdin_owned()` in `ui/terminal_streams.py` reports an active reader,
+    `probe.py` populates
     `probe_terminal._result` passively from `get_tiocgwinsz()` and terminal env
-    variables instead of racing `fd 0` for escape replies. The early fullscreen
+    variables. This prevents a second reader from taking input during startup,
+    a standalone sheet or scrollback chat. The early fullscreen
     workbench on Linux starts with this passive cache, sends `_tgp_support_query()`,
     cell-size and primary DA queries through the driver and updates the cache via
     `_parse_probe_response()` on incoming reports without waiting for a reply.
@@ -223,11 +255,62 @@ When upgrading any dependency listed below:
 
 ---
 
+## OpenTelemetry (`otel` extra)
+
+- **OpenLLMetry import warnings (`src/fast_agent/context.py`)**: the OpenAI
+  instrumentor (0.64.2) still uses `asyncio.iscoroutinefunction` and class-based
+  Pydantic configuration. Keep the two warning filters scoped to tracing setup.
+  Check whether upstream has migrated before removing them.
+- Keep `opentelemetry-api` in core. Load the SDK, exporter and instrumentors only
+  when tracing is enabled, before changing the global provider. When upgrading,
+  check both the missing-extra error and instrumentation of the installed SDKs:
+  `uv run pytest tests/unit/fast_agent/test_context_otel.py` and
+  `uv run --extra otel pytest tests/unit/fast_agent/test_context_otel.py`.
+
+---
+
+## `tiktoken` / `tokenizers` (privacy filter)
+
+- **Offline source alignment (`src/fast_agent/privacy/tokenizer.py`)**: Hugging Face
+  `tokenizers` 1.0.1 dropped the character offsets needed for redaction. We use
+  the public `tiktoken.Encoding` API with the pinned OpenAI Privacy Filter
+  `tokenizer.json`, not `get_encoding()` (which may download a vocabulary).
+  `o200k_base` has too few special tokens and `o200k_harmony` has too many.
+  - On a model revision change, verify the ByteLevel mapping, split regex, rank
+    order, special IDs and lack of normalization, padding or injected tokens
+    **before** updating `PRIVACY_FILTER_TOKENIZER_SHA256` in `model_resolver.py`.
+    A byte round trip alone cannot establish that two models assign the same IDs.
+  - Revisit migrating to native offsets when
+    [tokenizers #2521](https://github.com/huggingface/tokenizers/issues/2521)
+    ([proposed implementation](https://github.com/huggingface/tokenizers/pull/2792))
+    ships, or if `tiktoken` provides equivalent source ranges. Only switch if it
+    simplifies maintenance enough to justify any new dependency. Compare IDs,
+    overlapping character ranges for split UTF-8, and real ONNX redactions
+    offline, including at window boundaries.
+  - Tests: run `uv run --python 3.14 --extra privacy pytest tests/unit/fast_agent/privacy/ tests/unit/fast_agent/session/test_trace_exporter.py`.
+
+---
+
+## `anyio`
+
+- **MCP OAuth cancellation (`src/fast_agent/mcp/oauth_client.py`)**: keep
+  `anyio<4.17` for now. On 4.17, native asyncio task cancellation waits for
+  `to_thread.run_sync()` to finish. Outside Live this can delay cancellation
+  for the full browser timeout or until someone pastes a callback URL.
+  Before lifting the cap, give both workers a cooperative stop signal and
+  join them on cancellation. Don't abandon a thread that can still read stdin.
+  Run `tests/unit/fast_agent/mcp/test_oauth_live_callback.py` with the candidate.
+
+---
+
 ## `httpx2` / `httpcore2` (provider and MCP clients)
 
 - **Linux system trust selection (`src/fast_agent/net/tls_trust.py`)**
-  - Mirrors HTTPCore2 2.18.0's compiled OpenSSL paths, distro bundle order and
-    verification flags. A lazy directory and an absent store both report zero
+  - Mirrors HTTPCore2 2.18.4's compiled OpenSSL paths and distro bundle order.
+    Keep `VERIFY_X509_STRICT` and `VERIFY_X509_PARTIAL_CHAIN` for Linux system
+    stores and the certifi fallback on all supported Python versions. Upstream
+    now sets both only on Python 3.13 and later.
+    A lazy directory and an absent store both report zero
     eager roots; only the latter permits fast-agent's `auto` certifi fallback.
     Used for OpenAI-compatible Chat (including Azure), all Responses adapters,
     Anthropic (direct and Vertex), Copilot inference, remote MCP (including
@@ -249,6 +332,15 @@ When upgrading any dependency listed below:
 
 ## `openai`
 
+- **Responses SSE cleanup (`src/fast_agent/llm/provider/openai/responses.py`)**
+  - In SDK 3.77.0, both raw and accumulated async streams suppress transport
+    errors on close when another exception is propagating. Let the SDK close
+    normally before re-raising `RepetitionDetected`: fast-agent must not retry
+    a rejected generation if closing it failed.
+  - On upgrade, run `test_cleanup_failure_does_not_resend_rejected_stream`
+    and `test_copilot_sse_early_exit_releases_buffered_events`. Closing only
+    the underlying HTTP response leaves paused SDK readers alive.
+
 - **Responses WebSocket TLS (`src/fast_agent/llm/provider/openai/responses_websocket.py`)**
   - The public `responses.connect(websocket_connection_options=...)` forwards
     `ssl` to `websockets.connect` even though the SDK's TypedDict omits it.
@@ -259,7 +351,9 @@ When upgrading any dependency listed below:
   - Imports `openai.lib._pydantic._ensure_strict_json_schema` (private, mutates
     in place; wrapped in `sanitize_response_format_schema` with `deepcopy`).
   - Check on upgrade: verify location/signature or migrate if OpenAI exposes a
-    public strict-schema normalizer.
+    public strict-schema normalizer. Check `test_openai_schema_sanitizer.py`
+    for required fields, typed mappings and disjoint tagged unions (`anyOf`
+    since 3.75.0).
 - **Private `_custom_headers` & `_enforce_credentials` (`src/fast_agent/llm/provider/openai/llm_openai.py`, `src/fast_agent/llm/provider/copilot/openai_client.py`)**
   - Mutates `client._custom_headers` after `AsyncOpenAI(...)` construction to
     isolate/strip ambient `OPENAI_CUSTOM_HEADERS` and `Authorization` headers;
@@ -417,13 +511,12 @@ Upgrade `mcp[skills]` and `mcp-types` together.
     a public strict-modern mode. Before adding extensions with lifespan hooks,
     compare the SDK's `_start_extensions()` and per-request error handling
     with this custom entry path; selecting a fixed version skips discovery.
-- **Server session connection & cleanup hooks (`src/fast_agent/mcp/server/harness_adapter.py`, `src/fast_agent/mcp/server/instance_lease_pool.py`)**
+- **Server session connection & cleanup hooks (`src/fast_agent/mcp/server/harness_adapter.py`)**
   - `harness_adapter.py` reads `call._ctx.request_context.session._connection`
-    for per-connection server session identity; `instance_lease_pool.py` pushes
-    cleanup callbacks onto `session._exit_stack`.
-  - Check on upgrade: verify `ServerSession._connection` and
-    `ServerSession._exit_stack` or switch to public server-session lifecycle
-    hooks when added.
+    for per-connection server session identity and pushes cleanup callbacks onto
+    `connection.exit_stack`.
+  - Check on upgrade: verify `ServerSession._connection` and its `exit_stack`
+    or switch to public server-session lifecycle hooks when added.
 
 - **Hydrated tool listing seeding (`src/fast_agent/mcp/client_connection.py`)**
   - `MCPClientConnection.seed_tool_listing()` calls the private
@@ -444,10 +537,19 @@ Upgrade `mcp[skills]` and `mcp-types` together.
 
 ## `agent-client-protocol` (`acp`)
 
-- **`field_meta` attribute for wire `_meta` (`src/fast_agent/acp/tool_progress.py`)**
-  - Relies on the ACP Python SDK's `field_meta` attribute name when setting or
-    reading `_meta` on update payloads.
-  - Check on upgrade: verify `field_meta` naming/aliasing on ACP schema models.
+- **Native journal stdio (`src/fast_agent/acp/server/journal.py`)**
+  - The Windows SDK writer consults `sys.stdout` on each send, unlike the POSIX
+    writer which duplicates the pipe at startup. The journal reserves a protocol
+    descriptor before redirecting diagnostics, then supplies an explicit writer
+    and the public `stdio_streams()` reader to `run_agent` on Windows.
+  - Recheck whether both platforms pin stdout at startup on upgrade. Verify real
+    pipes and EOF with `tests/integration/history-architecture/test_windows_journal_acp.py`.
+
+- **`field_meta` attribute for wire `_meta` (`src/fast_agent/acp/tool_progress.py`, `src/fast_agent/acp/tool_permissions.py`)**
+  - Relies on the ACP Python SDK's `field_meta` attribute name for nested tool
+    updates and the tool call in a permission request.
+  - Check on upgrade: verify `field_meta` naming/aliasing on ACP schema models,
+    including `_meta.parentToolCallId` in `tests/unit/acp/test_tool_progress.py`.
 - **Removed private `ToolCallTracker._calls` access (`src/fast_agent/acp/tool_progress.py`)**
   - `cleanup_session_tools()` previously inspected `ToolCallTracker._calls`; it
     now forgets locally tracked external IDs via the public `tracker.forget()`
@@ -504,6 +606,22 @@ across file-access modes in `test_ptc_files.py`.
     `Path.home()` support, switch to that and remove the `os.getenv("HOME")`
     special case.
   - Tests: `tests/unit/fast_agent/ptc/test_ptc_files.py`.
+
+- **Explicit reload of a stored definition (`src/fast_agent/ptc/stored_exec.py`, `runtime.py`, `store.py`)**
+  - Monty 1.8.0b4 can run `exec(await load("k"))`, but its checker cannot see
+    the function name introduced by the string. On an `unresolved-reference`
+    for that name, a leading, literal, single-definition pattern can use two
+    checked feeds in the same session. The first installs the declaration
+    without host callbacks. The second retains the real store/load and checks
+    the caller but removes the `exec` token. Never run loaded text on top of
+    a stub, skip checks on these feeds or replay a runtime failure.
+  - Check on upgrade: an initial `MontyTypingError` must run no statements,
+    leave the session usable, and allow subsequent feeds to check both the
+    body and calls against current stubs. Recheck concise diagnostics and
+    nested call counts in `tests/unit/fast_agent/ptc/test_ptc_stored_exec.py`.
+    Also recheck CRLF inside triple quotes: CPython normalizes literal line
+    breaks but Monty keeps them, so we use the verbatim source when unambiguous.
+    Retire the recovery if upstream handles these literal definitions natively.
 
 - **Partial union attributes (`src/fast_agent/ptc/runtime.py`)**
   - Monty 1.8.0b4 splits `unresolved-attribute` into `missing-attribute`

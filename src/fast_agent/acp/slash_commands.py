@@ -15,6 +15,7 @@ import inspect
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -30,6 +31,7 @@ from acp.schema import (
 )
 
 from fast_agent.acp.command_io import ACPCommandIO
+from fast_agent.acp.session_address import storage_id
 from fast_agent.acp.slash.handlers import cards as cards_slash_handlers
 from fast_agent.acp.slash.handlers import cards_manager as cards_manager_slash_handlers
 from fast_agent.acp.slash.handlers import clear as clear_slash_handlers
@@ -72,6 +74,7 @@ from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.history.history_exporter import HistoryExporter
 from fast_agent.interfaces import ACPAwareProtocol, AgentProtocol, FastAgentLLMProtocol
+from fast_agent.mcp.runtime import resolve_mcp_runtime
 from fast_agent.session.context import SessionContextCapable
 from fast_agent.session.identity import SessionStoreScope, normalize_session_store_scope
 from fast_agent.utils.slash_commands import parse_slash_command_line
@@ -82,12 +85,17 @@ if TYPE_CHECKING:
 
     from fast_agent.acp.acp_context import ACPContext
     from fast_agent.command_actions.models import PluginCommandAgentProtocol
-    from fast_agent.command_actions.runtime import AttachMcpServerCallback, DetachMcpServerCallback
     from fast_agent.commands.context import AgentProvider
     from fast_agent.config import MCPServerSettings
     from fast_agent.core.agent_app import AgentCardLoadResult
     from fast_agent.core.fastagent import AgentInstance
-    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions
+    from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult, MCPDetachResult
+    from fast_agent.mcp.runtime import (
+        McpAttachCallback,
+        McpDetachCallback,
+        McpListCallback,
+        McpRuntime,
+    )
 
 
 class _ACPAgentCardManager:
@@ -231,20 +239,18 @@ class SlashCommandHandler:
             [str, Sequence[str]], Awaitable[tuple["AgentInstance", list[str]]]
         ]
         | None = None,
-        attach_mcp_server_callback: Callable[
-            [str, str, MCPServerSettings | None, MCPAttachOptions | None],
-            Awaitable[object],
-        ]
-        | None = None,
-        detach_mcp_server_callback: Callable[[str, str], Awaitable[object]] | None = None,
-        list_attached_mcp_servers_callback: Callable[[str], Awaitable[list[str]]] | None = None,
-        list_configured_detached_mcp_servers_callback: Callable[[str], Awaitable[list[str]]]
-        | None = None,
+        mcp_runtime: McpRuntime | None = None,
+        attach_mcp_server_callback: McpAttachCallback | None = None,
+        detach_mcp_server_callback: McpDetachCallback | None = None,
+        list_attached_mcp_servers_callback: McpListCallback | None = None,
+        list_configured_detached_mcp_servers_callback: McpListCallback | None = None,
         dump_agent_callback: Callable[[str], Awaitable[str]] | None = None,
         reload_callback: Callable[[], Awaitable[bool]] | None = None,
         set_current_mode_callback: Callable[[str], Awaitable[None] | None] | None = None,
         instruction_resolver: Callable[[str], Awaitable[str | None]] | None = None,
         no_home: bool = False,
+        provider_setup_callback: Callable[[str, AgentProtocol | None], Awaitable[str]]
+        | None = None,
     ):
         """
         Initialize the slash command handler.
@@ -257,11 +263,14 @@ class SlashCommandHandler:
             client_info: Client information from ACP initialize
             client_capabilities: Client capabilities from ACP initialize
             protocol_version: ACP protocol version
+            mcp_runtime: Session MCP backend, mutually exclusive with legacy MCP callbacks
         """
         self.session_id = session_id
+        self._storage_id = storage_id(session_id)
         self.instance = instance
         self.primary_agent_name = primary_agent_name
         self._logger = get_logger(__name__)
+        self._provider_setup_callback = provider_setup_callback
         # Track current agent (can change via setSessionMode). Ensure it exists.
         if primary_agent_name in instance.agents:
             self.current_agent_name = primary_agent_name
@@ -277,11 +286,20 @@ class SlashCommandHandler:
         self._card_loader = card_loader
         self._attach_agent_callback = attach_agent_callback
         self._detach_agent_callback = detach_agent_callback
-        self._attach_mcp_server_callback = attach_mcp_server_callback
-        self._detach_mcp_server_callback = detach_mcp_server_callback
-        self._list_attached_mcp_servers_callback = list_attached_mcp_servers_callback
-        self._list_configured_detached_mcp_servers_callback = (
-            list_configured_detached_mcp_servers_callback
+        self._mcp_runtime = resolve_mcp_runtime(
+            mcp_runtime,
+            attach=(
+                partial(self._attach_mcp_and_refresh, attach_mcp_server_callback)
+                if attach_mcp_server_callback is not None
+                else None
+            ),
+            detach=(
+                partial(self._detach_mcp_and_refresh, detach_mcp_server_callback)
+                if detach_mcp_server_callback is not None
+                else None
+            ),
+            list_attached=list_attached_mcp_servers_callback,
+            list_detached=list_configured_detached_mcp_servers_callback,
         )
         self._dump_agent_callback = dump_agent_callback
         self._reload_callback = reload_callback
@@ -311,6 +329,18 @@ class SlashCommandHandler:
             return lambda arguments: getattr(module, function)(self, arguments)
 
         specs = (
+            _BuiltinSlashCommandSpec(
+                "setup",
+                "Show model-provider setup and reconnect instructions (no credentials in chat)",
+                self._handle_provider_setup,
+                available=lambda: self._provider_setup_callback is not None,
+            ),
+            _BuiltinSlashCommandSpec(
+                "login",
+                "Show how to sign in to the model provider outside chat",
+                self._handle_provider_setup,
+                available=lambda: self._provider_setup_callback is not None,
+            ),
             _BuiltinSlashCommandSpec(
                 "status",
                 "Show fast-agent diagnostics",
@@ -457,6 +487,14 @@ class SlashCommandHandler:
         )
         return {spec.name: spec for spec in specs}
 
+    async def _handle_provider_setup(self, arguments: str) -> str:
+        if arguments.strip():
+            return "Use /setup or /login without arguments. Do not put credentials in chat."
+        assert self._provider_setup_callback is not None
+        return await self._provider_setup_callback(
+            self.current_agent_name, self._get_current_agent()
+        )
+
     def get_available_commands(self) -> list[AvailableCommand]:
         """Get combined session commands and current agent's commands."""
         allowed = self._get_allowed_session_commands()
@@ -547,6 +585,37 @@ class SlashCommandHandler:
     def set_acp_context(self, acp_context: ACPContext | None) -> None:
         """Set the ACP context for this handler."""
         self._acp_context = acp_context
+
+    async def _attach_mcp_and_refresh(
+        self,
+        attach: McpAttachCallback,
+        agent_name: str,
+        server_name: str,
+        config: MCPServerSettings | None,
+        options: MCPAttachOptions | None,
+    ) -> MCPAttachResult:
+        result = await attach(agent_name, server_name, config, options)
+        if result.attached:
+            await self._refresh_after_mcp_callback(agent_name)
+        return result
+
+    async def _detach_mcp_and_refresh(
+        self, detach: McpDetachCallback, agent_name: str, server_name: str
+    ) -> MCPDetachResult:
+        result = await detach(agent_name, server_name)
+        if result.detached:
+            await self._refresh_after_mcp_callback(agent_name)
+        return result
+
+    async def _refresh_after_mcp_callback(self, agent_name: str) -> None:
+        # Session runtimes refresh ACP themselves; only legacy callbacks need this adapter.
+        context = self._acp_context
+        if context is not None:
+            agent = self.instance.agents.get(agent_name)
+            await context.invalidate_instruction_cache(
+                agent_name, agent.instruction if agent else None
+            )
+            await context.send_available_commands_update()
 
     def _get_allowed_session_commands(self) -> dict[str, _BuiltinSlashCommandSpec]:
         """
@@ -663,6 +732,10 @@ class SlashCommandHandler:
             self._acp_context.session_store_cwd,
         )
 
+    @property
+    def is_journal_session(self) -> bool:
+        return self._storage_id != self.session_id
+
     def _build_command_context(self) -> CommandContext:
         settings = get_settings()
         raw_session_cwd, session_store_scope, raw_session_store_cwd = (
@@ -676,7 +749,7 @@ class SlashCommandHandler:
         )
         session_manager = agent_context.session_manager if agent_context else None
         session_runtime = None
-        if not self._no_home and session_manager is None:
+        if not self._no_home and session_manager is None and not self.is_journal_session:
             from fast_agent.commands.session_runtime import SessionManagerCommandRuntime
 
             session_runtime = SessionManagerCommandRuntime(
@@ -697,7 +770,7 @@ class SlashCommandHandler:
             io=ACPCommandIO(),
             settings=settings,
             no_home=self._no_home,
-            acp_session_id=self.session_id,
+            acp_session_id=self._storage_id,
             session_cwd=(
                 Path(str(raw_session_cwd)).expanduser().resolve() if raw_session_cwd else None
             ),
@@ -747,7 +820,9 @@ class SlashCommandHandler:
         manager = agent_context.session_manager if agent_context else None
         if manager is None:
             raise RuntimeError("ACP slash command session update has no active session manager.")
-        target = manager.get_owned_session(self.session_id) or manager.read_session(self.session_id)
+        target = manager.get_owned_session(self._storage_id) or manager.read_session(
+            self._storage_id
+        )
         if target is None:
             return
 
@@ -810,6 +885,15 @@ class SlashCommandHandler:
         """
         original_command_name = command_name
         normalized_command_name = strip_casefold(command_name)
+        # Arguments (e.g. /mcp connect --auth) and unknown command names are user input.
+        self._logger.info(
+            "Processing slash command",
+            name="acp_slash_command",
+            session_id=self.session_id,
+            command=normalized_command_name
+            if normalized_command_name in self._session_commands
+            else "other",
+        )
 
         # Legacy card-level plugins can survive config migration. Never let
         # those shadow the native route or bypass the session command policy.
@@ -876,8 +960,8 @@ class SlashCommandHandler:
         session_manager = command_context.resolve_session_manager()
         parent_session = (
             (
-                session_manager.get_owned_session(self.session_id)
-                or session_manager.read_session(self.session_id)
+                session_manager.get_owned_session(self._storage_id)
+                or session_manager.read_session(self._storage_id)
             )
             if session_manager is not None and self.session_id
             else None
@@ -898,12 +982,8 @@ class SlashCommandHandler:
     ) -> str:
         command_context = self._build_command_context()
         try:
-            registry = PluginCommandActionRegistry.from_specs(
-                {command_name: spec},
-                base_path=base_path,
-            )
-            result = await registry.execute(
-                command_name,
+            result = await PluginCommandActionRegistry.execute_spec(
+                spec,
                 PluginCommandActionContext(
                     command_name=command_name,
                     arguments=arguments,
@@ -912,20 +992,7 @@ class SlashCommandHandler:
                     session_cwd=command_context.session_cwd,
                     runtime=PluginRuntimeFacade(
                         current_agent_name=agent.name,
-                        attach_mcp_server_callback=cast(
-                            "AttachMcpServerCallback | None",
-                            self._attach_mcp_server_callback,
-                        ),
-                        detach_mcp_server_callback=cast(
-                            "DetachMcpServerCallback | None",
-                            self._detach_mcp_server_callback,
-                        ),
-                        list_attached_mcp_servers_callback=(
-                            self._list_attached_mcp_servers_callback
-                        ),
-                        list_configured_detached_mcp_servers_callback=(
-                            self._list_configured_detached_mcp_servers_callback
-                        ),
+                        mcp_runtime=self._mcp_runtime,
                         get_plugin_tools_state_callback=lambda plugin_name: (
                             plugins_handlers.get_plugin_tools_state(
                                 command_context,
@@ -943,6 +1010,7 @@ class SlashCommandHandler:
                     is_acp=True,
                     user_turn_usage=self._plugin_user_turn_usage(command_context),
                 ),
+                base_path=base_path,
             )
         except AgentConfigError as exc:
             return f"Command /{command_name} failed to load: {exc}"
@@ -1000,15 +1068,17 @@ class SlashCommandHandler:
     def _build_tool_call_id(self) -> str:
         return skills_slash_handlers.build_tool_call_id()
 
-    async def _handle_discover(self, arguments: str | None = None) -> str:
+    async def _handle_discover(
+        self, arguments: str | None = None, *, mcp_only: bool = False
+    ) -> str:
         ctx = self._build_command_context()
-        manager = mcp_slash_handlers._AcpMcpRuntimeManager(self)
         outcome = await discover_handlers.handle_discover_command(
             ctx,
             agent_name=self.current_agent_name,
             argument=arguments,
+            preset_kind="mcp" if mcp_only else None,
             authority="configured_only",
-            manager=manager,
+            manager=self._mcp_runtime,
         )
         if outcome.buffer_prefill:
             outcome.add_message(
@@ -1017,7 +1087,9 @@ class SlashCommandHandler:
             )
         if outcome.requires_refresh and self._acp_context is not None:
             await self._acp_context.send_available_commands_update()
-        return self._format_outcome_as_markdown(outcome, "/discover")
+        return self._format_outcome_as_markdown(
+            outcome, "mcp" if mcp_only else "/discover", io=cast("ACPCommandIO", ctx.io)
+        )
 
     async def _handle_tasks(self, arguments: str | None = None) -> str:
         outcome = await tasks_handlers.handle_tasks(

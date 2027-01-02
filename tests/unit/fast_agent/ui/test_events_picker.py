@@ -240,12 +240,14 @@ def test_events_picker_prefill_quotes_server_with_spaces() -> None:
 
 
 @pytest.mark.asyncio
-async def test_events_picker_toggle_wake_takes_user_ownership_and_removes_ended() -> None:
+async def test_events_picker_toggle_wake_takes_user_ownership_and_removes_ended(
+    monkeypatch,
+) -> None:
     import asyncio
 
     from fast_agent.mcp.events_extension import ListEventsResult, PollEventsResult
     from fast_agent.mcp.events_subscriptions import EventSubscriptionManager, OpenEventStream
-    from fast_agent.ui.events_picker import _EventsPicker
+    from fast_agent.ui.events_picker import EventsPickerController
 
     class _Poller:
         async def list_events(
@@ -290,42 +292,37 @@ async def test_events_picker_toggle_wake_takes_user_ownership_and_removes_ended(
         )
         manager._terminated[ended.key] = ended
 
-        picker = _EventsPicker(
+        picker = EventsPickerController(
             manager=manager,
             descriptors_by_server={"jobs": [EventDescriptor(name="job.done", delivery=["poll"])]},
         )
 
         # Toggling wake via picker goes through manager.subscribe(..., origin="user").
-        await picker._toggle_wake_item(sub)
+        await picker.toggle_wake_item(sub)
         assert sub.wake is True
         assert sub.origin == "user"
 
         # Removing a completed row via unsubscribe works too.
-        await picker._unsubscribe_item(ended.key)
+        await picker.unsubscribe_item(ended.key)
         assert ended.key not in {s.key for s in manager.subscriptions()}
 
-        # Duplicate submits while one mutation is in flight are ignored, and _cancel_tasks cancels pending work.
-        gate = asyncio.Event()
+        # Overlapping actions must not change the same subscription twice.
         started = asyncio.Event()
 
-        async def _slow() -> None:
+        async def slow_unsubscribe(key: str) -> bool:
             started.set()
-            await gate.wait()
+            await asyncio.Event().wait()
+            return True
 
-        picker._spawn(_slow())
+        monkeypatch.setattr(manager, "unsubscribe", slow_unsubscribe)
+        pending = asyncio.create_task(picker.unsubscribe_item(sub.key))
         await started.wait()
-        second_ran = False
-
-        async def _duplicate() -> None:
-            nonlocal second_ran
-            second_ran = True
-
-        picker._spawn(_duplicate())
-        assert second_ran is False
-        assert len(picker._background_tasks) == 1
-
-        await picker._cancel_tasks()
-        assert len(picker._background_tasks) == 0
-        assert picker._mutation_in_flight is False
+        await picker.toggle_wake_item(sub)
+        assert sub.wake is True
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        await picker.toggle_wake_item(sub)
+        assert sub.wake is False
     finally:
         await manager.aclose()

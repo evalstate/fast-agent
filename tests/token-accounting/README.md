@@ -2,7 +2,7 @@
 
 This suite validates the three artifacts produced by a real fast-agent run:
 
-1. persisted `fast-agent-home/sessions/<id>/` state and histories;
+1. persisted `fast-agent-home/sessions-v9/<id>/` journal state and histories;
 2. an exported Codex rollout JSONL;
 3. an exported ATIF v1.8 trajectory.
 
@@ -24,7 +24,7 @@ credentials.
 
 ```bash
 uv run scripts/validate_token_accounting.py \
-  --session /path/to/fast-agent-home/sessions/<session-id> \
+  --session /path/to/fast-agent-home/sessions-v9/<session-id> \
   --codex /path/to/session.codex.jsonl \
   --atif /path/to/session.atif.json \
   --require-tool \
@@ -152,7 +152,7 @@ Each Harbor trial retains:
 
 ```text
 agent/trajectory.json
-agent/fast-agent-home/sessions/
+agent/fast-agent-home/sessions-v9/
 agent/token-accounting/session.codex.jsonl
 agent/token-accounting/session.atif.json
 agent/token-accounting/report.json

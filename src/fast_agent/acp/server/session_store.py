@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, Protocol, cast
 
 from acp.exceptions import RequestError
 from acp.schema import (
     AcpMcpServer,
     AgentMessageChunk,
+    ContentToolCallContent,
     HttpMcpServer,
     ListSessionsResponse,
     LoadSessionResponse,
@@ -17,6 +20,9 @@ from acp.schema import (
     SessionInfoUpdate,
     SessionModeState,
     SseMcpServer,
+    TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
     UserMessageChunk,
 )
 from acp.schema import (
@@ -24,40 +30,61 @@ from acp.schema import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import AsyncGenerator, Iterable, Sequence
+
+    from mcp_types import ContentBlock
 
     from fast_agent.acp.server.live_session_registry import ACPLiveSessionRegistry
     from fast_agent.acp.server.models import ACPSessionState, SessionStateInitialization
-    from fast_agent.session.identity import SessionStoreScope
+    from fast_agent.acp.types import ACPContentBlock
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.types import PromptMessageExtended
 
-from fast_agent.acp.content_conversion import convert_mcp_content_to_acp
+from fast_agent.acp.content_conversion import convert_mcp_content_to_acp, user_visible_mcp_content
+from fast_agent.acp.server.mcp_server_conversion import convert_acp_mcp_server_configs
+from fast_agent.acp.session_address import request_target, wire_id
+from fast_agent.acp.tool_kind_inference import infer_tool_kind
 from fast_agent.core.logging.logger import get_logger
-from fast_agent.mcp.background_wake import is_mcp_wake_message
+from fast_agent.mcp.background_wake import (
+    EVENT_MESSAGE_PREAMBLE,
+    TASK_MESSAGE_PREAMBLE,
+    is_mcp_wake_message,
+)
 from fast_agent.mcp.message_roles import is_message_role
-from fast_agent.ptc.context_blocks import user_authored_content
 from fast_agent.session import (
     Session,
     SessionBusyError,
     SessionHydrationResult,
     SessionHydrator,
-    SessionManager,
     SessionSnapshot,
     StoredSession,
     extract_session_title,
     get_session_history_window,
 )
+from fast_agent.session.journal.sandbox import SandboxPolicyError
 from fast_agent.utils.numeric import nonnegative_int_or_none
-from fast_agent.utils.text import strip_str_to_none
 
 logger = get_logger(__name__)
+
+# Application-defined error, outside JSON-RPC and ACP reserved ranges.
+SESSION_BUSY_ERROR_CODE = -31900
+
+type HistoryUpdate = UserMessageChunk | AgentMessageChunk | ToolCallStart | ToolCallProgress
+
+
+def _visible_history_content(
+    blocks: Iterable[ContentBlock], *, as_typed: bool = False
+) -> Iterable[ACPContentBlock]:
+    for block in user_visible_mcp_content(blocks, as_typed=as_typed):
+        if converted := convert_mcp_content_to_acp(block):
+            yield converted
 
 
 class SessionStoreHost(Protocol):
     _connection: Any
     _session_lock: Any
     _live_sessions: ACPLiveSessionRegistry
+    _session_managers: dict[tuple[str, str], SessionManager]
 
     def _resolve_request_cwd(
         self,
@@ -94,68 +121,15 @@ class ACPServerSessionStore:
             return extract_session_title(cast("Mapping[str, object]", target))
         return None
 
-    @staticmethod
-    def extract_session_cwd(target: object) -> str | None:
-        snapshot: SessionSnapshot | None = None
-        if isinstance(target, (Session, StoredSession)):
-            snapshot = target.snapshot
-        elif isinstance(target, SessionSnapshot):
-            snapshot = target
-        if snapshot is not None:
-            return strip_str_to_none(snapshot.continuation.cwd) or strip_str_to_none(
-                snapshot.metadata.extras.get("cwd")
-            )
-        if isinstance(target, Mapping):
-            cwd = cast("Mapping[str, object]", target).get("cwd")
-            return strip_str_to_none(cwd)
-        return None
+    def session_managers(self, cwd: str | None) -> Iterable[SessionManager]:
+        if cwd is not None:
+            yield self._host._get_session_manager(cwd=Path(cwd))
+            return
 
-    @staticmethod
-    def legacy_session_cwd(manager: Any) -> str:
-        workspace_dir = getattr(manager, "workspace_dir", None)
-        if isinstance(workspace_dir, Path):
-            return str(workspace_dir.resolve())
-        normalized_workspace_dir = strip_str_to_none(workspace_dir)
-        if normalized_workspace_dir is not None:
-            return str(Path(normalized_workspace_dir).expanduser().resolve())
-        return str(Path(manager.base_dir).resolve().parent.parent)
-
-    def session_manager_entries(self, cwd: str | None) -> list[tuple[SessionManager, str]]:
-        if cwd is None:
-            manager = self._host._get_session_manager()
-            return [(manager, self.legacy_session_cwd(manager))]
-
-        request_manager = self._host._get_session_manager(cwd=Path(cwd))
-        entries = [(request_manager, self.legacy_session_cwd(request_manager))]
-        app_manager = self._host._get_session_manager()
-        if Path(app_manager.base_dir).resolve() != Path(request_manager.base_dir).resolve():
-            entries.append((app_manager, self.legacy_session_cwd(app_manager)))
-        return entries
-
-    def session_manager_for_state(self, session_state: ACPSessionState) -> SessionManager:
-        if session_state.session_manager is not None:
-            return session_state.session_manager
-        if session_state.session_store_scope == "app":
-            return self._host._get_session_manager()
-
-        session_cwd = session_state.session_store_cwd or session_state.session_cwd
-        if session_cwd:
-            return self._host._get_session_manager(cwd=Path(session_cwd))
-        return self._host._get_session_manager()
-
-    def load_persisted_session_for_state(self, session_state: ACPSessionState) -> Session | None:
-        manager = self.session_manager_for_state(session_state)
-        session_state.attach_session_manager(manager)
-        if isinstance(manager, SessionManager):
-            loaded_session = manager.load_session(
-                session_state.session_id,
-                activate=not manager.retain_multiple,
-            )
-        else:
-            loaded_session = manager.load_session(session_state.session_id)
-        if loaded_session is None:
-            return None
-        return loaded_session
+        # Managers are only created for the app store and explicit workspace
+        # requests on this connection. Never search for other stores.
+        self._host._get_session_manager()
+        yield from self._host._session_managers.values()
 
     async def hydrate_session_state(
         self,
@@ -164,6 +138,7 @@ class ACPServerSessionStore:
         *,
         session_modes: SessionModeState | None = None,
         send_history_updates: bool,
+        require_history: Literal["active", "all"],
     ) -> SessionModeState | None:
         fallback_agent_name = self._host._resolve_session_fallback_agent_name(
             session_state.instance
@@ -175,8 +150,15 @@ class ACPServerSessionStore:
         )
         result = await hydration if inspect.isawaitable(hydration) else hydration
         self._log_hydration_result(session_state, result)
-        self._restore_resolved_instructions(session_state, result)
         current_agent = result.active_agent
+        if any(
+            (require_history == "all" or warning.agent_name == current_agent)
+            and warning.code in {"missing-history-file", "history-load-failed"}
+            for warning in result.warnings
+        ):
+            raise RequestError.internal_error({"reason": "Could not read session history"})
+
+        self._restore_resolved_instructions(session_state, result)
         if current_agent:
             session_state.set_current_agent(current_agent)
         next_modes = self._session_modes_with_current_agent(
@@ -189,7 +171,7 @@ class ACPServerSessionStore:
             await self.send_session_history_updates(
                 session_state,
                 session,
-                current_agent,
+                current_agent if current_agent in result.loaded_agents else None,
             )
 
         logger.info(
@@ -246,44 +228,109 @@ class ACPServerSessionStore:
             session_state.acp_context.set_available_modes(next_modes.available_modes)
         return next_modes
 
-    async def hydrate_session_state_from_persisted_session(
-        self,
-        session_state: ACPSessionState,
-    ) -> bool:
-        persisted_session = self.load_persisted_session_for_state(session_state)
-        if persisted_session is None:
-            return False
-        await self.hydrate_session_state(
-            session_state,
-            persisted_session,
-            send_history_updates=False,
-        )
-        return True
+    @asynccontextmanager
+    async def stage_persisted_history(self, candidate: ACPSessionState) -> AsyncGenerator[bool]:
+        """Restore a candidate and retain a new lease only if publication succeeds."""
+        manager = candidate.session_manager
+        if manager is None:
+            raise RequestError.session_not_found(candidate.session_id)
+        candidate.attach_session_manager(manager)
+        session_id, instance = request_target(manager, candidate.session_id)
+        owned = manager.get_owned_session(session_id)
+        if owned is not None:
+            if wire_id(manager, owned) != candidate.session_id:
+                raise RequestError.session_not_found(candidate.session_id)
+            await manager.wait_for_session_saves(owned)
+        try:
+            persisted = manager.load_session(session_id, activate=False, expected_instance=instance)
+        except SessionBusyError as exc:
+            self._raise_session_busy(exc, candidate.session_id)
+
+        if persisted is None:
+            raise RequestError.session_not_found(candidate.session_id)
+
+        try:
+            if wire_id(manager, persisted) != candidate.session_id:
+                raise RequestError.session_not_found(candidate.session_id)
+            await self.hydrate_session_state(
+                candidate, persisted, send_history_updates=False, require_history="all"
+            )
+            candidate.persisted_session = persisted
+            yield True
+        except BaseException:
+            if persisted is not owned:
+                manager.release_session(persisted)
+            raise
 
     def build_history_updates(
-        self,
-        history: Sequence[PromptMessageExtended],
-    ) -> list[UserMessageChunk | AgentMessageChunk]:
-        updates: list[UserMessageChunk | AgentMessageChunk] = []
-        update_builders = {
-            "user": UserMessageChunk,
-            "assistant": AgentMessageChunk,
-        }
-        for message in history:
+        self, history: Sequence[PromptMessageExtended]
+    ) -> list[HistoryUpdate]:
+        updates: list[HistoryUpdate] = []
+        active_calls: dict[str, str] = {}
+        for message_index, message in enumerate(history):
             role_value = str(message.role)
-            if not is_message_role(role_value):
+            if not is_message_role(role_value) or message.is_template:
                 continue
-            update_builder = update_builders[role_value]
 
-            blocks = user_authored_content(message.content, as_typed=role_value == "user")
-            if not blocks and role_value == "user" and is_mcp_wake_message(message):
-                blocks = list(message.content)
-            for content in blocks:
-                acp_block = convert_mcp_content_to_acp(content)
-                if acp_block is None:
-                    continue
-                updates.append(update_builder(content=acp_block))
+            if message.tool_results:
+                # This is a provider-facing tool result envelope, not a user message.
+                for provider_id, result in message.tool_results.items():
+                    if (call_id := active_calls.pop(provider_id, None)) is not None:
+                        updates.append(
+                            ToolCallProgress(
+                                tool_call_id=call_id,
+                                status="failed" if result.is_error else "completed",
+                                content=[
+                                    ContentToolCallContent(content=block)
+                                    for block in _visible_history_content(result.content)
+                                ],
+                            )
+                        )
+                continue
 
+            # Standalone MCP event/task deliveries are visible turns, unlike
+            # generated context appended to a user's message.
+            if len(message.content) == 1 and is_mcp_wake_message(message):
+                wake = message.content[0]
+                audience = wake.annotations.audience if wake.annotations else None
+                if (
+                    wake.type == "text"
+                    and wake.text.startswith((EVENT_MESSAGE_PREAMBLE, TASK_MESSAGE_PREAMBLE))
+                    and (not audience or "user" in audience)
+                ):
+                    updates.append(UserMessageChunk(content=TextContentBlock(text=wake.text)))
+                continue
+
+            update_builder = UserMessageChunk if role_value == "user" else AgentMessageChunk
+            for block in _visible_history_content(message.content, as_typed=role_value == "user"):
+                updates.append(update_builder(content=block))
+
+            if role_value == "assistant":
+                for call_index, (provider_id, call) in enumerate(
+                    (message.tool_calls or {}).items()
+                ):
+                    # Provider IDs can be reused by later calls. Keep replay IDs unique
+                    # in a session and reproducible across loads of the same history.
+                    call_id = f"history-{message_index}-{call_index}"
+                    if previous := active_calls.pop(provider_id, None):
+                        updates.append(ToolCallProgress(tool_call_id=previous, status="failed"))
+                    active_calls[provider_id] = call_id
+                    updates.append(
+                        ToolCallStart(
+                            tool_call_id=call_id,
+                            title=call.params.name,
+                            name=call.params.name,
+                            kind=infer_tool_kind(call.params.name),
+                            status="pending",
+                        )
+                    )
+
+        # A checkpoint can end between a tool invocation and its result. Nothing
+        # is executing on replay, so do not leave a pending card in the editor.
+        updates.extend(
+            ToolCallProgress(tool_call_id=call_id, status="failed")
+            for call_id in active_calls.values()
+        )
         return updates
 
     async def send_session_history_updates(
@@ -292,54 +339,34 @@ class ACPServerSessionStore:
         session: Session,
         agent_name: str | None,
     ) -> None:
-        if not self._host._connection:
+        connection = self._host._connection
+        if not connection:
             return
 
-        try:
-            title = self.extract_session_title(session)
-            info_payload: dict[str, Any] = {
-                "session_update": "session_info_update",
-                "updated_at": session.snapshot.last_activity.isoformat(),
-            }
-            if title is not None:
-                info_payload["title"] = title
-            info_update = SessionInfoUpdate(**info_payload)
-            await self._host._connection.session_update(
-                session_id=session_state.session_id,
-                update=info_update,
-            )
+        # Only the selected agent is known to be user-facing. Other agents'
+        # continuation state may include private subagent conversations.
+        agent = session_state.instance.agents.get(agent_name) if agent_name else None
+        history = agent.message_history if agent else []
+        updates = self.build_history_updates(history)
 
-            if not agent_name:
-                return
-            agent = session_state.instance.agents.get(agent_name)
-            if not agent:
-                return
+        title = self.extract_session_title(session)
+        updated_at = session.snapshot.last_activity.isoformat()
+        info_update = (
+            SessionInfoUpdate(title=title, updated_at=updated_at)
+            if title is not None
+            else SessionInfoUpdate(updated_at=updated_at)
+        )
+        await connection.session_update(session_id=session_state.session_id, update=info_update)
+        for update in updates:
+            await connection.session_update(session_id=session_state.session_id, update=update)
 
-            history = list(agent.message_history)
-            if not history:
-                return
-
-            updates = self.build_history_updates(history)
-            for update in updates:
-                await self._host._connection.session_update(
-                    session_id=session_state.session_id,
-                    update=update,
-                )
-
-            logger.info(
-                "Sent session history updates",
-                name="acp_session_history_sent",
-                session_id=session_state.session_id,
-                message_count=len(history),
-                update_count=len(updates),
-            )
-        except Exception as exc:
-            logger.error(
-                f"Error sending session history updates: {exc}",
-                name="acp_session_history_error",
-                session_id=session_state.session_id,
-                exc_info=True,
-            )
+        logger.info(
+            "Sent session history updates",
+            name="acp_session_history_sent",
+            session_id=session_state.session_id,
+            message_count=len(history),
+            update_count=len(updates),
+        )
 
     async def list_sessions(
         self,
@@ -353,27 +380,16 @@ class ACPServerSessionStore:
             request_name="session/list",
             required=False,
         )
-        session_entries = self.session_manager_entries(filter_cwd)
-
         sessions_by_id: dict[str, tuple[StoredSession, str]] = {}
-        for manager, legacy_cwd in session_entries:
-            listed_sessions = (
-                manager.list_sessions(include_empty=False)
-                if isinstance(manager, SessionManager)
-                else manager.list_sessions()
-            )
-            for stored in listed_sessions:
-                session_cwd = self.extract_session_cwd(stored) or legacy_cwd
-                if filter_cwd is not None and session_cwd != filter_cwd:
-                    continue
-
-                existing_entry = sessions_by_id.get(stored.session_id)
-                if existing_entry is None:
-                    sessions_by_id[stored.session_id] = (stored, session_cwd)
+        for manager in self.session_managers(filter_cwd):
+            for stored in manager.list_sessions(include_empty=False):
+                sessions_by_id.setdefault(
+                    wire_id(manager, stored), (stored, str(manager.workspace_dir))
+                )
 
         sessions = sorted(
-            sessions_by_id.values(),
-            key=lambda item: item[0].snapshot.last_activity,
+            sessions_by_id.items(),
+            key=lambda item: item[1][0].snapshot.last_activity,
             reverse=True,
         )
 
@@ -394,11 +410,11 @@ class ACPServerSessionStore:
             next_cursor = None
 
         acp_sessions = []
-        for stored, session_cwd in page:
+        for session_id, (stored, session_cwd) in page:
             title = self.extract_session_title(stored)
             acp_sessions.append(
                 AcpSessionInfo(
-                    session_id=stored.session_id,
+                    session_id=session_id,
                     cwd=str(session_cwd),
                     title=title,
                     updated_at=stored.snapshot.last_activity.isoformat(),
@@ -414,113 +430,14 @@ class ACPServerSessionStore:
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio]
         | None = None,
         **kwargs: Any,
-    ) -> LoadSessionResponse | None:
-        _ = kwargs
-        request_cwd = cast(
-            "str",
-            self._host._resolve_request_cwd(
-                cwd=cwd,
-                request_name="session/load",
-                required=True,
-            ),
-        )
-        logger.info(
-            "ACP load session request",
-            name="acp_load_session",
+    ) -> LoadSessionResponse:
+        modes = await self._restore_session(
+            cwd=cwd,
             session_id=session_id,
-            cwd=request_cwd,
-            mcp_server_count=len(mcp_servers or []),
+            mcp_servers=mcp_servers or [],
+            send_history_updates=True,
         )
-        persisted_session = None
-        persisted_manager = None
-        manager_store_scope: SessionStoreScope = "workspace"
-        manager_store_cwd: str | None = request_cwd
-        for index, (candidate_manager, _legacy_cwd) in enumerate(
-            self.session_manager_entries(request_cwd)
-        ):
-            # ACP session/load follows the protocol sessionId contract and does not
-            # resolve display aliases or local shorthand identifiers.
-            candidate_session = candidate_manager.read_session(session_id)
-            if candidate_session is None:
-                continue
-            persisted_cwd = self.extract_session_cwd(candidate_session)
-            if persisted_cwd and str(Path(persisted_cwd).expanduser().resolve()) != request_cwd:
-                logger.warning(
-                    "ACP load session cwd mismatch",
-                    name="acp_load_session_cwd_mismatch",
-                    session_id=session_id,
-                    requested_cwd=request_cwd,
-                    persisted_cwd=persisted_cwd,
-                )
-                continue
-            persisted_session = candidate_session
-            persisted_manager = candidate_manager
-            manager_store_scope = "workspace" if index == 0 else "app"
-            manager_store_cwd = request_cwd if manager_store_scope == "workspace" else None
-            break
-        if persisted_session is None or persisted_manager is None:
-            self._raise_session_not_found(session_id=session_id, request_cwd=request_cwd)
-        owned_before_load = (
-            persisted_manager.owns_session(session_id)
-            if isinstance(persisted_manager, SessionManager)
-            else False
-        )
-        try:
-            if isinstance(persisted_manager, SessionManager):
-                loaded_session = persisted_manager.load_session(
-                    session_id,
-                    activate=not persisted_manager.retain_multiple,
-                )
-            else:
-                loaded_session = persisted_manager.load_session(session_id)
-        except SessionBusyError as exc:
-            self._raise_session_busy(exc)
-        if loaded_session is None:
-            self._raise_session_not_found(session_id=session_id, request_cwd=request_cwd)
-        persisted_session = loaded_session
-
-        state_created = False
-        try:
-            initialization = await self._host._initialize_session_state(
-                session_id,
-                cwd=request_cwd,
-                mcp_servers=mcp_servers or [],
-            )
-            session_state = initialization.session_state
-            session_modes = initialization.session_modes
-            state_created = initialization.created
-            session_state.session_store_scope = manager_store_scope
-            session_state.session_store_cwd = manager_store_cwd
-            session_state.persisted_session = persisted_session
-            session_state.attach_session_manager(persisted_manager)
-            if session_state.acp_context:
-                session_state.acp_context.set_session_store(
-                    manager_store_scope,
-                    manager_store_cwd,
-                )
-
-            hydrated_modes = await self.hydrate_session_state(
-                session_state,
-                persisted_session,
-                session_modes=session_modes,
-                send_history_updates=self._host._connection is not None,
-            )
-            if hydrated_modes is not None:
-                session_modes = hydrated_modes
-        except BaseException:
-            if state_created:
-                await self._host._rollback_session_initialization(session_id)
-            if not owned_before_load and isinstance(persisted_manager, SessionManager):
-                persisted_manager.release_session(session_id)
-            raise
-
-        logger.info(
-            "ACP session loaded",
-            name="acp_session_loaded",
-            session_id=session_id,
-        )
-
-        return LoadSessionResponse(modes=session_modes)
+        return LoadSessionResponse(modes=modes)
 
     async def resume_session(
         self,
@@ -530,24 +447,162 @@ class ACPServerSessionStore:
         | None = None,
         **kwargs: Any,
     ) -> ResumeSessionResponse:
-        """Alias for session/load to support unstable session/resume."""
-        _ = kwargs
+        modes = await self._restore_session(
+            cwd=cwd,
+            session_id=session_id,
+            mcp_servers=mcp_servers or [],
+            send_history_updates=False,
+        )
+        return ResumeSessionResponse(modes=modes)
+
+    async def _restore_session(
+        self,
+        *,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio],
+        send_history_updates: bool,
+    ) -> SessionModeState | None:
+        request_name = "session/load" if send_history_updates else "session/resume"
         request_cwd = cast(
             "str",
-            self._host._resolve_request_cwd(
-                cwd=cwd,
-                request_name="session/resume",
-                required=True,
-            ),
+            self._host._resolve_request_cwd(cwd=cwd, request_name=request_name, required=True),
         )
-        response = await self.load_session(
+        logger.info(
+            "ACP restore session request",
+            name="acp_restore_session",
+            request_name=request_name,
+            session_id=session_id,
             cwd=request_cwd,
-            mcp_servers=mcp_servers or [],
+            mcp_server_count=len(mcp_servers),
+        )
+        manager = self._host._get_session_manager(cwd=Path(request_cwd))
+        # ACP load/resume require the issued address, never a local ID or alias.
+        local_id, instance = request_target(manager, session_id)
+        try:
+            stored = manager.read_session(local_id)
+        except ValueError as exc:
+            raise RequestError.session_not_found(session_id) from exc
+        if stored is None or wire_id(manager, stored) != session_id:
+            raise RequestError.session_not_found(session_id)
+        registry = self._host._live_sessions
+        live_state = registry.session_state.get(session_id)
+        if live_state is not None and live_state.session_cwd not in (None, request_cwd):
+            raise RequestError.session_not_found(session_id)
+        lock = registry.prompt_locks.get(session_id)
+        if lock is not None and lock.locked():
+            raise RequestError(
+                SESSION_BUSY_ERROR_CODE,
+                f"Session is active: {session_id}",
+                {"sessionId": session_id, "reason": "Session has another request in progress"},
+            )
+
+        if live_state is not None and live_state.session_mcp_servers:
+            # Live restore cannot safely replace a registered definition. Check the
+            # whole request before loading the persisted handle or changing overlays.
+            requested_configs = convert_acp_mcp_server_configs(mcp_servers, cwd=request_cwd)
+            for name, config in requested_configs.items():
+                previous = live_state.session_mcp_servers.get(name)
+                if previous is not None and previous.server_config != config:
+                    raise RequestError.invalid_params(
+                        {
+                            "field": "mcpServers",
+                            "serverName": name,
+                            "reason": (
+                                "Cannot change a client MCP server definition in a live session. "
+                                "Use the original definition or a different name, or reconnect "
+                                "to a fresh ACP process before restoring."
+                            ),
+                        }
+                    )
+
+        if lock is None:
+            lock = registry.prompt_locks[session_id] = asyncio.Lock()
+        async with lock:
+            try:
+                return await self._attach_persisted_session(
+                    manager,
+                    session_id,
+                    local_id=local_id,
+                    instance=instance,
+                    request_cwd=request_cwd,
+                    mcp_servers=mcp_servers,
+                    send_history_updates=send_history_updates,
+                )
+            except SandboxPolicyError as exc:
+                raise RequestError.invalid_params({"reason": str(exc)}) from exc
+            finally:
+                if session_id not in registry.sessions:
+                    registry.prompt_locks.pop(session_id, None)
+
+    async def _attach_persisted_session(
+        self,
+        persisted_manager: SessionManager,
+        session_id: str,
+        *,
+        local_id: str,
+        instance: str,
+        request_cwd: str,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio],
+        send_history_updates: bool,
+    ) -> SessionModeState | None:
+        owned = persisted_manager.get_owned_session(local_id)
+        try:
+            persisted_session = persisted_manager.load_session(
+                local_id, activate=False, expected_instance=instance
+            )
+        except SessionBusyError as exc:
+            self._raise_session_busy(exc, session_id)
+        if persisted_session is None:
+            raise RequestError.session_not_found(session_id)
+
+        state_created = False
+        try:
+            # The directory may have been deleted and recreated between the
+            # unleased lookup and acquiring the writer lock.
+            if wire_id(persisted_manager, persisted_session) != session_id:
+                raise RequestError.session_not_found(session_id)
+            initialization = await self._host._initialize_session_state(
+                session_id,
+                cwd=request_cwd,
+                mcp_servers=mcp_servers,
+            )
+            session_state = initialization.session_state
+            session_modes = initialization.session_modes
+            state_created = initialization.created
+            session_state.session_store_scope = "workspace"
+            session_state.session_store_cwd = request_cwd
+            session_state.persisted_session = persisted_session
+            session_state.attach_session_manager(persisted_manager)
+            if session_state.acp_context:
+                session_state.acp_context.set_session_store(
+                    "workspace",
+                    request_cwd,
+                )
+
+            hydrated_modes = await self.hydrate_session_state(
+                session_state,
+                persisted_session,
+                session_modes=session_modes,
+                send_history_updates=send_history_updates,
+                require_history="active",
+            )
+            if hydrated_modes is not None:
+                session_modes = hydrated_modes
+        except BaseException:
+            if state_created:
+                await self._host._rollback_session_initialization(session_id)
+            if persisted_session is not owned:
+                persisted_manager.release_session(persisted_session)
+            raise
+
+        logger.info(
+            "ACP session restored",
+            name="acp_session_restored",
             session_id=session_id,
         )
-        if response is None:
-            self._raise_session_not_found(session_id=session_id, request_cwd=request_cwd)
-        return ResumeSessionResponse(modes=response.modes, config_options=response.config_options)
+
+        return session_modes
 
     @staticmethod
     def _encode_session_list_cursor(offset: int) -> str:
@@ -591,30 +646,13 @@ class ACPServerSessionStore:
         return parsed_offset
 
     @staticmethod
-    def _raise_session_not_found(*, session_id: str, request_cwd: str) -> NoReturn:
-        logger.error(
-            "Session not found for load_session",
-            name="acp_load_session_not_found",
-            session_id=session_id,
-        )
-        raise RequestError(
-            -32002,
-            f"Session not found: {session_id}",
-            {
-                "uri": session_id,
-                "reason": "Session not found",
-                "details": (f"Session {session_id} could not be resolved from {request_cwd}"),
-            },
-        )
-
-    @staticmethod
-    def _raise_session_busy(error: SessionBusyError) -> NoReturn:
+    def _raise_session_busy(error: SessionBusyError, session_id: str) -> NoReturn:
         owner = error.owner
         raise RequestError(
-            -32003,
-            f"Session is active: {error.session_id}",
+            SESSION_BUSY_ERROR_CODE,
+            f"Session is active: {session_id}",
             {
-                "sessionId": error.session_id,
+                "sessionId": session_id,
                 "reason": "Session is active",
                 "details": str(error),
                 "owner": (

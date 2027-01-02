@@ -32,9 +32,9 @@ from fast_agent.constants import (
     OPENAI_ASSISTANT_MESSAGE_ITEMS,
 )
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_serialization import save_json
 from fast_agent.privacy.sanitizer import PrivacyFilterModelInfo, RedactionSpan, SanitizedText
 from fast_agent.session import (
+    Session,
     SessionAgentSnapshot,
     SessionContinuationSnapshot,
     SessionGitSnapshot,
@@ -44,20 +44,31 @@ from fast_agent.session import (
     SessionTraceExporter,
 )
 from fast_agent.session.atif_models import AtifTrajectory
+from fast_agent.session.journal import application
+from fast_agent.session.journal.conversation import Objects
+from fast_agent.session.journal.messages import encode_messages, pending_calls
+from fast_agent.session.journal.records import Initialized, Revised, Root
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.trace_export_atif import (
     AtifRunSource,
+    AtifTraceWriter,
     _package_version,
     build_atif_fanout_trajectory,
     build_atif_trajectory,
 )
+from fast_agent.session.trace_export_codex import CodexTraceWriter
 from fast_agent.session.trace_export_errors import (
+    InvalidSessionExportTargetError,
     SessionExportAmbiguousAgentError,
     SessionExportPrivacyFilterError,
     SessionExportReadError,
     SessionExportWriteError,
 )
-from fast_agent.session.trace_export_models import DatasetUploadResult, ExportRequest
+from fast_agent.session.trace_export_models import (
+    DatasetUploadResult,
+    ExportRequest,
+    ResolvedSessionExport,
+)
 from fast_agent.types import COMMENTARY_PHASE, FINAL_ANSWER_PHASE, LlmStopReason
 
 SESSION_ID = "2604201303-x5MNlH"
@@ -179,32 +190,8 @@ def _atif(
     )
 
 
-def _write_session_snapshot(
-    session_dir: Path,
-    *,
-    session_id: str,
-    agents: dict[str, SessionAgentSnapshot],
-    active_agent: str | None,
-    cwd: str | None = None,
-) -> None:
-    snapshot = SessionSnapshot(
-        session_id=session_id,
-        created_at=datetime(2026, 4, 20, 13, 3, 0, tzinfo=timezone.utc),
-        last_activity=datetime(2026, 4, 20, 13, 8, 0, tzinfo=timezone.utc),
-        continuation=SessionContinuationSnapshot(
-            active_agent=active_agent,
-            cwd=cwd,
-            agents=agents,
-        ),
-    )
-    (session_dir / "session.json").write_text(
-        json.dumps(snapshot.model_dump(mode="json"), indent=2),
-        encoding="utf-8",
-    )
-
-
-def _write_history(path: Path, *, assistant_text: str) -> None:
-    messages = [
+def _messages(assistant_text: str = "done") -> list[PromptMessageExtended]:
+    return [
         _user("hello"),
         _assistant(
             assistant_text,
@@ -212,24 +199,36 @@ def _write_history(path: Path, *, assistant_text: str) -> None:
             stop_reason=LlmStopReason.END_TURN,
         ),
     ]
-    save_json(messages, str(path))
 
 
-def _write_history_with_timestamps(
-    path: Path,
-    *,
+def _trace_writer_source(
     messages: list[PromptMessageExtended],
-    timestamps: list[datetime | None],
-) -> None:
-    payload_messages: list[dict[str, object]] = []
-    for message, timestamp in zip(messages, timestamps, strict=True):
-        payload = message.model_dump(mode="json", exclude_none=True)
-        if timestamp is not None:
-            payload["timestamp"] = timestamp.astimezone(timezone.utc).isoformat()
-        payload_messages.append(payload)
-    path.write_text(
-        json.dumps({"messages": payload_messages}, indent=2),
-        encoding="utf-8",
+    *,
+    session_id: str = SESSION_ID,
+    session_dir: Path | None = None,
+    cwd: str | None = None,
+    git: SessionGitStateSnapshot | None = None,
+    **agent_fields: Any,
+) -> ResolvedSessionExport:
+    created = datetime(2026, 4, 20, 13, 3, tzinfo=timezone.utc)
+    return ResolvedSessionExport(
+        session_id=session_id,
+        session_dir=session_dir,
+        agent_name="dev",
+        snapshot=SessionSnapshot(
+            session_id=session_id,
+            created_at=created,
+            last_activity=created,
+            continuation=SessionContinuationSnapshot(
+                active_agent="dev",
+                cwd=cwd,
+                git=git,
+                agents={"dev": SessionAgentSnapshot(**agent_fields)},
+            ),
+        ),
+        history_path=None,
+        history=messages,
+        message_timestamps=tuple(message.timestamp for message in messages),
     )
 
 
@@ -241,51 +240,37 @@ def _build_manager(tmp_path: Path) -> SessionManager:
     )
 
 
-def _new_session(tmp_path: Path, session_id: str = SESSION_ID) -> tuple[SessionManager, Path]:
-    manager = _build_manager(tmp_path)
-    session_dir = manager.base_dir / session_id
-    session_dir.mkdir(parents=True)
-    return manager, session_dir
-
-
-def _write_agent_session(
-    session_dir: Path,
-    messages: list[PromptMessageExtended] | None = None,
-    *,
-    agent: str = "dev",
-    history_file: str = "history_dev.json",
-    timestamps: list[datetime | None] | None = None,
-    assistant_text: str = "done",
-    cwd: str | None = None,
-    **agent_fields: Any,
-) -> None:
-    """Write one agent history plus a session snapshot that makes it active."""
-    history_path = session_dir / history_file
-    if messages is None:
-        _write_history(history_path, assistant_text=assistant_text)
-    elif timestamps is not None:
-        _write_history_with_timestamps(history_path, messages=messages, timestamps=timestamps)
-    else:
-        save_json(messages, str(history_path))
-    _write_session_snapshot(
-        session_dir,
-        session_id=session_dir.name,
-        active_agent=agent,
-        cwd=cwd,
-        agents={agent: SessionAgentSnapshot(history_file=history_file, **agent_fields)},
-    )
+def _publish_histories(session: Session, **histories: list[PromptMessageExtended]) -> None:
+    objects = Objects()
+    events = [
+        Initialized(
+            agent=agent,
+            revision="start",
+            root=Root(messages=encode_messages(messages, objects.put)),
+            pending=pending_calls(messages),
+        )
+        for agent, messages in histories.items()
+    ]
+    application.publish(session.journal, session.load_snapshot(), events, objects)
 
 
 def _session(
     tmp_path: Path,
     messages: list[PromptMessageExtended] | None = None,
     *,
+    agent: str = "dev",
+    assistant_text: str = "done",
     session_id: str = SESSION_ID,
-    **kwargs: Any,
 ) -> tuple[SessionManager, Path]:
-    manager, session_dir = _new_session(tmp_path, session_id)
-    _write_agent_session(session_dir, messages, **kwargs)
-    return manager, session_dir
+    manager = _build_manager(tmp_path)
+    session = manager.create_session_with_id(session_id)
+    try:
+        _publish_histories(
+            session, **{agent: _messages(assistant_text) if messages is None else messages}
+        )
+    finally:
+        manager.close()
+    return manager, session.directory
 
 
 def _export(
@@ -315,10 +300,10 @@ def _read_records(path: Path) -> list[dict[str, Any]]:
 
 
 def _codex_records(
-    tmp_path: Path, messages: list[PromptMessageExtended] | None = None, **session: Any
+    tmp_path: Path, messages: list[PromptMessageExtended] | None = None
 ) -> list[dict[str, Any]]:
-    """Export a single-agent session as a codex trace and return its records."""
-    manager, session_dir = _session(tmp_path, messages, **session)
+    """Export a journal as a Codex trace and return its records."""
+    manager, session_dir = _session(tmp_path, messages)
     _export(manager, session_dir, tmp_path / "trace.jsonl")
     return _read_records(tmp_path / "trace.jsonl")
 
@@ -353,31 +338,19 @@ class _FakePrivacySanitizer:
         )
 
 
-def test_session_trace_exporter_writes_codex_trace(tmp_path: Path) -> None:
-    manager, session_dir = _session(
-        tmp_path,
-        resolved_prompt="You are dev.",
-        model="gpt-5.4",
-        provider="codexresponses",
-        request_settings=SessionRequestSettingsSnapshot(use_history=True),
+def test_codex_writer_writes_prompt_and_model_context(tmp_path: Path) -> None:
+    output = tmp_path / "trace.jsonl"
+    result = CodexTraceWriter().write(
+        _trace_writer_source(
+            _messages(),
+            resolved_prompt="You are dev.",
+            model="gpt-5.4",
+            provider="codexresponses",
+            request_settings=SessionRequestSettingsSnapshot(use_history=True),
+        ),
+        output,
     )
-
-    progress: list[str] = []
-    result = _export(
-        manager,
-        session_dir / "session.json",
-        tmp_path / "trace.jsonl",
-        agent_name=None,
-        progress_callback=progress.append,
-    )
-
-    assert progress == [
-        (
-            "Export: preparing codex trace for agent 'dev' from 2 messages: "
-            "1 user, 1 assistant, 0 tool calls, 0 tool results."
-        )
-    ]
-    records = _read_records(tmp_path / "trace.jsonl")
+    records = _read_records(output)
 
     assert result.record_count == 9
     assert [record["type"] for record in records] == [
@@ -427,12 +400,11 @@ def test_session_trace_exporter_writes_codex_trace(tmp_path: Path) -> None:
     assert records[8]["payload"]["last_agent_message"] == "done"
 
 
-def test_session_trace_exporter_writes_atif_v18_with_tool_observation(
+def test_atif_writer_writes_v18_with_tool_observation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     session_id = "2604201303-atif"
-    manager, session_dir = _new_session(tmp_path, session_id)
     call_id = "call_shell_1"
     error_call_id = "call_shell_2"
     messages = [
@@ -503,7 +475,7 @@ def test_session_trace_exporter_writes_atif_v18_with_tool_observation(
             },
         ),
     ]
-    trajectory_dir = session_dir / "trajectories"
+    trajectory_dir = tmp_path / "trajectories"
     trajectory_dir.mkdir()
     child_messages = [_user("inspect cwd"), _assistant("child complete")]
     (trajectory_dir / "child.json").write_text(
@@ -530,9 +502,10 @@ def test_session_trace_exporter_writes_atif_v18_with_tool_observation(
         ),
         encoding="utf-8",
     )
-    _write_agent_session(
-        session_dir,
+    source = _trace_writer_source(
         messages,
+        session_id=session_id,
+        session_dir=tmp_path,
         resolved_prompt="You are dev.",
         model_spec="codexresponses.gpt-5.4?reasoning=high",
         provider="codexresponses",
@@ -548,10 +521,9 @@ def test_session_trace_exporter_writes_atif_v18_with_tool_observation(
         return read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", track_child_reads)
-    result = _export(manager, session_dir, None, format="atif")
+    result = AtifTraceWriter().write(source, tmp_path / "trace.json")
 
     payload = json.loads(result.output_path.read_text(encoding="utf-8"))
-    assert result.output_path.name == f"{session_id}__dev__atif.json"
     assert payload["schema_version"] == "ATIF-v1.8"
     assert payload["session_id"] == session_id
     assert payload["agent"]["model_name"] == "codexresponses.gpt-5.4?reasoning=high"
@@ -632,13 +604,8 @@ def test_session_trace_exporter_writes_atif_v18_with_tool_observation(
 
     private_output = tmp_path / "private-atif.json"
     private_output.write_text("stale", encoding="utf-8")
-    private_result = _export(
-        manager,
-        session_dir,
-        private_output,
-        privacy_sanitizer=_FakePrivacySanitizer(),
-        format="atif",
-        privacy_filter=True,
+    private_result = AtifTraceWriter(sanitizer=_FakePrivacySanitizer()).write(
+        source, private_output
     )
     private_payload = json.loads(private_output.read_text(encoding="utf-8"))
     assert private_payload["steps"][1]["message"][0]["text"] == (
@@ -1114,21 +1081,42 @@ def test_atif_fanout_propagates_missing_usage_and_known_lower_bounds() -> None:
     )
 
 
-def test_session_trace_exporter_treats_latest_target_case_insensitively(tmp_path: Path) -> None:
-    manager, _ = _session(
-        tmp_path, request_settings=SessionRequestSettingsSnapshot(use_history=True)
+@pytest.mark.parametrize(
+    "selector", ["LATEST", "manifest", "session_id", "manifest-named-directory"]
+)
+def test_session_trace_exporter_resolves_saved_journal(tmp_path: Path, selector: str) -> None:
+    session_id = "session.json" if selector == "manifest-named-directory" else SESSION_ID
+    manager, session_dir = _session(tmp_path, session_id=session_id)
+    targets = {
+        "LATEST": "LATEST",
+        "manifest": session_dir / "session.json",
+        "session_id": session_id,
+        "manifest-named-directory": session_dir,
+    }
+    progress: list[str] = []
+    result = _export(
+        manager,
+        targets[selector],
+        tmp_path / "trace.jsonl",
+        agent_name=None,
+        progress_callback=progress.append,
     )
 
-    result = _export(manager, "LATEST", tmp_path / "trace.jsonl", agent_name=None)
-
-    assert result.session_id == SESSION_ID
+    assert result.session_id == session_id
     assert result.output_path == tmp_path / "trace.jsonl"
+    assert result.record_count == len(_read_records(result.output_path))
+    assert any(
+        r["payload"].get("last_agent_message") == "done" for r in _read_records(result.output_path)
+    )
+    assert progress == [
+        (
+            "Export: preparing codex trace for agent 'dev' from 2 messages: "
+            "1 user, 1 assistant, 0 tool calls, 0 tool results."
+        )
+    ]
 
 
-def test_session_trace_exporter_includes_git_metadata(tmp_path: Path) -> None:
-    manager, session_dir = _new_session(tmp_path, "2604201303-gitMd")
-    _write_history(session_dir / "history_dev.json", assistant_text="done")
-
+def test_codex_writer_includes_git_metadata(tmp_path: Path) -> None:
     def git_snapshot(commit: str, minute: int, branch: str, **fields: Any) -> SessionGitSnapshot:
         return SessionGitSnapshot(
             cwd=str(tmp_path),
@@ -1141,33 +1129,20 @@ def test_session_trace_exporter_includes_git_metadata(tmp_path: Path) -> None:
             **fields,
         )
 
-    snapshot = SessionSnapshot(
-        session_id=session_dir.name,
-        created_at=datetime(2026, 4, 20, 13, 3, 0, tzinfo=timezone.utc),
-        last_activity=datetime(2026, 4, 20, 13, 8, 0, tzinfo=timezone.utc),
-        continuation=SessionContinuationSnapshot(
-            active_agent="dev",
+    output = tmp_path / "trace.jsonl"
+    CodexTraceWriter().write(
+        _trace_writer_source(
+            _messages(),
             cwd=str(tmp_path),
             git=SessionGitStateSnapshot(
                 started=git_snapshot("a" * 40, 3, "main"),
                 current=git_snapshot("b" * 40, 8, "feature/git-aware", dirty=True),
             ),
-            agents={
-                "dev": SessionAgentSnapshot(
-                    history_file="history_dev.json",
-                    request_settings=SessionRequestSettingsSnapshot(use_history=True),
-                )
-            },
         ),
-    )
-    (session_dir / "session.json").write_text(
-        json.dumps(snapshot.model_dump(mode="json"), indent=2),
-        encoding="utf-8",
+        output,
     )
 
-    _export(manager, session_dir, tmp_path / "trace.jsonl", agent_name=None)
-
-    git = _read_records(tmp_path / "trace.jsonl")[0]["payload"]["git"]
+    git = _read_records(output)[0]["payload"]["git"]
     assert git["started"]["commit"] == "a" * 40
     assert git["started"]["github_repository"] == "fast-agent-ai/fast-agent"
     assert git["current"]["commit"] == "b" * 40
@@ -1175,15 +1150,15 @@ def test_session_trace_exporter_includes_git_metadata(tmp_path: Path) -> None:
     assert git["current"]["dirty"] is True
 
 
-def test_session_trace_exporter_context_window_falls_back_to_model(
-    tmp_path: Path,
-) -> None:
-    manager, session_dir = _session(
-        tmp_path, model="gpt-5.4", model_spec="custom-overlay", provider="codexresponses"
+def test_codex_writer_context_window_falls_back_to_model(tmp_path: Path) -> None:
+    output = tmp_path / "trace.jsonl"
+    CodexTraceWriter().write(
+        _trace_writer_source(
+            _messages(), model="gpt-5.4", model_spec="custom-overlay", provider="codexresponses"
+        ),
+        output,
     )
-
-    _export(manager, session_dir / "session.json", tmp_path / "trace.jsonl", agent_name=None)
-    records = _read_records(tmp_path / "trace.jsonl")
+    records = _read_records(output)
 
     assert records[0]["payload"]["model_spec"] == "custom-overlay"
     assert records[1]["payload"]["type"] == "task_started"
@@ -1203,7 +1178,6 @@ def test_session_trace_exporter_preserves_assistant_commentary_phase(tmp_path: P
                 stop_reason=LlmStopReason.END_TURN,
             ),
         ],
-        request_settings=SessionRequestSettingsSnapshot(service_tier="flex"),
     )
 
     assert _assistant_payloads(records) == [
@@ -1321,7 +1295,6 @@ def test_session_trace_exporter_resolves_output_paths_against_workspace_dir(
     manager, session_dir = _session(
         workspace,
         agent=agent,
-        request_settings=SessionRequestSettingsSnapshot(service_tier="flex"),
     )
     other_cwd = tmp_path / "other-cwd"
     other_cwd.mkdir()
@@ -1334,36 +1307,20 @@ def test_session_trace_exporter_resolves_output_paths_against_workspace_dir(
     assert not (other_cwd / expected_name).exists()
 
 
-def test_json_history_load_reuses_decoded_payload_for_timestamps(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    history_path = tmp_path / "history_dev.json"
-    timestamp = datetime(2026, 4, 22, 9, 15, tzinfo=timezone.utc)
-    _write_history_with_timestamps(history_path, messages=[_user("hello")], timestamps=[timestamp])
-
-    def _unexpected_reload(_path: str) -> list[PromptMessageExtended]:
-        raise AssertionError("JSON history should be decoded only once")
-
-    monkeypatch.setattr("fast_agent.session.trace_exporter.load_messages", _unexpected_reload)
-    loaded = SessionTraceExporter(session_manager=_build_manager(tmp_path))._load_history(
-        history_path
-    )
-
-    assert [message.all_text() for message in loaded.messages] == ["hello"]
-    assert loaded.timestamps == (timestamp,)
-
-
 def test_session_trace_exporter_uses_message_timestamps_for_turn_date(tmp_path: Path) -> None:
     turn_started_at = datetime(2026, 4, 22, 9, 15, 0, tzinfo=timezone.utc)
     records = _codex_records(
         tmp_path,
-        [_user("hello"), _assistant("done", stop_reason=LlmStopReason.END_TURN)],
-        history_file="history_dev.JSON",
-        timestamps=[turn_started_at, turn_started_at + timedelta(seconds=5)],
+        [
+            _user("hello", timestamp=turn_started_at),
+            _assistant(
+                "done",
+                stop_reason=LlmStopReason.END_TURN,
+                timestamp=turn_started_at + timedelta(seconds=5),
+            ),
+        ],
     )
 
-    assert records[0]["payload"]["timestamp"] == "2026-04-20T13:03:00.000Z"
     assert records[1]["payload"]["type"] == "task_started"
     assert records[1]["payload"]["started_at"] == int(turn_started_at.timestamp())
     assert records[1]["timestamp"] == "2026-04-22T09:15:00.000Z"
@@ -1397,7 +1354,6 @@ def test_session_trace_exporter_adds_turn_timing_from_fast_agent_channels(
                 stop_reason=LlmStopReason.END_TURN,
             ),
         ],
-        timestamps=[None, None],
     )
 
     turn_complete = records[-1]["payload"]
@@ -1422,7 +1378,6 @@ def test_session_trace_exporter_writes_native_codex_tool_items(tmp_path: Path) -
     records = _codex_records(
         tmp_path,
         [tool_use, _tool_result("call_1", "process exit code was 0")],
-        request_settings=SessionRequestSettingsSnapshot(service_tier="flex"),
     )
 
     assert [record["type"] for record in records[1:7]] == [
@@ -1455,7 +1410,7 @@ def test_session_trace_exporter_writes_native_codex_tool_items(tmp_path: Path) -
     assert records[6]["payload"]["last_agent_message"] == "Using tools"
 
 
-def test_session_trace_exporter_applies_privacy_sanitizer_to_codex_text(
+def test_codex_writer_applies_privacy_sanitizer_to_text(
     tmp_path: Path,
 ) -> None:
     tool_use = _tool_use(
@@ -1465,22 +1420,16 @@ def test_session_trace_exporter_applies_privacy_sanitizer_to_codex_text(
         {"query": "Alice"},
         channels={"reasoning": [_text("Thinking about Alice")]},
     )
-    manager, session_dir = _session(
-        tmp_path,
+    source = _trace_writer_source(
         [_user("hello Alice"), tool_use, _tool_result("call_Alice", "Alice result")],
         cwd="/home/Alice/work",
         resolved_prompt="Help Alice safely.",
     )
 
-    result = _export(
-        manager,
-        session_dir,
-        None,
-        privacy_sanitizer=_FakePrivacySanitizer(),
-        privacy_filter=True,
+    result = CodexTraceWriter(sanitizer=_FakePrivacySanitizer()).write(
+        source, tmp_path / "trace.jsonl"
     )
 
-    assert result.output_path == tmp_path / f"{SESSION_ID}__dev__codex-privacy.jsonl"
     assert result.redaction is not None
     assert result.redaction.total == 9
     assert result.redaction.by_label == {"private_person": 9}
@@ -1522,10 +1471,35 @@ def test_session_trace_exporter_requires_privacy_sanitizer_for_privacy_filter(
     assert not (tmp_path / "trace.jsonl").exists()
 
 
+@pytest.mark.parametrize("export_format", ["codex", "atif"])
+def test_privacy_filter_failure_neither_replaces_nor_uploads_trace(
+    tmp_path: Path, export_format: str
+) -> None:
+    manager, session_dir = _session(tmp_path)
+    path = tmp_path / "trace.jsonl"
+    path.write_bytes(b"previous export")
+    uploader = Mock()
+    sanitizer = Mock(spec=_FakePrivacySanitizer)
+    sanitizer.sanitize_text.side_effect = SessionExportPrivacyFilterError("token alignment failed")
+
+    with pytest.raises(SessionExportPrivacyFilterError, match="token alignment failed"):
+        _export(
+            manager,
+            session_dir,
+            path,
+            format=export_format,
+            hf_dataset="owner/dataset",
+            dataset_uploader=uploader,
+            privacy_filter=True,
+            privacy_sanitizer=sanitizer,
+        )
+
+    assert path.read_bytes() == b"previous export"
+    uploader.upload.assert_not_called()
+
+
 def test_session_trace_exporter_reports_privacy_filter_progress(tmp_path: Path) -> None:
-    manager, session_dir = _session(
-        tmp_path, assistant_text="done for Alice", resolved_prompt="Help Alice safely."
-    )
+    manager, session_dir = _session(tmp_path, assistant_text="done for Alice")
     progress: list[str] = []
 
     _export(
@@ -1636,7 +1610,7 @@ def test_session_trace_exporter_serializes_zero_argument_tool_calls_as_empty_obj
     }
 
 
-def test_session_trace_exporter_uses_usage_metadata_for_model_and_token_count(
+def test_codex_writer_uses_usage_metadata_for_model_and_token_count(
     tmp_path: Path,
 ) -> None:
     usage = _usage(
@@ -1649,16 +1623,20 @@ def test_session_trace_exporter_uses_usage_metadata_for_model_and_token_count(
             model="gpt-5.3-codex",
         ),
     )
-    records = _codex_records(
-        tmp_path,
-        [
-            _user("hello"),
-            _assistant(
-                "done", channels={FAST_AGENT_USAGE: usage}, stop_reason=LlmStopReason.END_TURN
-            ),
-        ],
-        request_settings=SessionRequestSettingsSnapshot(service_tier="flex"),
+    output = tmp_path / "trace.jsonl"
+    CodexTraceWriter().write(
+        _trace_writer_source(
+            [
+                _user("hello"),
+                _assistant(
+                    "done", channels={FAST_AGENT_USAGE: usage}, stop_reason=LlmStopReason.END_TURN
+                ),
+            ],
+            request_settings=SessionRequestSettingsSnapshot(service_tier="flex"),
+        ),
+        output,
     )
+    records = _read_records(output)
 
     assert records[0]["payload"]["model_provider"] == "codexresponses"
     assert records[0]["payload"]["model_spec"] == "gpt-5.3-codex?service_tier=flex"
@@ -1843,36 +1821,49 @@ def test_session_trace_exporter_preserves_assistant_attachment_content(tmp_path:
 def test_session_trace_exporter_requires_agent_when_multiple_histories_exist(
     tmp_path: Path,
 ) -> None:
-    manager, session_dir = _new_session(tmp_path)
-    _write_history(session_dir / "history_dev.json", assistant_text="dev")
-    _write_history(session_dir / "history_other.json", assistant_text="other")
-    _write_session_snapshot(
-        session_dir,
-        session_id=SESSION_ID,
-        active_agent="dev",
-        agents={
-            "dev": SessionAgentSnapshot(history_file="history_dev.json"),
-            "other": SessionAgentSnapshot(history_file="history_other.json"),
-        },
-    )
+    manager = _build_manager(tmp_path)
+    session = manager.create_session_with_id(SESSION_ID)
+    _publish_histories(session, dev=_messages("dev"), other=_messages("other"))
+    manager.close()
 
     with pytest.raises(SessionExportAmbiguousAgentError):
         _export(manager, SESSION_ID, tmp_path / "trace.jsonl", agent_name=None)
 
 
-def test_session_trace_exporter_wraps_invalid_snapshot_as_export_error(tmp_path: Path) -> None:
-    manager, session_dir = _new_session(tmp_path)
-    (session_dir / "session.json").write_text('{"schema_version": 2}', encoding="utf-8")
+@pytest.mark.parametrize("manifest_target", [False, True])
+def test_session_trace_exporter_requires_migration_for_legacy_targets(
+    tmp_path: Path, manifest_target: bool
+) -> None:
+    manager = _build_manager(tmp_path)
+    legacy_dir = manager.home_dir / "sessions" / SESSION_ID
+    legacy_dir.mkdir(parents=True)
+    target = legacy_dir / "session.json" if manifest_target else legacy_dir
+    if manifest_target:
+        target.touch()  # Path classification must not read or decode legacy metadata.
+    output = tmp_path / "trace.jsonl"
 
-    with pytest.raises(SessionExportReadError, match="Failed to load session snapshot"):
-        _export(manager, session_dir, tmp_path / "trace.jsonl", agent_name=None)
+    with pytest.raises(InvalidSessionExportTargetError, match="Migrate legacy sessions"):
+        _export(manager, target, output)
+    assert not output.exists()
 
 
-def test_session_trace_exporter_wraps_invalid_history_as_export_error(tmp_path: Path) -> None:
+def test_session_trace_exporter_wraps_invalid_manifest_as_export_error(tmp_path: Path) -> None:
     manager, session_dir = _session(tmp_path)
-    (session_dir / "history_dev.json").write_text("{", encoding="utf-8")
+    (session_dir / "session.json").write_text("{", encoding="utf-8")
 
-    with pytest.raises(SessionExportReadError, match="Failed to load session history"):
+    with pytest.raises(SessionExportReadError, match="Failed to load session journal"):
+        _export(manager, session_dir / "session.json", tmp_path / "trace.jsonl")
+
+
+def test_session_trace_exporter_wraps_missing_history_object_as_export_error(
+    tmp_path: Path,
+) -> None:
+    manager, session_dir = _session(tmp_path)
+    snapshot = application.read_snapshot(session_dir)
+    ref = snapshot.view.agents["dev"].head().root.messages[0]
+    (session_dir / "objects" / ref.digest).unlink()
+
+    with pytest.raises(SessionExportReadError, match="Failed to load session journal"):
         _export(manager, session_dir, tmp_path / "trace.jsonl")
 
 
@@ -1927,49 +1918,74 @@ def test_session_trace_exporter_uploads_trace_to_hugging_face_dataset(tmp_path: 
     assert result.upload.path_in_repo == "exports/trace.jsonl"
 
 
-def test_session_atif_reconstructs_archives_not_previous_snapshot(tmp_path: Path) -> None:
-    from tests.unit.fast_agent.history.test_atif_reconstruction import (
-        _checkpoint,
-        _exchange,
-        _message,
-    )
+def test_session_atif_reconstructs_journal_compaction_ancestry(tmp_path: Path) -> None:
+    from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
 
-    session_dir = tmp_path / "session"
-    session_dir.mkdir()
-    current = _checkpoint(session_dir, [_message(0), *_exchange(1), _message(2)])
-    save_json(current + _exchange(3), str(session_dir / "history_agent.json"))
-    # Previous is an overlapping checkpoint, never an additional source.
-    save_json(current, str(session_dir / "history_agent.previous.json"))
-    _write_session_snapshot(
-        session_dir,
-        session_id="session",
-        active_agent="agent",
-        agents={"agent": SessionAgentSnapshot(history_file="history_agent.json")},
+    manager = _build_manager(tmp_path)
+    session = manager.create_session()
+    journal = session.journal
+    _publish_histories(
+        session,
+        dev=[
+            _user("original"),
+            _tool_use("Call first", "call-1", "lookup"),
+            _tool_result("call-1", "output 1"),
+            _assistant("first done"),
+        ],
     )
-    output = tmp_path / "atif.json"
-    exporter = SessionTraceExporter(session_manager=_build_manager(tmp_path))
-    exporter.export(
-        ExportRequest(target=session_dir, agent_name="agent", format="atif", output_path=output)
+    objects = Objects()
+    revised = [
+        _assistant("summary", channels={FAST_AGENT_COMPACTION_CHANNEL: [_text("summary")]}),
+        _user("next"),
+        _tool_use("Call next", "call-2", "lookup"),
+        _tool_result("call-2", "output 2"),
+        _assistant("next done"),
+    ]
+    application.publish(
+        journal,
+        session.load_snapshot(),
+        [
+            Revised(
+                cursor=journal.view.cursor("dev"),
+                revision="compacted",
+                cause="compact",
+                turn=None,
+                root=Root(messages=encode_messages(revised[:1], objects.put)),
+            )
+        ],
+        objects,
     )
-    payload = json.loads(output.read_text())
+    for cause, messages in (("prompt", revised[:2]), ("completed", revised)):
+        objects = Objects()
+        application.publish(
+            journal,
+            session.load_snapshot(),
+            [
+                Revised(
+                    cursor=journal.view.cursor("dev"),
+                    revision=cause,
+                    cause=cause,
+                    turn="next",
+                    root=Root(messages=encode_messages(messages, objects.put)),
+                )
+            ],
+            objects,
+        )
+
+    manager.close()
+    result = _export(manager, session.directory, None, format="atif")
+    assert result.output_path.name == f"{session.session_id}__dev__atif.json"
+    payload = json.loads(result.output_path.read_text(encoding="utf-8"))
     assert [
         call["tool_call_id"]
         for step in _original_steps(payload)
         for call in step.get("tool_calls", [])
-    ] == ["call-1", "call-3"]
+    ] == ["call-1", "call-2"]
     assert [
         result["content"]
         for step in _original_steps(payload)
         for result in step.get("observation", {}).get("results", [])
-    ] == ["output 1\n", "output 3\n"]
-
-    before = output.read_bytes()
-    next(session_dir.glob("compacted_*.json")).unlink()
-    with pytest.raises(SessionExportReadError, match="archive"):
-        exporter.export(
-            ExportRequest(target=session_dir, agent_name="agent", format="atif", output_path=output)
-        )
-    assert output.read_bytes() == before
+    ] == ["output 1", "output 2"]
 
 
 def _original_steps(payload: dict[str, Any]) -> list[dict[str, Any]]:

@@ -213,7 +213,7 @@ async def test_save_session_history_uses_app_store_for_app_scoped_acp_session(
 
     monkeypatch.setattr(
         "fast_agent.hooks.session_history.get_current_context",
-        lambda: SimpleNamespace(config=SimpleNamespace(session_history=True)),
+        fail_get_session_manager,
     )
     monkeypatch.setattr(
         "fast_agent.hooks.session_history.get_session_manager",
@@ -278,6 +278,11 @@ async def test_save_session_history_uses_app_store_for_app_scoped_acp_session(
         )
     )
 
+    assert app_manager.saved_checkpoints == [False, True]
+
+    # A missing ACP binding must not silently write to the app store.
+    agent.context.session_manager = None
+    await save_session_history(ctx)
     assert app_manager.saved_checkpoints == [False, True]
 
 
