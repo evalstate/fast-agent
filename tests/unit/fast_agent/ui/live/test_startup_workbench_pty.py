@@ -486,6 +486,42 @@ def test_uvx_crash_allows_interactive_retry_but_fails_one_shot(
         assert _wait_dead(env.pids()) == []
 
 
+@pytest.mark.parametrize("mode", ["fullscreen", "scrollback"])
+def test_mcp_f5_connects_without_leaving_the_picker(tmp_path: Path, mode: str) -> None:
+    # A headless WorkbenchApp doesn't exercise the CLI's startup controller handoff.
+    env = _PtyEnv(tmp_path, "barrier", "--live-mode", mode)
+    env.servers = []
+    with env:
+        assert env.master is not None
+        env.wait_for("F3 view mode")
+        os.write(env.master, b"/mcp")
+        env.wait_for("/mcp")
+        os.write(env.master, b"\r")
+        env.wait_for("f5 MCP Config")
+        os.write(env.master, b"\x1b[15~")
+        env.wait_for("c connect now")
+        assert not env.events()
+
+        os.write(env.master, b"c")
+        env.wait_event("initialize_blocked")
+        env.wait_for("Connecting to delayed")
+        (env.ctl / "release").touch()
+        env.wait_for("delayed connected")
+        env.wait_for("State: attached")
+        os.write(env.master, b"\x1b")
+        env.wait_for("1/1 connected")
+        os.write(env.master, b"\x1b")
+        env.drain()
+        os.write(env.master, b'***CALL_TOOL delayed__ping {"msg":"from-f5"}')
+        env.wait_for("from-f5")
+        os.write(env.master, b"\r")
+        env.wait_for("PONG:from-f5")
+        assert len(env.pids()) == 1
+        os.write(env.master, b"\x04")
+        assert env.wait_exit() == 0
+        assert _wait_dead(env.pids()) == []
+
+
 def test_configured_server_can_be_detached_attached_and_reconnected(tmp_path: Path) -> None:
     with _PtyEnv(tmp_path, "barrier") as env:
         (env.ctl / "release").touch()

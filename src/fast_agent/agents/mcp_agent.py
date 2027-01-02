@@ -196,6 +196,7 @@ if TYPE_CHECKING:
     from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.definition_tags import PreparedToolTagContext
     from fast_agent.mcp.server_lifecycle import ServerInventory
+    from fast_agent.skills.mcp_registry import McpSkillRegistry
     from fast_agent.tools.execution_environment import (
         EnvironmentTemporaryArtifacts,
         ShellEnvironment,
@@ -260,6 +261,7 @@ class McpAgent(ABC, ToolAgent):
             agent_sampling_target_resolver=self._active_sampling_target,
         )
         self._aggregator.display = self.display
+        self.mcp_config = self._aggregator.mcp_config
         self._aggregator.set_supplemental_attached_servers(managed_mcp.provider_managed_servers)
 
         # Store the original template - resolved instruction set after build()
@@ -3276,6 +3278,12 @@ class McpAgent(ABC, ToolAgent):
     def events_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Events support (cached only)."""
         return self._aggregator.events_capable_servers()
+
+    def runtime_mcp_skill_registries(self) -> list[McpSkillRegistry]:
+        """Cached MCP skills available to this agent after agent and server policy."""
+        if not self._mcp_skills_enabled():
+            return []
+        return self._aggregator.mcp_skills.runtime_skill_registries()
 
     def skills_capable_servers(self) -> frozenset[str]:
         """Return attached server display names that declared MCP Skills support (cached only)."""

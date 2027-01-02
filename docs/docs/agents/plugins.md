@@ -107,7 +107,7 @@ including when you run with `--home <dir>`. If `FAST_AGENT_HOME` is not set,
 `~/.fast-agent/fast-agent.yaml` is used as the global plugin layer when it
 exists.
 
-The global file contributes `plugins` and [on-demand MCP servers](../mcp/client-servers.md#global-shortcuts-for-connect).
+The global file contributes `plugins` and [MCP shortcuts](../mcp/client-servers.md#global-shortcuts-for-connect).
 Other settings come from the active config. Global plugins are loaded from the global
 `plugins/` directory, while project plugins are loaded from the active
 environment's `plugins/` directory. This allows a central set of slash commands

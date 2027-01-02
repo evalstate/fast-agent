@@ -24,7 +24,10 @@ def _run(path: Path, *, write: bool = False):
     return CliRunner().invoke(config_command.app, arguments)
 
 
-def test_show_mcp_source_and_effective_views_are_redacted(tmp_path: Path) -> None:
+def test_show_mcp_source_and_effective_views_are_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOCS_KEY", "custom-header-secret")
     path = _write(
         tmp_path,
         """
@@ -35,6 +38,8 @@ mcp:
     docs:
       target: https://example.com/mcp
       access_token: secret
+      headers:
+        X-Service: "${DOCS_KEY}"
 """.lstrip(),
     )
 
@@ -48,6 +53,9 @@ mcp:
     assert "target: https://example.com/mcp" in source.output
     assert "protocol_mode: modern" in source.output
     assert "access_token: '[REDACTED]'" in source.output
+    for result in (source, effective):
+        assert "X-Service: '[REDACTED]'" in result.output
+        assert "custom-header-secret" not in result.output
     assert "transport:" not in source.output
     assert effective.exit_code == 0, effective.output
     assert "protocol_mode: modern" in effective.output

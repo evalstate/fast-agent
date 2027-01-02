@@ -74,6 +74,7 @@ from fast_agent.ui.live.model import (
     LivePhase,
     QueuedInputMessage,
     SessionActivityStore,
+    SheetKind,
 )
 from fast_agent.ui.live.plugin_keymap import (
     DEFAULT_CHORD_TIMEOUT_S,
@@ -145,6 +146,7 @@ if TYPE_CHECKING:
 
     from fast_agent.config import Settings
     from fast_agent.ui.live.draft_tokens import DraftAliasSnapshot
+    from fast_agent.ui.live.harness_sheet import HarnessSheet
     from fast_agent.ui.model_picker_common import ProviderActivation
 
     type _CycleCallback = Callable[[], str | None]
@@ -274,6 +276,7 @@ class StreamSession(ScrollbackTerminal):
         prompt_mark_fn: Callable[[str], None] | None = None,
         prompt_provider: Any = None,
         tool_sheet_builder: Callable[[str, int], Awaitable[Any]] | None = None,
+        harness_sheet_builder: Callable[[Callable[[], bool]], HarnessSheet] | None = None,
         on_agent_changed: Callable[[str], None] | None = None,
         cols: int | None = None,
         rows: int | None = None,
@@ -338,6 +341,7 @@ class StreamSession(ScrollbackTerminal):
         self._prompt_mark_fn = prompt_mark_fn
         self._prompt_provider = prompt_provider
         self._tool_sheet_builder = tool_sheet_builder
+        self._harness_sheet_builder = harness_sheet_builder
         self._on_agent_changed = on_agent_changed
         self._tool_staging_in_flight: bool = False
 
@@ -412,7 +416,7 @@ class StreamSession(ScrollbackTerminal):
         self._last_ctrl_c_at: float = 0.0
         self._last_composer_input_at: float = 0.0
         self._suppress_trailing_enter_until: float = 0.0
-        self._sheet_stack: list[tuple[SheetHost[Any], Literal["user", "blocking"]]] = []
+        self._sheet_stack: list[tuple[SheetHost[Any], SheetKind]] = []
 
         self._completion_menu_rows: int = 0
         self._stdout_capture: TerminalOutputProxy | None = None
@@ -1238,12 +1242,12 @@ class StreamSession(ScrollbackTerminal):
         sheet: InteractiveSheet[Any],
         *,
         on_receipt: Callable[[str], None] | None = None,
-        kind: Literal["user", "blocking"] = "user",
+        kind: SheetKind = "user",
     ) -> Any:
         """Display any ``InteractiveSheet`` in the mutable tail and await its result.
 
-        ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
-        of any open user picker so the picker resumes intact when the blocking sheet closes.
+        User pickers replace one another. Nested pickers preserve the parent until
+        they close. Blocking prompts always take priority over both.
         """
 
         def _default_receipt(msg: str) -> None:
@@ -1270,10 +1274,10 @@ class StreamSession(ScrollbackTerminal):
             arm_delay_s=arm_delay_s,
         )
         try:
-            if kind == "user":
-                remaining: list[tuple[SheetHost[Any], Literal["user", "blocking"]]] = []
+            if kind != "blocking":
+                remaining: list[tuple[SheetHost[Any], SheetKind]] = []
                 for existing_host, existing_kind in self._sheet_stack:
-                    if existing_kind == "user":
+                    if kind == "user" and existing_kind != "blocking":
                         existing_host.finish(None)
                     else:
                         remaining.append((existing_host, existing_kind))
@@ -1810,6 +1814,16 @@ class StreamSession(ScrollbackTerminal):
                     self._redraw()
 
         asyncio.create_task(_pick())
+
+    def _handle_open_harness(self) -> None:
+        if self._active_sheet is not None:
+            return
+        if self._harness_sheet_builder is None:
+            self.set_toast("harness unavailable")
+            return
+        self._help_open = False
+        sheet = self._harness_sheet_builder(lambda: self.is_turn_active)
+        asyncio.create_task(self.run_sheet(sheet))
 
     def _handle_open_queue_sheet(self) -> None:
         if self._active_sheet is not None:
@@ -2426,8 +2440,12 @@ class StreamSession(ScrollbackTerminal):
             await self._handle_clipboard_image_paste()
             return True
 
+        if name == "f5":
+            self._handle_open_harness()
+            return True
+
         cycle_map: dict[str, Callable[[], str | None] | None] = {
-            "f5": self._on_cycle_agent_mode,
+            "ctrl_g": self._on_cycle_agent_mode,
             "f6": self._on_cycle_reasoning,
             "f7": self._on_cycle_verbosity,
             "f8": self._on_cycle_web_search,
@@ -2684,8 +2702,8 @@ class StreamSession(ScrollbackTerminal):
             self.set_toast(view_mode_toast(level))
         elif action_name == "toggle_inspector":
             self._handle_toggle_inspector()
-        elif action_name == "cycle_agent":
-            self._invoke_cycle_shortcut(self._on_cycle_agent_mode)
+        elif action_name == "open_harness":
+            self._handle_open_harness()
         elif action_name == "cycle_reasoning":
             self._invoke_cycle_shortcut(self._on_cycle_reasoning)
         elif action_name == "toggle_persistent":

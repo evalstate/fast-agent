@@ -108,9 +108,11 @@ class SheetFrame:
     link_line: Text | None = None  # Terminal hyperlink; unlike a preview, keep on compact screens.
     preview_selectable: bool = True
     query_caret: int | None = None
-    prompt: str = ""  # Pinned above scrolling fields, independent of the focused-field preview.
+    # Pinned above scrolling fields, independent of the focused-field preview.
+    prompt: str | Text = ""
     prompt_page: int = 0
     fit_rows: bool = False  # Fit the list to its contents without narrowing the footer.
+    min_list_rows: int = 0  # Reserve list space above a stacked detail pane when possible.
 
 
 __all__ = [

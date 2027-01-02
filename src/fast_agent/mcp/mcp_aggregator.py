@@ -136,6 +136,7 @@ from fast_agent.mcp.mcp_connection_manager import (
 )
 from fast_agent.mcp.oauth_client import suppress_interactive_oauth
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.mcp.server_config import McpConfig
 from fast_agent.mcp.server_declaration import DEFAULT_ZERO_TTL_POLICY
 from fast_agent.mcp.server_lifecycle import (
     ServerInventory,
@@ -630,6 +631,7 @@ class MCPAggregator(ContextDependent):
         )
 
         self._servers = ServerLifecycle(server_names)
+        self.mcp_config = McpConfig(self)
         # A shared startup definition remains selectable only while the registry
         # owns that exact registration. Never pin credentials or follow a reused key.
         self._shared_startup: WeakValueDictionary[str, MCPServerSettings] = WeakValueDictionary()
@@ -737,9 +739,12 @@ class MCPAggregator(ContextDependent):
             raise RuntimeError("MCPAggregator requires a context")
         return self.context
 
-    def _require_server_registry(self) -> ServerRegistryProtocol:
-        context = self._require_context()
-        server_registry = context.server_registry
+    def _require_server_registry(self, key: str | None = None) -> ServerRegistryProtocol:
+        server_registry = (
+            self.mcp_config.registry_for(key)
+            if key is not None
+            else self._require_context().server_registry
+        )
         if server_registry is None:
             raise RuntimeError("Context is missing server registry for MCP connections")
         return cast("ServerRegistryProtocol", server_registry)
@@ -912,9 +917,8 @@ class MCPAggregator(ContextDependent):
         config = self._servers.config(server_name)
         if config is not None:
             return config
-        if self.context is not None and self.context.server_registry is not None:
-            return self.context.server_registry.get_server_config(server_name)
-        return None
+        registry = self.mcp_config.registry_for(server_name)
+        return registry.registry.get(server_name) if registry is not None else None
 
     def _attachment_client_kwargs(self, server_name: str) -> dict[str, Any]:
         config = self._servers.config(server_name)
@@ -1137,11 +1141,11 @@ class MCPAggregator(ContextDependent):
     async def _release_owned_runtime_definitions(
         self, *, disconnect: bool, preserve_configured: bool = False
     ) -> None:
-        registry = self.context.server_registry if self.context else None
-        if registry is None:
-            return
         keep = set(self._servers.configured_keys) if preserve_configured else set()
         for key in self._servers.keys():
+            registry = self.mcp_config.registry_for(key)
+            if registry is None:
+                continue
             owned = self._attachment_owner in registry.get_attachment_owners(key)
             if owned:
                 self._release_attachment(registry, key)
@@ -1567,6 +1571,10 @@ class MCPAggregator(ContextDependent):
         async with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("MCP aggregator is closed")
+            if self.mcp_config.is_hidden(server_name):
+                raise ValueError(
+                    "Server hidden for this agent. Restore it in F5 → MCP Config first."
+                )
             # An explicit definition or exact registry key always beats a display alias.
             if server_config is None and self._server_config(server_name) is None:
                 server_name = self._resolve_server_key(server_name)
@@ -1594,7 +1602,7 @@ class MCPAggregator(ContextDependent):
         tolerate_failure: bool = False,
     ) -> MCPAttachResult | None:
         attach_options = options or MCPAttachOptions()
-        server_registry = self._require_server_registry()
+        server_registry = self._require_server_registry(server_name)
 
         resolved_config = self._resolve_attach_server_config(
             server_name, server_config, server_registry
@@ -1882,7 +1890,7 @@ class MCPAggregator(ContextDependent):
     ) -> None:
         async with self._tool_map_lock:
             async with self._prompt_cache_lock:
-                registry = self._require_server_registry()
+                registry = self._require_server_registry(server_name)
                 # A new inline definition stays private until discovery succeeds.
                 if runtime_config is not None:
                     self._claim_runtime_definition(registry, server_name, runtime_config)
@@ -2064,10 +2072,11 @@ class MCPAggregator(ContextDependent):
                 prompts_removed=[],
             )
 
-        registry = self._require_server_registry()
+        registry = self._require_server_registry(server_name)
         runtime = registry.get_server_origin(server_name) == "runtime"
         if runtime and server_name in self._servers.configured_keys:
             self._shared_startup[server_name] = registry.registry[server_name]
+        self.mcp_config.record_disconnect(server_name)
         self._servers.detach(server_name, forget=runtime)
         if phase is ServerPhase.ATTACHED:
             self._clear_server_indexes(server_name)
@@ -2098,12 +2107,22 @@ class MCPAggregator(ContextDependent):
     def provider_server_keys(self) -> tuple[str, ...]:
         return self._servers.keys(ServerPhase.PROVIDER)
 
+    def check_server_edit(self) -> None:
+        if self._closed or self._lifecycle_lock.locked():
+            raise ValueError("MCP connections are changing. Reopen the harness and try again.")
+
+    def prepare_server_edit(self, key: str) -> None:
+        """Synchronously leave the startup selection before staging a detached definition."""
+        self.check_server_edit()
+        self._servers.deselect(key)
+
     def is_unselected_runtime_server(self, key: str) -> bool:
         """An ad-hoc definition in the shared registry isn't global configuration."""
         registry = self.context.server_registry if self.context else None
         return (
             registry is not None
             and registry.get_server_origin(key) == "runtime"
+            and key not in self.mcp_config.session_keys()
             and self._servers.phase(key) is ServerPhase.DETACHED
             and self._shared_startup.get(key) is not registry.registry[key]
         )
@@ -2111,9 +2130,14 @@ class MCPAggregator(ContextDependent):
     def mcp_server_inventory(self) -> ServerInventory:
         registry = self.context.server_registry if self.context else None
         keys = registry.registry if registry is not None else ()
+        visible = (
+            key
+            for key in keys
+            if not self.is_unselected_runtime_server(key) and not self.mcp_config.is_hidden(key)
+        )
         return self._servers.inventory(
             self.server_display_name,
-            available=(key for key in keys if not self.is_unselected_runtime_server(key)),
+            available=(*visible, *self.mcp_config.session_keys()),
         )
 
     def list_attached_servers(self) -> list[str]:
@@ -4147,9 +4171,7 @@ class MCPAggregator(ContextDependent):
     ) -> bool:
         """Return True if the server's current config declares this (name, arguments) event."""
         resolved = self._resolve_server_key(server_name)
-        config = self._servers.config(resolved)
-        if config is None and self.context and self.context.server_registry is not None:
-            config = self.context.server_registry.get_server_config(resolved)
+        config = self._server_config(resolved)
         if config is None or not config.events:
             return False
         target_args = dict(arguments or {})
@@ -4221,12 +4243,7 @@ class MCPAggregator(ContextDependent):
         from urllib.parse import urlsplit
 
         canonical = self._resolve_server_key(server_name)
-        cfg = self._servers.config(canonical)
-        if cfg is None:
-            registry = self.context.server_registry if self.context is not None else None
-            if registry is None:
-                return None
-            cfg = registry.registry.get(canonical)
+        cfg = self._server_config(canonical)
         if cfg is None:
             return None
         payload: dict[str, Any]
@@ -4397,7 +4414,7 @@ class MCPAggregator(ContextDependent):
         cached = self._capabilities_cache.get(server_name)
         if cached is not None:
             return cached
-        registry = self.context.server_registry if self.context else None
+        registry = self.mcp_config.registry_for(server_name)
         if registry is not None:
             reg_caps = registry.get_server_capabilities(server_name)
             if reg_caps is not None:

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, TypeAlias, cast
 
 from rich.text import Text
@@ -16,6 +17,7 @@ from fast_agent.mcp.connect_targets import (
     McpConnectMode,
     ParsedMcpConnectRequest,
     build_server_config_from_target,
+    connect_env_name,
     redact_mcp_url,
     render_normalized_target,
     resolve_connect_auth_token,
@@ -29,6 +31,8 @@ from fast_agent.mcp.failures import (
 )
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult
 from fast_agent.mcp.runtime import McpInventoryUnavailable
+from fast_agent.mcp.server_config import McpConfig
+from fast_agent.mcp.server_entry import McpEnvBinding
 from fast_agent.mcp.server_lifecycle import ServerPhase
 from fast_agent.mcp.stdio_startup import STDIO_STARTUP_TIMEOUT_SECONDS
 from fast_agent.mcp.tasks_extension import server_supports_tasks
@@ -42,9 +46,11 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from fast_agent.commands.context import CommandContext
+    from fast_agent.commands.mcp_command_intents import McpConfigQuery
     from fast_agent.config import MCPServerSettings
     from fast_agent.mcp.oauth_client import OAuthEvent
     from fast_agent.mcp.runtime import McpRuntime
+    from fast_agent.mcp.server_config import McpServerConfig
     from fast_agent.mcp.server_lifecycle import ServerInventory
     from fast_agent.tools.tool_surface import ToolSurface
 
@@ -109,12 +115,25 @@ def _describe_server_config_source(
     return None
 
 
+def _agent_config(ctx: CommandContext, agent_name: str) -> McpConfig | None:
+    try:
+        agent = ctx.agent_provider._agent(agent_name)
+    except LookupError:
+        return None
+    config = getattr(agent, "mcp_config", None)
+    return config if isinstance(config, McpConfig) else None
+
+
 def _resolve_configured_source_from_context(
     ctx: "CommandContext",
     server_name: str,
 ) -> str | None:
     """Resolve configured server description from runtime settings."""
 
+    config = _agent_config(ctx, ctx.current_agent_name)
+    if config and server_name in config.session_keys():
+        # The original settings may describe an entirely different connection.
+        return None
     try:
         settings = ctx.resolve_settings()
     except Exception:
@@ -135,7 +154,7 @@ def _configured_connect_server(
     parsed: ParsedMcpConnectRequest,
     *,
     enabled: bool,
-) -> tuple[str, "MCPServerSettings"] | None:
+) -> tuple[str, _McpConnectRuntimeMode] | None:
     target = parsed.target
     candidate = parsed.configured_name_candidate
     if not enabled or (
@@ -154,10 +173,13 @@ def _configured_connect_server(
     server_name = candidate or target.command
     if server_name is None:
         return None
+    config = _agent_config(ctx, ctx.current_agent_name)
+    if config and (transport := config.configured_transport(server_name)):
+        return server_name, "stdio" if transport == "stdio" else "url"
     mcp_settings = ctx.resolve_settings().mcp
     if mcp_settings is None or (server_config := mcp_settings.servers.get(server_name)) is None:
         return None
-    return server_name, server_config
+    return server_name, "url" if server_config.url is not None else "stdio"
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +384,29 @@ def _agent_has_tool_cache_tags(ctx: CommandContext | None, agent_name: str) -> b
     with suppress(Exception):
         return any(state.tool_tags for state in get_states())
     return False
+
+
+async def handle_mcp_config(
+    ctx: CommandContext, *, agent_name: str, argument: McpConfigQuery
+) -> CommandOutcome:
+    outcome = CommandOutcome()
+    config = _agent_config(ctx, agent_name)
+    if config is None:
+        outcome.add_message("MCP configuration is unavailable for this agent.", channel="error")
+        return outcome
+    try:
+        if argument.description is None:
+            server = config.get(argument.server_name)
+        else:
+            server = config.set_description(argument.server_name, argument.description)
+    except ValueError as exc:
+        outcome.add_message(str(exc), channel="error")
+        return outcome
+
+    payload = json.dumps(asdict(server), ensure_ascii=False, indent=2)
+    outcome.direct_response = payload
+    outcome.add_message(payload, verbatim=True, right_info="mcp config", agent_name=agent_name)
+    return outcome
 
 
 async def handle_mcp_list(
@@ -588,9 +633,8 @@ def _build_connect_plan(
         server_name, config = _connect_server_config(ctx=ctx, parsed=parsed)
         mode = parsed.target.mode
     else:
-        server_name, configured_config = configured_server
+        server_name, mode = configured_server
         config = None
-        mode = "url" if configured_config.url is not None else "stdio"
 
     startup_timeout_seconds = parsed.options.timeout_seconds
     if startup_timeout_seconds is None:
@@ -691,6 +735,11 @@ async def handle_mcp_connect(
             parsed=parsed,
             resolve_configured_name=resolve_configured_name,
         )
+        if plan.config and plan.config.url and request.options.auth_token:
+            if variable := connect_env_name(request.options.auth_token, allow_bearer=True):
+                plan.config._env_binding = McpEnvBinding(
+                    "headers", "Authorization", variable, bearer=True
+                )
     except ValueError as exc:
         failure = classify_mcp_failure(
             exc,
@@ -720,6 +769,39 @@ async def handle_mcp_connect(
         surface=surface,
         on_progress=on_progress,
         on_oauth_event=on_oauth_event,
+    )
+
+
+async def handle_mcp_connect_selected(
+    ctx: CommandContext,
+    *,
+    manager: McpRuntime,
+    agent_name: str,
+    server: McpServerConfig,
+) -> CommandOutcome:
+    """Connect the exact row, never parsing a missing or renamed key as a shell command."""
+    config = _agent_config(ctx, agent_name)
+    if not config or not server.target_editable or server not in config.servers():
+        raise ValueError("Server changed. Choose a server again.")
+    mode = "stdio" if server.transport == "stdio" else "url"
+    plan = _McpConnectPlan(
+        mode=mode,
+        server_name=server.key,
+        configured=True,
+        config=None,
+        attach_options=MCPAttachOptions(
+            startup_timeout_seconds=_default_connect_timeout_seconds(mode=mode, trigger_oauth=None)
+        ),
+    )
+    return await _execute_connect_plan(
+        ctx,
+        manager=manager,
+        agent_name=agent_name,
+        plan=plan,
+        parsed=None,
+        surface="terminal_connect",
+        on_progress=None,
+        on_oauth_event=None,
     )
 
 

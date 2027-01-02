@@ -59,6 +59,7 @@ from fast_agent.ui.command_payloads import (
     LoadPromptCommand,
     McpAttachCommand,
     McpCacheCommand,
+    McpConfigCommand,
     McpDisconnectCommand,
     McpListCommand,
     McpReconnectCommand,
@@ -169,6 +170,9 @@ OUTCOME_ROUTES: tuple[CommandOutcomeRoute, ...] = (
     CommandOutcomeRoute(CheckCommand, "display", "argument", display_handlers.handle_check),
     CommandOutcomeRoute(CommandsCommand, "display", "argument", display_handlers.handle_commands),
     CommandOutcomeRoute(McpCacheCommand, "mcp", "argument", tools_handlers.handle_mcp_cache),
+    CommandOutcomeRoute(
+        McpConfigCommand, "mcp", "argument", mcp_runtime_handlers.handle_mcp_config
+    ),
     CommandOutcomeRoute(McpListCommand, "mcp", "mcp_list", mcp_runtime_handlers.handle_mcp_list),
     CommandOutcomeRoute(
         McpAttachCommand, "mcp", "mcp_server", mcp_runtime_handlers.handle_mcp_attach

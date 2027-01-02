@@ -43,6 +43,7 @@ from fast_agent.ui.live.model import (
     LivePhase,
     QueuedInputMessage,
     SessionActivityStore,
+    SheetKind,
 )
 from fast_agent.ui.live.plugin_keymap import PluginKeymap, build_plugin_keymap
 from fast_agent.ui.live.reducer import _resolve_provider_agent
@@ -53,6 +54,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from fast_agent.mcp.oauth_prompt import OAuthCallbackPromptRequest
+    from fast_agent.mcp.server_config import McpServerConfig
+    from fast_agent.ui.live.harness_sheet import HarnessSheet
     from fast_agent.ui.live.reducer import ActivityReducer
     from fast_agent.ui.live.styles import DisclosureLevel
 
@@ -99,7 +102,7 @@ class LiveFrontendView(Protocol):
         sheet: Any,
         *,
         on_receipt: Callable[[str], None] | None = None,
-        kind: Literal["user", "blocking"] = "user",
+        kind: SheetKind = "user",
     ) -> Any: ...
     def copy_text(self, text: str) -> bool: ...
     async def edit_text_externally(
@@ -288,19 +291,6 @@ def build_live_shortcut_callbacks(
         return f"service tier: {next_tier or 'standard'}"
 
     def on_cycle_agent_mode() -> str | None:
-        from fast_agent.core.agent_capabilities import cycle_agent_capability_mode
-        from fast_agent.core.exceptions import AgentConfigError
-
-        agent, _ = _resolve_active_agent_and_llm(prompt_provider, get_agent_name())
-        if agent is not None:
-            try:
-                mode = cycle_agent_capability_mode(agent)
-                _sync()
-                return f"mode: {getattr(mode, 'value', mode)}"
-            except AgentConfigError:
-                pass
-            except Exception:
-                pass
         agents = list(available_agents or reducer.store.world.available_agents)
         if len(agents) > 1 and set_agent_name is not None:
             cur = get_agent_name()
@@ -628,7 +618,7 @@ class LiveSessionController:
         return Path.cwd()
 
     def set_available_agents(self, agents: Sequence[str]) -> None:
-        self.available_agents = list(agents)
+        self.available_agents[:] = agents  # Keep the shortcut callbacks on the live roster.
         self.reducer.set_available_agents(self.available_agents)
         if self.active_view is not None:
             self.active_view.set_agents(
@@ -668,6 +658,105 @@ class LiveSessionController:
 
     def pop_next_queued_input(self, *, notify: bool = True) -> Any:
         return self.reducer.pop_next_queued_input(notify=notify)
+
+    def build_harness_sheet(
+        self,
+        command_io: LiveCommandIO,
+        is_turn_active: Callable[[], bool],
+        *,
+        from_mcp: bool = False,
+    ) -> HarnessSheet:
+        from fast_agent.ui.live.command_io import build_live_skill_capability_sheet
+        from fast_agent.ui.live.harness_sheet import HarnessSheet
+        from fast_agent.ui.live.skill_sheet import SkillSheetResult
+
+        view = self.active_view
+        name = self.current_agent
+        agent = _resolve_provider_agent(self.prompt_provider, name)
+
+        def is_current() -> bool:
+            return (
+                view is self.active_view
+                and name == self.current_agent
+                and _resolve_provider_agent(self.prompt_provider, name) is agent
+            )
+
+        async def open_skills() -> bool:
+            """Open the /skills picker without submitting the draft. Staging exits both sheets."""
+            if view is None or not is_current():
+                return False
+            sheet = await build_live_skill_capability_sheet(
+                command_io.command_context(self.prompt_provider, name, self.session_manager),
+                prompt_provider=self.prompt_provider,
+                agent_name=name,
+                reducer=self.reducer,
+                is_turn_active=lambda: is_turn_active() or not is_current(),
+                in_subview=True,
+            )
+            if not is_current():
+                return False
+            result = await view.run_sheet(sheet, kind="nested")
+            if (
+                not isinstance(result, SkillSheetResult)
+                or not result.buffer_prefill
+                or not is_current()
+            ):
+                return False
+            prefix = result.buffer_prefill
+            view.set_buffer_with_caret(prefix + view.get_buffer(), len(prefix) + view.get_caret())
+            return True
+
+        async def connect(server: McpServerConfig) -> str:
+            from fast_agent.commands.handlers.mcp_runtime import handle_mcp_connect_selected
+            from fast_agent.mcp.failures import MCPFailure
+
+            # /mcp already owns the foreground lease; standalone F5 must acquire it.
+            scope = nullcontext() if from_mcp else self.idle_cache_warming.foreground()
+            async with scope:
+                if not is_current():
+                    raise ValueError("Agent changed. Reopen the harness.")
+                if is_turn_active():
+                    raise ValueError("Wait for the active turn to finish.")
+                outcome = await handle_mcp_connect_selected(
+                    command_io.command_context(self.prompt_provider, name, self.session_manager),
+                    manager=self.prompt_provider.mcp_runtime,
+                    agent_name=name,
+                    server=server,
+                )
+                for message in outcome.messages:
+                    if isinstance(failure := message.metadata.get("mcp_failure"), MCPFailure):
+                        # The full diagnostic can include a private command line or URL.
+                        raise ValueError(f"{failure.summary} {failure.remediation or ''}".strip())
+                    await command_io.emit(message)
+                return outcome.messages[0].plain_text()
+
+        sheet = HarnessSheet(
+            name,
+            agent,
+            is_turn_active=is_turn_active,
+            is_current=is_current,
+            on_change=self.sync_world,
+            open_skills=open_skills,
+            connect=connect if getattr(self.prompt_provider, "mcp_runtime", None) else None,
+        )
+        if self.store.inspector_open and self.store.inspector_tab == "mcp":
+            sheet.focus_mcp()
+        return sheet
+
+    async def open_mcp_config(
+        self,
+        command_io: LiveCommandIO,
+        is_turn_active: Callable[[], bool],
+        server_key: str | None,
+    ) -> str | None:
+        """Keep the calling /mcp inspector and composer intact under the harness."""
+        view = self.active_view
+        if view is None:
+            return None
+        sheet = self.build_harness_sheet(command_io, is_turn_active, from_mcp=True)
+        sheet.focus_mcp(server_key, in_subview=True)
+        await view.run_sheet(sheet, kind="nested")
+        return sheet.selected_mcp_key
 
     def build_shortcut_callbacks(
         self,

@@ -1,7 +1,7 @@
 """MCP server, client, authentication, event, and diagnostics configuration models."""
 
 import warnings
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from mcp_types import Implementation
 from pydantic import (
@@ -31,6 +31,9 @@ from fast_agent.utils.text import strip_str_to_none
 from fast_agent.utils.transports import McpClientTransport
 
 from ._validation import _has_nonblank, _parse_duration_seconds, _reject_bool_integer_field
+
+if TYPE_CHECKING:
+    from fast_agent.mcp.server_entry import McpEnvBinding
 
 
 class MCPServerAuthSettings(BaseModel):
@@ -250,6 +253,8 @@ class MCPServerSettings(BaseModel):
     """
 
     _from_global_home: bool = PrivateAttr(default=False)
+    # Only retain references explicitly entered via /connect or F5, never reverse-map secrets.
+    _env_binding: "McpEnvBinding | None" = PrivateAttr(default=None)
 
     name: str | None = None
     """The name of the server."""
@@ -336,7 +341,10 @@ class MCPServerSettings(BaseModel):
     """Working directory for the executed server command."""
 
     load_on_start: bool = True
-    """Whether to connect to this server automatically when the agent starts."""
+    """Whether to connect to this server at startup when selected by an agent."""
+
+    auto_connect: bool = False
+    """Select this client server for the top-level interactive CLI agent at startup."""
 
     include_instructions: bool = True
     """Whether to include this server's instructions in the system prompt (default: True)."""

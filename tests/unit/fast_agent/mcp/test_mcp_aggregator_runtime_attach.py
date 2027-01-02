@@ -30,6 +30,7 @@ from fast_agent.mcp.mcp_aggregator import (
     _AttachmentDiscovery,
 )
 from fast_agent.mcp.oauth_client import OAuthCallbackTimeoutError
+from fast_agent.mcp.server_entry import McpServerDraft
 from fast_agent.mcp.server_lifecycle import ServerPhase
 from fast_agent.mcp.skills_extension import ListSkillsResult, SkillEntry, SkillResource
 from fast_agent.mcp.stdio_startup import observe_stdio_startups
@@ -63,6 +64,39 @@ class _RecordingAggregator(MCPAggregator):
         if server_name in self.errors:
             raise self.errors[server_name]
         return ListToolsResult(tools=[Tool(name="ping", input_schema={})])
+
+
+@pytest.mark.asyncio
+async def test_session_package_edits_survive_failed_attachment_and_disconnect() -> None:
+    settings = Settings()
+    settings._fast_agent_no_home = True
+    registry = ServerRegistry(settings)
+    context = Context(config=settings, server_registry=registry)
+    async with _RecordingAggregator(
+        server_names=[], context=context, connection_persistence=False
+    ) as agent:
+        config = agent.mcp_config
+        first = config.save(McpServerDraft("pkg", "npx", "-y @example/docs --path 'a b'"))
+        assert not agent.attach_calls
+        agent.errors["pkg"] = ConnectionError("offline")
+        with pytest.raises(ConnectionError, match="offline"):
+            await agent.attach_server(server_name="pkg")
+        assert config.get("pkg") == first
+        del agent.errors["pkg"]
+        await agent.attach_server(server_name="pkg")
+        attached = agent.attached_server_configs()["pkg"]
+        assert attached.command == "npx"
+        assert attached.args == ["-y", "@example/docs", "--path", "a b"]
+        await agent.detach_server("pkg")
+
+        updated = config.save(McpServerDraft("pkg", "uvx", "docs@1.0"), replacing=config.get("pkg"))
+        await agent.attach_server(server_name="pkg")
+        current = agent.attached_server_configs()["pkg"]
+        assert current.command == "uvx" and current.args == ["docs@1.0"]
+        await agent.detach_server("pkg")
+        config.remove(updated)
+        assert agent.list_configured_detached_servers() == []
+        assert not registry.registry
 
 
 @pytest.mark.asyncio

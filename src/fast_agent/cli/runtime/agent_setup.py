@@ -7,6 +7,7 @@ import os
 import time
 import uuid
 from contextlib import AsyncExitStack, suppress
+from copy import copy
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
@@ -1361,6 +1362,23 @@ async def _add_cli_servers(fast: Any, request: AgentRunRequest) -> None:
         )
 
 
+def _with_auto_connect_servers(request: AgentRunRequest, settings: Settings) -> AgentRunRequest:
+    """Extend the CLI selection for this run, not the reusable request or resume command."""
+    if settings.mcp is None:
+        return request
+    names = [
+        name
+        for name, server in settings.mcp.servers.items()
+        if server.management == "client" and server.auto_connect and server.load_on_start
+    ]
+    if not names:
+        return request
+
+    selected = copy(request)
+    selected.server_list = list(dict.fromkeys((request.server_list or []) + names))
+    return selected
+
+
 def _cli_startup_owner(request: AgentRunRequest) -> str:
     return "cli-startup" if request.mode == "interactive" else "cli-startup-serve"
 
@@ -1795,12 +1813,13 @@ def _classify_cli_mcp_failure(
     )
 
 
-async def _apply_herdr_template_role(request: AgentRunRequest) -> None:
+async def _apply_herdr_template_role(request: AgentRunRequest) -> bool:
+    """Apply worker restrictions and report whether this is a top-level terminal."""
     # Templates own their command line; hc records the worker role on the terminal.
     from fast_agent.integrations.hc_children import hc_environment, read_hc_self_info
 
     if hc_environment() is None:
-        return
+        return True
     info = await asyncio.to_thread(read_hc_self_info)
     if info is None:
         info = await asyncio.to_thread(read_hc_self_info)
@@ -1811,9 +1830,10 @@ async def _apply_herdr_template_role(request: AgentRunRequest) -> None:
     elif info.delegated_worker:
         request.herdr_worker_parent = info.parent
     else:
-        return
+        return info.parent is None
     request.subagents = False
     request.subagent_model = None
+    return False
 
 
 async def run_agent_request(request: AgentRunRequest) -> None:
@@ -1839,8 +1859,9 @@ async def run_agent_request(request: AgentRunRequest) -> None:
             )
             raise SystemExit(1)
 
+    top_level_repl = False
     if request.mode == "interactive" and request.is_repl and not request.herdr_worker_parent:
-        await _apply_herdr_template_role(request)
+        top_level_repl = await _apply_herdr_template_role(request)
 
     if request.mode == "interactive" and request.is_repl and not request.no_home:
         configure_program_resume(lambda session_id: build_cli_resume_command(request, session_id))
@@ -1895,9 +1916,13 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     try:
         await _add_cli_servers(fast, request)
         registering_startup_servers = False
+        # Multi-model fanout would attach the selection to every branch.
+        startup_request = request
+        if top_level_repl and not request.isolated and not (request.model and "," in request.model):
+            startup_request = _with_auto_connect_servers(request, fast._settings)
         await _run_initialized_agent_request(
             fast,
-            request,
+            startup_request,
             instruction=instruction,
             serve_permissions_enabled=serve_permissions_enabled,
         )

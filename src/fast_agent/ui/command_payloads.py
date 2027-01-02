@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from typing import Literal, TypeGuard
 
-from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+from fast_agent.commands.mcp_command_intents import McpConfigQuery, ToolsCacheQuery
 from fast_agent.mcp.connect_targets import (
     McpConnectMode,
     ParsedMcpConnectRequest,
@@ -99,6 +99,12 @@ class CommandsCommand(CommandBase):
 @dataclass(frozen=True, slots=True)
 class McpListCommand(CommandBase):
     kind: Literal["mcp_list"] = "mcp_list"
+
+
+@dataclass(frozen=True, slots=True)
+class McpConfigCommand(CommandBase):
+    argument: McpConfigQuery
+    kind: Literal["mcp_config"] = "mcp_config"
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,6 +544,7 @@ CommandPayload = (
     | CommandsCommand
     | McpListCommand
     | McpCacheCommand
+    | McpConfigCommand
     | McpAttachCommand
     | McpConnectCommand
     | McpDisconnectCommand

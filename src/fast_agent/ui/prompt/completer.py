@@ -58,6 +58,7 @@ from fast_agent.mcp.connect_targets import (
     redact_mcp_url,
 )
 from fast_agent.mcp.provider_management import provider_managed_base_url
+from fast_agent.mcp.server_config import McpConfig, display_auth_mode
 from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.ptc.mentions import TOOL_MENTION_SERVER, resolve_tool_mention_surface
 from fast_agent.tools.tool_surface import ToolExposure, resolve_tool_surface
@@ -97,7 +98,7 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 CompletionResultT = TypeVar("CompletionResultT")
-McpConnectCompletionContext = Literal["target", "flag", "flag_value", "new_token"]
+McpConnectCompletionContext = Literal["target", "flag", "flag_value", "new_token", "passthrough"]
 JSON_FILE_SUFFIXES = frozenset({".json"})
 HISTORY_FILE_SUFFIXES = frozenset({".json", ".md"})
 AGENT_CARD_FILE_SUFFIXES = frozenset({".md", ".markdown", ".yaml", ".yml"})
@@ -112,6 +113,9 @@ class McpConnectCompletionState:
     context: McpConnectCompletionContext
     target_count: int
     partial: str
+    first_target: str
+    flags: frozenset[str]
+    value_flag: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,7 +276,9 @@ class CompletionEngine:
         self.session_manager = session_manager
         # Map commands to their descriptions for better completion hints
         self.commands = {
-            "mcp": ("Manage MCP runtime servers (/mcp cache|connect|attach|disconnect|reconnect)"),
+            "mcp": (
+                "Manage MCP runtime servers (/mcp cache|config|connect|attach|disconnect|reconnect)"
+            ),
             "connect": "Alias for /mcp connect with target auto-detection",
             "history": (
                 "Show conversation history overview "
@@ -1311,7 +1317,21 @@ class CompletionEngine:
         except Exception:
             return _ConfiguredMcpServers(configured, attached, server_targets)
 
-        self._add_registry_mcp_servers(registry_data, configured, server_targets)
+        config = getattr(agent, "mcp_config", None)
+        self._add_registry_mcp_servers(registry_data, configured, server_targets, mcp_config=config)
+        if isinstance(config, McpConfig) and config.session_keys():
+            for server in config.servers():
+                if server.source == "session":
+                    configured.add(server.key)
+                    server_targets[server.key] = " · ".join(
+                        part
+                        for part in (
+                            "session",
+                            server.description,
+                            server.launcher or server.transport,
+                        )
+                        if part
+                    )
         return _ConfiguredMcpServers(configured, attached, server_targets)
 
     def _settings_mcp_servers(self) -> _ConfiguredMcpServers:
@@ -1335,6 +1355,8 @@ class CompletionEngine:
         registry_data: object,
         configured: set[str],
         server_targets: dict[str, str],
+        *,
+        mcp_config: McpConfig | None = None,
     ) -> None:
         if not isinstance(registry_data, dict):
             return
@@ -1345,6 +1367,10 @@ class CompletionEngine:
                 isinstance(server_config, MCPServerSettings) and server_config._from_global_home
             )
             description = _mcp_server_target_values(server_config).get("description")
+            if isinstance(mcp_config, McpConfig):
+                description = (
+                    mcp_config.description_override(server_name, server_config) or description
+                )
             parts = ["global"] if is_global else []
             if isinstance(description, str) and description.strip():
                 parts.append(" ".join(description.split()))
@@ -1383,6 +1409,17 @@ class CompletionEngine:
                 display_meta=self._format_mcp_server_meta(server_targets.get(key)),
             )
 
+    def _configured_mcp_auth_mode(self, key: str) -> str | None:
+        config = getattr(self._current_agent_object(), "mcp_config", None)
+        if isinstance(config, McpConfig):
+            return config.configured_auth_mode(key)
+        try:
+            settings = get_settings(no_home=self.no_home_mode)
+        except Exception:
+            return None
+        server = settings.mcp.servers.get(key) if settings.mcp else None
+        return display_auth_mode(server) if server else None
+
     def _mcp_connect_target_hint(self, partial: str) -> Completion:
         return Completion(
             partial,
@@ -1399,51 +1436,41 @@ class CompletionEngine:
         `partial`, which is the token currently being edited.
         """
 
-        raw_tokens = remainder.split()
-        trailing_space = remainder.endswith(" ")
-        partial = _current_completion_token(raw_tokens, trailing_space=trailing_space)
-        complete_tokens = _completed_completion_tokens(
-            raw_tokens,
-            trailing_space=trailing_space,
+        completed, _, partial, trailing_space = CompletionEngine._split_completion_commandline(
+            remainder
         )
-
-        target_count = 0
-        waiting_for_flag_value = False
-        for token in complete_tokens:
-            if waiting_for_flag_value:
-                waiting_for_flag_value = False
-                continue
-            flag_name = connect_flag_name(token)
-            if connect_flag_requires_value_token(token):
-                waiting_for_flag_value = True
-                continue
-            if flag_name is not None:
-                continue
-            target_count += 1
-
-        if trailing_space:
-            return McpConnectCompletionState(
-                context="flag_value" if waiting_for_flag_value else "new_token",
-                target_count=target_count,
-                partial=partial,
-            )
-
-        if waiting_for_flag_value:
-            return McpConnectCompletionState(
-                context="flag_value",
-                target_count=target_count,
-                partial=partial,
-            )
-        if connect_flag_name(partial) is not None or partial.startswith("--"):
-            return McpConnectCompletionState(
-                context="flag",
-                target_count=target_count,
-                partial=partial,
-            )
+        targets: list[str] = []
+        flags: set[str] = set()
+        value_flag = None
+        context: McpConnectCompletionContext
+        for token in completed:
+            if value_flag:
+                value_flag = None
+            elif token == "--":
+                context = "passthrough"
+                break
+            elif flag := connect_flag_name(token):
+                flags.add(flag)
+                if connect_flag_requires_value_token(token):
+                    value_flag = flag
+            else:
+                targets.append(token)
+        else:
+            if value_flag:
+                context = "flag_value"
+            elif trailing_space:
+                context = "new_token"
+            elif connect_flag_name(partial) or partial.startswith("--"):
+                context = "flag"
+            else:
+                context = "target"
         return McpConnectCompletionState(
-            context="target",
-            target_count=target_count,
-            partial=partial,
+            context,
+            len(targets),
+            partial,
+            targets[0] if targets else "",
+            frozenset(flags),
+            value_flag,
         )
 
     def _current_agent_object(self) -> object | None:
@@ -2374,8 +2401,8 @@ class CompletionEngine:
             asyncio.run_coroutine_threadsafe(_fetch(), loop)
 
     @staticmethod
-    def _split_events_commandline(remainder: str) -> tuple[list[str], str, str, bool]:
-        """Quote-aware tokenizer for ``/events`` completion that tolerates unclosed quotes."""
+    def _split_completion_commandline(remainder: str) -> tuple[list[str], str, str, bool]:
+        """Quote-aware completion tokenizer that tolerates unclosed quotes."""
         completed: list[str] = []
         token_chars: list[str] = []
         token_start: int | None = None
@@ -2555,7 +2582,7 @@ class CompletionEngine:
             resolve_effective_discovery_settings,
         )
 
-        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+        completed, partial, raw_partial, _ = self._split_completion_commandline(remainder)
         sites: dict[str, Any]
         allow_private_origins: tuple[str, ...]
         registry_urls: tuple[str, ...]
@@ -2758,7 +2785,7 @@ class CompletionEngine:
             return None
 
         remainder = text[len("/tasks ") :]
-        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+        completed, partial, raw_partial, _ = self._split_completion_commandline(remainder)
 
         tasks_subcommands: dict[str, str] = {
             "list": "list active and recent MCP tasks",
@@ -2815,7 +2842,7 @@ class CompletionEngine:
             return None
 
         remainder = text[len("/events ") :]
-        completed, partial, raw_partial, _ = self._split_events_commandline(remainder)
+        completed, partial, raw_partial, _ = self._split_completion_commandline(remainder)
 
         if not completed:
             parts = [partial] if partial else []

@@ -10,6 +10,7 @@ import shutil
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, redirect_stderr, suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -89,6 +90,7 @@ if TYPE_CHECKING:
     from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
     from fast_agent.config import Settings
     from fast_agent.llm.usage_tracking import UsageAccumulator
+    from fast_agent.mcp.aggregator_status import ServerStatus
     from fast_agent.skills.mcp_runtime import McpSkillListSkillsResult, McpSkillRuntimeManager
     from fast_agent.skills.models import SkillUpdateInfo
     from fast_agent.types import PromptMessageExtended
@@ -119,6 +121,9 @@ class LiveCommandIO:
             Callable[[str, Sequence[str], bool, str | None], Awaitable[str | None]] | None
         ) = None,
         run_sheet_callback: Callable[[Any], Awaitable[Any]] | None = None,
+        open_mcp_config: (
+            Callable[[LiveCommandIO, Callable[[], bool], str | None], Awaitable[str | None]] | None
+        ) = None,
         interactive_shell_callback: Callable[[ShellCommand], Awaitable[Any]] | None = None,
         terminal_interaction_callback: Callable[[], AbstractContextManager[None]] | None = None,
         terminal_width_provider: Callable[[], int] | None = None,
@@ -136,6 +141,7 @@ class LiveCommandIO:
         self._prompt_text_callback = prompt_text_callback
         self._prompt_selection_callback = prompt_selection_callback
         self._run_sheet_callback = run_sheet_callback
+        self.open_mcp_config = open_mcp_config
         self._interactive_shell_callback = interactive_shell_callback
         self._terminal_interaction_callback = terminal_interaction_callback
         self._terminal_width_provider = terminal_width_provider
@@ -157,6 +163,19 @@ class LiveCommandIO:
 
     def resolve_settings(self) -> Settings:
         return self._settings or get_settings()
+
+    def command_context(
+        self, prompt_provider: Any, current_agent: str, session_manager: Any | None
+    ) -> CommandContext:
+        """Use the same agent, settings and session for shortcuts and typed commands."""
+        return CommandContext(
+            agent_provider=_resolve_agent_provider(prompt_provider),
+            current_agent_name=current_agent,
+            io=self,
+            settings=self.resolve_settings(),
+            no_home=_resolve_no_home(prompt_provider),
+            session_manager=session_manager,
+        )
 
     @property
     def prompt_text_callback(
@@ -775,7 +794,7 @@ def _live_help_markdown(
     plugin_keymap: Any | None = None,
 ) -> str:
     commands = (
-        "- MCP: `/mcp` servers · `/mcp cache` tool catalog cache · `/mcp connect <target> [--name <n>]` (alias `/connect`) · `/mcp attach|disconnect|reconnect <server>` · `/a2a` remote agents\n"
+        "- MCP: `/mcp` servers · `/connect <name|target>` · `/mcp attach` saved only · `/mcp connect` ad hoc only · `/mcp cache` · `/mcp disconnect|reconnect <server>` · `/a2a` remote agents\n"
         "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools`, `/helpers`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `!cmd`\n"
     )
     if mode is None:
@@ -795,7 +814,7 @@ def _live_help_markdown(
         "- Composer & search: `Alt+T` stage `^tool:` functions · `Ctrl+P` find file · `Ctrl+R` history search · `Ctrl+E` external editor · `Tab` / `Ctrl+Space` complete · `Ctrl+A` attach file as `^file:` · `Ctrl+W` pop path segment · `F10` clear attachments\n"
         + commands
         + "- Interactive commands: `/tools select` · `/attach` · `!` / `!!` / `!!!cmd`\n"
-        "- Model shortcuts: `Shift+Tab` service tier · `F5` agent mode · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch · `F11` or `Ctrl+X L` toggle persistent reasoning where supported\n"
+        "- Model shortcuts: `Shift+Tab` service tier · `F5` harness · `F6` reasoning · `F7` verbosity · `F8` web search · `F9` web fetch · `F11` or `Ctrl+X L` toggle persistent reasoning where supported\n"
     )
     newline_aliases = (
         "- Newline shortcuts: `Shift+Enter` and `Alt+Enter` (`Option+Enter` on Mac) insert a newline in either mode when reported distinctly. So does a distinct `Ctrl+M`.\n"
@@ -823,7 +842,7 @@ def _live_help_markdown(
         "Live transcript / workbench commands & keys:\n"
         + common_cmds
         + newline_aliases
-        + f"- Keys: {switch} · `Shift+Up` focus transcript · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G`/`F5` cycle agent · `Esc` stop/close"
+        + f"- Keys: {switch} · `Shift+Up` focus transcript · `F4` inspector · `Ctrl+Y` copy latest · `Alt+Y` copy picker · `Ctrl+L` clear screen · `Ctrl+G` cycle agent · `Esc` stop/close"
         + plugin_line
     )
 
@@ -873,6 +892,7 @@ async def _handle_live_mcp_status(
     is_turn_active: Callable[[], bool] | bool = False,
     actions: LiveSlashOutcome,
 ) -> CommandOutcome:
+    from fast_agent.agents.mcp_agent import McpAgent
     from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
 
     turn_active_fn: Callable[[], bool] = (
@@ -886,13 +906,22 @@ async def _handle_live_mcp_status(
     # Cache inspection must never initialize a cold server. Agents without a
     # local diagnostics reader can still show the metadata-only report.
     status_method = "get_local_server_status" if open_cache else "get_server_status"
-    read_status = getattr(agent_obj, status_method, None)
+    status_reader = getattr(agent_obj, status_method, None)
     if (
         isinstance(context.io, LiveCommandIO)
         and context.io.has_sheet_host
-        and callable(read_status)
+        and callable(status_reader)
     ):
         agg = getattr(agent_obj, "aggregator", None)
+
+        async def read_status() -> dict[str, ServerStatus]:
+            if not open_cache and isinstance(agent_obj, McpAgent):
+                # Opening the connection chooser must not start deferred servers.
+                inventory = agent_obj.mcp_server_inventory()
+                if not inventory.attached and not inventory.failed:
+                    return {}
+                return await agent_obj.get_local_server_status()
+            return await status_reader()
 
         with suppress(Exception):
             statuses = await read_status()
@@ -1059,8 +1088,13 @@ async def _handle_live_mcp_status(
                     _require_attached(srv)
                     return await skill_runtime.preview_skill_markdown(srv, uri)
 
+                open_config = context.io.open_mcp_config
                 sheet = McpServerSheet(
                     statuses,
+                    config=agent_obj.mcp_config if isinstance(agent_obj, McpAgent) else None,
+                    open_config=partial(open_config, context.io, turn_active_fn)
+                    if open_config
+                    else None,
                     refresh_status=read_status,
                     reconnect_server=_reconnect,
                     read_startups=(lambda: store.world.stdio_startups) if store else None,
@@ -1177,7 +1211,9 @@ async def _handle_live_mcp_connect(
         and context.io.prompt_text_callback is not None
     ):
         entered = await context.io.prompt_text(
-            "Connect MCP server (URL, npx/uvx command, or configured name)",
+            "Connect MCP server (configured name, URL, or npx/uvx command)"
+            if payload.resolve_configured_name
+            else "Connect ad-hoc MCP server (URL or npx/uvx command)",
             allow_empty=False,
         )
         if not entered or not entered.strip():
@@ -1784,14 +1820,7 @@ async def dispatch_live_slash_command(
             return LiveSlashOutcome(handled=True)
         return LiveSlashOutcome(handled=False)
 
-    context = CommandContext(
-        agent_provider=_resolve_agent_provider(prompt_provider),
-        current_agent_name=current_agent,
-        io=io,
-        settings=io.resolve_settings(),
-        no_home=_resolve_no_home(prompt_provider),
-        session_manager=session_manager,
-    )
+    context = io.command_context(prompt_provider, current_agent, session_manager)
 
     is_manual_compact = isinstance(parsed, CompactCommand) and parsed.action == "run"
     if (
@@ -2530,6 +2559,7 @@ async def build_live_skill_capability_sheet(
     registry_override: str | None = None,
     reducer: Any | None = None,
     is_turn_active: Callable[[], bool] | bool = False,
+    in_subview: bool = False,
 ) -> SkillCapabilitySheet:
     """Build a unified ``SkillCapabilitySheet`` for interactive ``/skills`` workflows."""
     from fast_agent.commands.handlers import skills as skills_handlers
@@ -2818,6 +2848,7 @@ async def build_live_skill_capability_sheet(
         reload_fn=_reload,
         fetch_mcp_skill_fn=_fetch_mcp_skill,
         is_turn_active=turn_active_fn,
+        in_subview=in_subview,
     )
 
 

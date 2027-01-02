@@ -6,7 +6,6 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 
 from mcp_types import ServerCapabilities
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from fast_agent.config import MCPServerSettings
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.app_integrations import AppServerConfig
+from fast_agent.mcp.connect_targets import display_mcp_endpoint
 from fast_agent.mcp.definition_tags import ServerToolCacheState
 from fast_agent.mcp.events_extension import server_supports_mcp_events
 from fast_agent.mcp.events_subscriptions import EventServerSnapshot
@@ -112,6 +112,7 @@ class ServerStatus(BaseModel):
     transport: str | None = None
     endpoint: str | None = None
     auth_mode: str | None = None
+    oauth_succeeded: bool = False
     is_connected: bool | None = None
     last_call_at: datetime | None = None
     last_error_at: datetime | None = None
@@ -634,7 +635,8 @@ def apply_config_status(
     server_cfg: MCPServerSettings | None,
     server_conn: ServerConnection | None,
 ) -> None:
-    del server_conn
+    if server_conn and status.is_connected:
+        status.oauth_succeeded = server_conn.oauth_succeeded
     if server_cfg is None:
         status.sampling_mode = status.sampling_mode or auto_sampling_mode(aggregator)
         return
@@ -666,11 +668,7 @@ def apply_config_status(
 
     if status.endpoint is None:
         if server_cfg.url:
-            with suppress(ValueError):
-                parsed = urlsplit(server_cfg.url.strip())
-                if parsed.scheme and parsed.hostname:
-                    port_sfx = f":{parsed.port}" if parsed.port else ""
-                    status.endpoint = f"{parsed.scheme}://{parsed.hostname}{port_sfx}{parsed.path}"
+            status.endpoint = display_mcp_endpoint(server_cfg.url)
         elif server_cfg.command:
             first_arg = ""
             if server_cfg.args:
@@ -683,13 +681,10 @@ def apply_config_status(
                     first_arg = f" {cand}"
             status.endpoint = f"{server_cfg.command}{first_arg}"
 
-    if status.auth_mode is None:
-        if server_cfg.auth is not None and server_cfg.auth.oauth:
-            status.auth_mode = "oauth · hf" if server_cfg.auth.forward == "huggingface" else "oauth"
-        elif server_cfg.access_token:
-            status.auth_mode = "bearer"
-        elif server_cfg.headers and any(k.lower() == "authorization" for k in server_cfg.headers):
-            status.auth_mode = "header"
+    if status.auth_mode is None and server_cfg.url:
+        from fast_agent.mcp.server_config import display_auth_mode
+
+        status.auth_mode = display_auth_mode(server_cfg, server_conn)
 
 
 def apply_config_session_id(

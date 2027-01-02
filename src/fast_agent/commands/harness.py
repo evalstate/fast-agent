@@ -23,8 +23,10 @@ from fast_agent.commands.handlers import skills as skills_handlers
 from fast_agent.commands.handlers import tools as tools_handlers
 from fast_agent.commands.mcp_command_intents import (
     MCP_CACHE_USAGE,
+    MCP_CONFIG_USAGE,
     is_mcp_top_level_action,
     parse_mcp_cache_tokens,
+    parse_mcp_config_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -202,6 +204,7 @@ def _mcp_usage_text() -> str:
             "- /mcp list",
             "- /mcp status",
             f"- {MCP_CACHE_USAGE}",
+            f"- {MCP_CONFIG_USAGE} (description edits are local to this agent)",
             "- /mcp attach <server_name>",
             (
                 "- /mcp connect <target> [--name <server>] [--auth <token>] "
@@ -272,6 +275,15 @@ async def _execute_mcp_command(agent: ToolAgent, arguments: str) -> str:
         raise AgentConfigError("Unsupported /mcp command", _mcp_usage_text())
 
     context, io = _command_context(agent)
+    if subcommand == "config":
+        try:
+            query = parse_mcp_config_tokens(split_commandline(args, syntax="posix"))
+        except ValueError as exc:
+            raise AgentConfigError("Invalid /mcp config arguments", str(exc)) from exc
+        outcome = await mcp_runtime_handlers.handle_mcp_config(
+            context, agent_name=agent.name, argument=query
+        )
+        return _render_outcome(outcome, heading="mcp config", io=io)
     if subcommand == "cache":
         try:
             argument = parse_mcp_cache_tokens(split_commandline(args, syntax="posix"))

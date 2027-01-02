@@ -133,7 +133,7 @@ def _is_active_config(config_path: Path, active_config_file: Path | None) -> boo
 
 
 def _global_home_settings(home: Path | None, active_config_file: Path | None) -> dict[str, Any]:
-    """Only plugin selections and on-demand MCP servers augment the active config."""
+    """Only plugin selections and MCP servers augment the active config."""
     if home is None:
         return {}
     config = find_config_in_directory(home)
@@ -170,7 +170,7 @@ def _server_entries(settings: dict[str, Any]) -> dict[str, Any]:
 def _merge_global_mcp_servers(
     active: MCPSettings | None, home: Path | None, home_settings: dict[str, Any]
 ) -> None:
-    """Import detached servers only after local config and secrets have been resolved."""
+    """Import global servers only after local config and secrets have been resolved."""
     if active is None or home is None:
         return
 
@@ -186,7 +186,9 @@ def _merge_global_mcp_servers(
     for name, server in registry.servers.items():
         if server.management == "provider":
             continue  # Provider-managed servers cannot be attached with /connect.
-        server.load_on_start = False
+        # Legacy shortcuts remain detached even with an explicit load_on_start: true.
+        if not server.auto_connect:
+            server.load_on_start = False
         server._from_global_home = True
         active.servers[name] = server
         active.server_declarations[name] = registry.server_declarations[name]

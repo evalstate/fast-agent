@@ -13,7 +13,7 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 from rich.text import Text
 from textual import events
@@ -79,6 +79,7 @@ from fast_agent.ui.live.model import (
     ElicitationSheetRequest,
     QueuedInputMessage,
     SessionActivityStore,
+    SheetKind,
     TurnRecord,
 )
 from fast_agent.ui.live.plugin_keymap import (
@@ -605,6 +606,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             "toggle_disclosure",
             "cycle_disclosure",
             "toggle_inspector",
+            "open_harness",
             "cycle_agent",
             "cycle_reasoning",
             "toggle_persistent",
@@ -816,7 +818,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.shortcuts_open: bool = False
         self.last_copied_text: str | None = None
         self._active_sheets: list[WorkbenchSheetWidget] = []
-        self._sheet_kinds: dict[WorkbenchSheetWidget, Literal["user", "blocking"]] = {}
+        self._sheet_kinds: dict[WorkbenchSheetWidget, SheetKind] = {}
         self._last_composer_input_at: float = 0.0
         self._last_keybar_key: tuple[str, str, tuple[tuple[int, int, str], ...]] | None = None
         self._editor_fn = editor_fn
@@ -869,6 +871,7 @@ class WorkbenchApp(FullscreenApp[str | None]):
             prompt_text_callback=self._prompt_text_sheet,
             prompt_selection_callback=self._prompt_selection_sheet,
             run_sheet_callback=self.run_sheet,
+            open_mcp_config=self.controller.open_mcp_config,
             interactive_shell_callback=self._run_interactive_shell,
             terminal_interaction_callback=self.terminal_interaction,
             terminal_width_provider=lambda: max(40, self.size.width or 80),
@@ -1062,6 +1065,8 @@ class WorkbenchApp(FullscreenApp[str | None]):
         self.current_agent = controller.current_agent
         self.available_agents = list(controller.available_agents)
         self.command_io.agent_name = self.current_agent
+        # The startup controller has just lost its view. /mcp must open F5 on the live one.
+        self.command_io.open_mcp_config = controller.open_mcp_config
         self.allow_mode_switch = True
         shortcuts = controller.build_shortcut_callbacks()
         self._on_cycle_service_tier = shortcuts["on_cycle_service_tier"]
@@ -2540,12 +2545,12 @@ class WorkbenchApp(FullscreenApp[str | None]):
         sheet: InteractiveSheet[Any],
         *,
         on_receipt: Callable[[str], None] | None = None,
-        kind: Literal["user", "blocking"] = "user",
+        kind: SheetKind = "user",
     ) -> Any:
         """Mount a docked ``WorkbenchSheetWidget`` replacing the composer dock while open.
 
-        ``kind="user"`` replaces any other user picker; ``kind="blocking"`` stacks on top
-        of any open user picker so the picker resumes intact when the blocking sheet closes.
+        User pickers replace one another. Nested pickers preserve the parent until
+        they close. Blocking prompts always take priority over both.
         """
         if not self._in_app_context() and self._app_context is not None:
             return await self._await_in_app_context(
@@ -2626,13 +2631,14 @@ class WorkbenchApp(FullscreenApp[str | None]):
             is_buried = False
             if kind == "user":
                 for existing in list(self._active_sheets):
-                    if self._sheet_kinds.get(existing, "user") == "user":
+                    if self._sheet_kinds.get(existing, "user") != "blocking":
                         existing.host.finish(None)
                         # Directly mounted sheets may not have our finish callback.
                         if existing in self._active_sheets:
                             self._unregister_sheet(existing)
                             if existing.is_attached:
                                 existing.remove()
+            if kind != "blocking":
                 first_blocking_idx = next(
                     (
                         i
@@ -3384,6 +3390,15 @@ class WorkbenchApp(FullscreenApp[str | None]):
             self._refocus_composer()
         self.sync_from_store()
 
+    def action_open_harness(self) -> None:
+        if self._is_startup_blocked():
+            self._notify_startup_blocked()
+            return
+        if self._open_sheet() is not None or self._suspended_for_shell:
+            return
+        sheet = self.controller.build_harness_sheet(self.command_io, lambda: self.is_turn_active)
+        self.run_worker(self.run_sheet(sheet), exclusive=False)
+
     def action_cycle_agent(self) -> None:
         if self._is_startup_blocked():
             self._notify_startup_blocked()
@@ -3403,11 +3418,9 @@ class WorkbenchApp(FullscreenApp[str | None]):
             if self.current_agent in self.available_agents
             else -1
         )
-        self.current_agent = self.available_agents[(idx + 1) % len(self.available_agents)]
-        self.store.world.agent_name = self.current_agent
-        self.command_io.agent_name = self.current_agent
+        self.set_active_agent(self.available_agents[(idx + 1) % len(self.available_agents)])
+        self.controller.sync_world()
         self.set_toast(f"agent: {self.current_agent}")
-        self.store.notify()
 
     def action_cycle_reasoning(self) -> None:
         self._invoke_shortcut(self._on_cycle_reasoning)

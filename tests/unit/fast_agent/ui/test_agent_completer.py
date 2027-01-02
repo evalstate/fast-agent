@@ -21,6 +21,7 @@ from fast_agent.commands.command_catalog import (
 )
 from fast_agent.config import (
     CardsSettings,
+    MCPServerAuthSettings,
     MCPServerSettings,
     MCPSettings,
     PluginsSettings,
@@ -1784,6 +1785,41 @@ def test_get_completions_for_connect_alias_shows_configured_servers(monkeypatch)
     )
     assert docs_completion is not None
     assert docs_completion.display_meta_text == "echo"
+
+
+def test_connect_flag_menu_respects_the_selected_server_and_earlier_options(monkeypatch) -> None:
+    monkeypatch.delenv("FAST_AGENT_HOME", raising=False)
+    settings = Settings(
+        mcp=MCPSettings(
+            servers={
+                "west docs": MCPServerSettings(url="https://west.example.org/mcp"),
+                "local": MCPServerSettings(command="demo"),
+                "fixed": MCPServerSettings(
+                    url="https://example.org/mcp", auth=MCPServerAuthSettings(oauth=False)
+                ),
+            }
+        )
+    )
+    monkeypatch.setattr(config_module, "_settings", settings)
+
+    saved = "/connect 'west docs' "
+    flags = _complete_names(saved)
+    assert "--oauth" in flags and "--no-oauth" in flags
+    assert "--timeout" in flags and "--reconnect" in flags
+    assert not {"--auth", "--protocol", "--name", "-n"}.intersection(flags)
+    after = _complete_names(saved + "--timeout=5 --no-oauth ")
+    assert "--reconnect" in after and not {"--oauth", "--no-oauth", "--timeout"}.intersection(after)
+    for key in ("local", "fixed"):
+        flags = _complete_names(f"/connect {key} ")
+        assert "--timeout" in flags and "--oauth" not in flags and "--no-oauth" not in flags
+
+    # Ad-hoc connections still support naming, protocol and URL authentication.
+    url = "/connect https://example.org/mcp "
+    flags = _complete_names(url)
+    assert "--auth" in flags and "--protocol" in flags and "--name" in flags
+    assert "--name" not in _complete_names(url + "-n docs ")
+    assert "--oauth" not in _complete_names(url + "--auth ${TOKEN} ")
+    assert not _complete_names("/mcp connect uvx package -- --re")
 
 
 def test_get_completions_for_connect_alias_connect_flags() -> None:

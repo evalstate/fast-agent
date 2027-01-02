@@ -191,12 +191,18 @@ WORKBENCH_KEY_SPECS: tuple[KeySpec, ...] = (
     ),
     KeySpec(
         keys=("f5",),
+        action="open_harness",
+        description="Harness",
+        card_row="model",
+        card_label="harness",
+        mac_hint="F5 (^x 5)",
+    ),
+    KeySpec(
+        keys=("ctrl+g",),
         action="cycle_agent",
         description="Cycle agent",
         card_row="model",
         card_label="agent",
-        aliases=("ctrl+g",),
-        mac_hint="F5 (^x 5)",
     ),
     KeySpec(
         keys=("f6",),
@@ -399,7 +405,7 @@ CTRL_X_SPECS: tuple[CtrlXSpec, ...] = (
     CtrlXSpec("1", "toggle_shortcuts", "F1", "Shortcuts", strip_visible=False, card_visible=False),
     CtrlXSpec("3", "toggle_disclosure", "F3", "View mode", strip_visible=False, card_visible=False),
     CtrlXSpec("4", "toggle_inspector", "F4", "Inspector", strip_visible=False, card_visible=False),
-    CtrlXSpec("5", "cycle_agent", "F5", "Cycle agent", strip_visible=False, card_visible=False),
+    CtrlXSpec("5", "open_harness", "F5", "Harness", strip_visible=False, card_visible=False),
     CtrlXSpec(
         "6", "cycle_reasoning", "F6", "Reasoning effort", strip_visible=False, card_visible=False
     ),
@@ -650,7 +656,8 @@ def build_shortcuts_card_rows(
     ctrl_x_items.append(("0-9", "= F-keys", None))
 
     model_items = [
-        (f"{_fk('F5', '5')}/ctrl+g", "agent", None),
+        (_fk("F5", "5"), "harness", None),
+        ("ctrl+g", "agent", None),
         ("shift+tab", "tier", tier_val),
         (_fk("F6", "6"), "effort", effort_val),
         (_fk("F7", "7"), "verbosity", verbosity_val),

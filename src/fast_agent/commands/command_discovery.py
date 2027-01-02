@@ -15,6 +15,8 @@ from fast_agent.commands.command_catalog import (
 )
 from fast_agent.commands.mcp_command_intents import (
     MCP_CACHE_USAGE,
+    MCP_CONFIG_FLAGS,
+    MCP_CONFIG_USAGE,
     MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
 )
 from fast_agent.commands.metadata_labels import (
@@ -285,7 +287,7 @@ def _simple_command_entry(
 
 _MCP_CONNECT_OPTION_SPECS: tuple[tuple[str, str, str | None, tuple[str, ...]], ...] = (
     ("--name", "Set the attached server name.", "server", ("-n",)),
-    ("--auth", "Set a bearer token for a URL server.", "token", ()),
+    ("--auth", "Set a URL bearer token or use ${TOKEN} from the environment.", "token", ()),
     ("--timeout", "Set the startup timeout.", "seconds", ()),
     ("--protocol", "Select MCP protocol negotiation mode.", "auto|modern|legacy", ()),
     ("--oauth", "Enable the interactive OAuth flow.", None, ()),
@@ -329,6 +331,30 @@ def _mcp_action_payloads() -> list[CommandIndexAction]:
             "notes": [
                 "Without arguments, the local view does not contact servers.",
                 "These controls alias /tools cache. Omit the server to target all attached servers.",
+            ],
+        },
+        {
+            "name": "config",
+            "summary": MCP_TOP_LEVEL_ACTION_DESCRIPTIONS["config"],
+            "usage": MCP_CONFIG_USAGE,
+            "arguments": [server_arg],
+            "options": [
+                {
+                    "name": flag,
+                    "summary": summary,
+                    "value_name": "text" if flag == "--description" else None,
+                    "aliases": [],
+                }
+                for flag, summary in MCP_CONFIG_FLAGS.items()
+            ],
+            "examples": [
+                "/mcp config docs",
+                '/mcp config docs --description "Project documentation"',
+                "/mcp config docs --reset",
+            ],
+            "notes": [
+                "Returns metadata as JSON without connecting or exposing connection parameters.",
+                "Description edits affect this agent only. They do not rename servers or edit files.",
             ],
         },
         {
@@ -468,7 +494,7 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         {
             "name": "mcp",
             "summary": "Runtime MCP control",
-            "usage": "/mcp [list|status|cache|attach|connect|disconnect|reconnect] [args]",
+            "usage": "/mcp [list|status|cache|config|attach|connect|disconnect|reconnect] [args]",
             "actions": _mcp_action_payloads(),
             "examples": [
                 "/mcp list",

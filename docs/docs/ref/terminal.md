@@ -36,11 +36,53 @@ When you scroll back, Live holds your place and signals new activity. Press
 This only changes what Live displays, not the conversation sent to the model.
 
 **F4** opens the inspector.
-**F5** or **Ctrl+G** switches agents. Where supported, use **F6** for
+**F5** opens the harness sheet. **Ctrl+G** switches agents. Where supported, use **F6** for
 reasoning effort, **F7** for verbosity, **F8** for web search and **F9** for web fetch.
 On supported models, **F11** toggles [persistent reasoning](../models/providers/openai.md#persistent-reasoning)
 and restores your previous effort when pressed again. If your terminal captures
 **F11**, use **Ctrl+X** then **L**.
+
+### Inspect the harness
+
+Press **F5** (or **Ctrl+X** then **5**) in either Live view. Use **↑/↓** to
+select a row, **Tab** to change tabs, **?** to show or hide details, and
+**Esc** to close.
+
+- **Capabilities** shows the active agent’s tools. Press **Space** to toggle
+  subagents, harness tools or agent resource discovery independently. Changes
+  take effect for this agent without editing configuration files. You can
+  inspect settings during a turn, but wait for it to finish before changing tools.
+- **Skills** under **Capabilities** shows local skills loaded by the agent,
+  cached MCP skill counts and skill settings. Press **Enter** on this row or
+  **s** from either tab to open `/skills`. **Esc** returns to the harness.
+  Staging a skill instead adds it to the start of your draft and returns to the composer.
+- **MCP Config** lists attached and detached servers. Press **c** to connect
+  the selected server now without changing your draft. For OAuth, press **v**
+  to check for a saved login in the OS keyring. Only **Signed in** confirms
+  that the server accepted it. Press **a** to add an HTTP, npx or uvx
+  entry, or **e** to edit its description. A saved entry defaults to its
+  original **Project** or **Global** file. Choose **Session** for a temporary
+  override. **Connection** defaults to **Keep**; select **Replace** to enter
+  a new target.
+  To [keep a connection](../mcp/client-servers.md#save-an-ad-hoc-connection),
+  **Tab** to **Save to** and select **Project** or **Global**. **Auto-connect**
+  is off by default. **Enter** reviews a file change and **Enter** again writes it.
+  The optional **HTTP header** field accepts `${TOKEN}` for Bearer auth or
+  `X-API-Key: ${KEY}`. For npx and uvx, use **Environment**, e.g. `API_KEY=${KEY}`.
+  Files store the reference, not the value.
+  **Session** edits need only one **Enter** and never write a file.
+  Press **x** to remove a session entry or hide a file-backed one; **r** restores
+  the last hidden entry. Disconnect before changing an attached server’s target.
+
+In `/mcp`, **F5** or **Ctrl+X** then **5** opens
+[MCP Config](../mcp/client-servers.md#manage-server-entries-in-live) for the
+selected server. **Esc** returns to `/mcp` with updated connection status.
+When no server is connected, **Enter** on a saved entry prepares `/connect <name>`
+for review; **c** in `/mcp` opens a prompt for a different target.
+
+On a Herdr coordinator, `herdr_delegate` can take the place of `subagent`
+when you want an interactive worker you can follow up with. You can keep
+`subagent` available for short, self-contained tasks.
 
 ### Choose or change a model
 

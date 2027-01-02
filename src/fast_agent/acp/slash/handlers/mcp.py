@@ -14,9 +14,11 @@ from fast_agent.acp.slash.tool_updates import (
 from fast_agent.commands.handlers import mcp_runtime as mcp_runtime_handlers
 from fast_agent.commands.mcp_command_intents import (
     MCP_CACHE_USAGE,
+    MCP_CONFIG_USAGE,
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_top_level_action,
     parse_mcp_cache_tokens,
+    parse_mcp_config_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -61,6 +63,7 @@ def _mcp_usage_text(heading: str) -> str:
         "- /mcp list\n"
         "- /mcp status\n"
         f"- {MCP_CACHE_USAGE}\n"
+        f"- {MCP_CONFIG_USAGE}\n"
         "- /mcp attach <server_name>\n"
         "- /mcp connect <target> [--name <server>] [--auth <token>] [--timeout <seconds>] "
         "[--protocol auto|modern|legacy] "
@@ -301,6 +304,24 @@ async def _handle_mcp_cache_command(
     return handler._format_outcome_as_markdown(outcome, "mcp cache", io=io)
 
 
+async def _handle_mcp_config_command(
+    handler: "SlashCommandHandler",
+    *,
+    heading: str,
+    ctx,
+    io: "ACPCommandIO",
+    tokens: list[str],
+) -> str:
+    try:
+        argument = parse_mcp_config_tokens(tokens)
+    except ValueError as exc:
+        return f"{heading}\n\n{exc}"
+    outcome = await mcp_runtime_handlers.handle_mcp_config(
+        ctx, agent_name=handler.current_agent_name, argument=argument
+    )
+    return handler._format_outcome_as_markdown(outcome, "mcp config", io=io)
+
+
 async def _handle_mcp_server_command(
     handler: "SlashCommandHandler",
     *,
@@ -424,6 +445,7 @@ _MCP_COMMAND_HANDLERS: dict[str, "_McpCommandHandler"] = {
     "list": _handle_mcp_list_command,
     "status": _handle_mcp_status_command,
     "cache": _handle_mcp_cache_command,
+    "config": _handle_mcp_config_command,
     **dict.fromkeys(mcp_runtime_handlers.SERVER_ACTIONS, _handle_mcp_server_command),
 }
 if set(_MCP_COMMAND_HANDLERS) | {"connect", "discover"} != set(MCP_TOP_LEVEL_ACTIONS):

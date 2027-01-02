@@ -129,7 +129,9 @@ def _format_connect_ghost_hint() -> str:
     return f"<target> {flags_hint}".strip()
 
 
-def derive_ghost_hint(line_before_cursor: str) -> str | None:
+def derive_ghost_hint(
+    line_before_cursor: str, *, candidates: Sequence[CompletionCandidate] | None = None
+) -> str | None:
     """Derive dimmed ghost argument slots from ``command_catalog`` & connect flag specs."""
     if not line_before_cursor.startswith("/") or not line_before_cursor.endswith(" "):
         return None
@@ -137,14 +139,15 @@ def derive_ghost_hint(line_before_cursor: str) -> str | None:
     if not tokens:
         return None
     cmd = tokens[0][1:].lower()
-    if cmd == "connect":
-        if len(tokens) == 1:
+    if cmd == "connect" or (cmd == "mcp" and len(tokens) >= 2 and tokens[1].lower() == "connect"):
+        offset = 1 if cmd == "connect" else 2
+        if len(tokens) == offset:
             return _format_connect_ghost_hint()
-        return _format_connect_flags_hint(tokens[1:])
-    if cmd == "mcp" and len(tokens) >= 2 and tokens[1].lower() == "connect":
-        if len(tokens) == 2:
-            return _format_connect_ghost_hint()
-        return _format_connect_flags_hint(tokens[2:])
+        if candidates is None:
+            return _format_connect_flags_hint(tokens[offset:])
+        # Dismissing the menu must not bring back inapplicable flags as a hint.
+        flags = [f"[{c.display}]" for c in candidates if c.display.startswith("--")]
+        return " ".join(flags[:5]) or None
     if cmd in ("image-gen", "imagegen"):
         return "[auto|off|status|<model>]" if len(tokens) == 1 else None
 
@@ -966,7 +969,7 @@ class CompletionAdapter:
                     )
 
         ghost = hint_from_completer or (
-            derive_ghost_hint(line_before) if line_offset == 0 else None
+            derive_ghost_hint(line_before, candidates=candidates) if line_offset == 0 else None
         )
         return (candidates, ghost)
 

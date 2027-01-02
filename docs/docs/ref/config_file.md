@@ -97,8 +97,8 @@ precedence: `ptc.function_persistence: "off"` opts out, as does disabling PTC
 or type checking, or selecting profile names. An explicit incompatible
 `session` setting in that file is an error.
 
-`~/.fast-agent/fast-agent.yaml` can contribute plugin settings and on-demand
-MCP servers. It isn't a general defaults layer for project configs. Selecting it
+`~/.fast-agent/fast-agent.yaml` can contribute plugin settings and
+[MCP shortcuts](../mcp/client-servers.md#global-shortcuts-for-connect). It isn't a general defaults layer for project configs. Selecting it
 with `--home ~/.fast-agent` makes it the active home instead.
 
 #### Sandbox environment
@@ -845,7 +845,19 @@ mcp:
 
 `target` cannot be combined with the expanded source fields `transport`, `url`,
 `command`, `args`, or `connector_id`. Non-source settings such as `headers`,
-`auth`, `protocol_mode`, and `load_on_start` may accompany it.
+`auth`, `protocol_mode`, `load_on_start`, and `auto_connect` may accompany it.
+
+- `auto_connect` (default `false`) selects this client server for the primary
+  interactive `fast-agent go` agent. It works in both project and global config.
+- `load_on_start` (default `true` for project servers) controls whether a selected
+  server starts immediately. `false` defers connection even with `auto_connect: true`.
+  Imported global shortcuts stay detached unless they explicitly opt in with
+  `auto_connect: true`.
+
+You can [save an ad-hoc connection](../mcp/client-servers.md#save-an-ad-hoc-connection)
+from **F5 → MCP Config** without restarting the current transport. The **HTTP header**
+and **Environment** fields save [variable references](#environment-variables)
+under `headers` and `env`, respectively.
 
 `target` must be a pure target string. Do not embed fast-agent CLI flags
 (`--auth`, `--oauth`, `--timeout`, etc.) inside `target`; use structured fields
@@ -972,7 +984,7 @@ mcp:
       http_timeout_seconds: 300  # Overall HTTP timeout (StreamableHTTP)
       http_read_timeout_seconds: 300  # Read timeout (StreamableHTTP)
       headers:  # Optional HTTP headers
-        Authorization: "Bearer token"
+        Authorization: "Bearer ${MCP_TOKEN}"
       auth:  # Optional authentication
         oauth: true
       include_instructions: true  # Whether to include instructions in {{serverInstructions}}
@@ -988,7 +1000,7 @@ mcp:
       url: "http://localhost:8000/sse"
       read_transport_sse_timeout_seconds: 300  # Timeout for SSE connections
       headers:  # Optional HTTP headers
-        Authorization: "Bearer token"
+        Authorization: "Bearer ${MCP_TOKEN}"
       auth:  # Optional authentication
         oauth: true
 
@@ -1071,7 +1083,7 @@ Global plugins are layered separately from the active fast-agent home. When
 including when `--home <dir>` selects a different active fast-agent home. If
 `FAST_AGENT_HOME` is not set, `~/.fast-agent/fast-agent.yaml` is used as the
 global plugin layer when it exists. The same file can provide
-[on-demand MCP servers](../mcp/client-servers.md#global-shortcuts-for-connect).
+[MCP shortcuts](../mcp/client-servers.md#global-shortcuts-for-connect).
 Global plugins load from the global `plugins/` directory, and
 project-enabled plugins load from the active fast-agent home's `plugins/`
 directory. Project plugin commands override global commands with the same name,

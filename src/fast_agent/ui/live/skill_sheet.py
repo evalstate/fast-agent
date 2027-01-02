@@ -200,8 +200,10 @@ class SkillCapabilitySheet(FilterListNavMixin):
             Callable[[InstalledSkillEntry], Awaitable[tuple[bool, str | None, str]]] | None
         ) = None,
         is_turn_active: Callable[[], bool] | None = None,
+        in_subview: bool = False,
     ) -> None:
         self._model = model
+        self._in_subview = in_subview
         self._active_tab: SkillTabKey = initial_tab if initial_tab in _TAB_SEQUENCE else "installed"
         self._nav = FilterListNav(
             query=initial_query,
@@ -518,7 +520,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
                 badge = "dirty"
                 badge_slot = "state.warn_dim"
             elif not ent.active_for_agent:
-                badge = "shadowed"
+                badge = ent.inactive_label
                 badge_slot = "muted"
                 dim = True
             elif ent.is_live_mcp:
@@ -656,7 +658,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
                 lines.append(_kv_line("resources", " · ".join(ent.resource_dirs)))
             if not ent.active_for_agent:
                 shadow_reason = (
-                    "disabled by agent mcp_skills=False"
+                    "disabled by MCP skill policy for this agent or server"
                     if ent.is_live_mcp
                     else (
                         "shadowed by per-agent config.skills override"
@@ -708,7 +710,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
                 lines.append(Text(""))
                 lines.extend(
                     _wrap_description_lines(
-                        "Available live at runtime via read_mcp_skill (no local install required).",
+                        "Enabled skills are available via read_mcp_skill without a local install.",
                         slot="muted",
                     )
                 )
@@ -991,6 +993,7 @@ class SkillCapabilitySheet(FilterListNavMixin):
             detail=True,
             show_scroll=self._show_detail,
             has_query=bool(self._query),
+            in_subview=self._in_subview,
         )
 
     def _tabs(self) -> tuple[SheetTab, ...]:

@@ -8,6 +8,7 @@ import re
 import sys
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from rich.errors import MarkupError
@@ -826,7 +827,7 @@ async def run_live_interactive(
                 session = eff_sm.current_session
                 if session is None:
                     return None
-                # A wake can target another agent, and F5 can change the selection mid-turn.
+                # A wake can target another agent, and Ctrl+G can change the selection mid-turn.
                 turn = store.active_turn
                 return session.directory, turn.agent_name if turn else controller.current_agent
 
@@ -1091,6 +1092,7 @@ async def _run_stream_mode(
         prompt_text_callback=_stream_prompt_text,
         prompt_selection_callback=_stream_prompt_selection,
         run_sheet_callback=_stream_run_sheet,
+        open_mcp_config=controller.open_mcp_config,
         interactive_shell_callback=_stream_run_interactive_shell,
         terminal_interaction_callback=_stream_terminal_interaction,
         terminal_width_provider=lambda: max(40, renderer.cols),
@@ -1139,6 +1141,7 @@ async def _run_stream_mode(
         immediate_slash_handler=_handle_immediate_mid_turn_slash,
         enable_clipboard_image_paste=_llm_supports_image_paste(init_llm),
         plugin_keymap=controller.plugin_keymap,
+        harness_sheet_builder=partial(controller.build_harness_sheet, command_io),
         on_agent_changed=lambda nxt: setattr(command_io, "agent_name", nxt),
         **shortcut_cbs,
     )

@@ -15,6 +15,7 @@ from fast_agent.commands.command_catalog import (
     get_command_spec,
 )
 from fast_agent.commands.mcp_command_intents import (
+    MCP_CONFIG_FLAGS,
     MCP_TOP_LEVEL_ACTION_DESCRIPTIONS,
 )
 from fast_agent.commands.session_export_help import build_session_export_action_detail
@@ -25,7 +26,8 @@ from fast_agent.commands.shared_command_intents import (
 )
 from fast_agent.llm.model_selection import ModelSelectionCatalog
 from fast_agent.mcp.common import SEP as MCP_TOOL_SEP
-from fast_agent.mcp.connect_targets import mcp_connect_flag_descriptions
+from fast_agent.mcp.connect_targets import connect_flag_name, mcp_connect_flag_descriptions
+from fast_agent.mcp.server_config import McpConfig
 from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.types.view_mode import VIEW_MODES
 from fast_agent.utils.commandline import join_commandline, split_commandline
@@ -310,36 +312,55 @@ def _mcp_connect_completions(
     *,
     include_configured: bool = False,
 ) -> list[Completion]:
-    connect_context = completer._mcp_connect_context(remainder)
-
-    if connect_context.context in {"target", "new_token"} and connect_context.target_count == 0:
-        partial = connect_context.partial
+    state = completer._mcp_connect_context(remainder)
+    partial = state.partial
+    # These options define a new target instead of attaching a saved one.
+    ad_hoc = {"--name", "--auth", "--protocol"}
+    allow_saved = include_configured and not state.flags.intersection(ad_hoc)
+    if state.context in {"target", "new_token"} and not state.target_count:
         configured = (
-            list(completer._complete_configured_mcp_servers(partial)) if include_configured else []
+            list(completer._complete_configured_mcp_servers(partial)) if allow_saved else []
         )
-        # Live treats an empty insertion as a ghost hint, not a Tab candidate.
+        # Live hides a single exact match, but keeps a non-inserting next-step hint.
+        if len(configured) == 1 and configured[0].text == partial:
+            return [*configured, Completion("", display="Space for flags · Enter to connect")]
         hint = completer._mcp_connect_target_hint("" if configured else partial)
         return [hint, *configured]
 
-    if connect_context.context == "new_token" and connect_context.target_count > 0:
-        return _mcp_connect_flag_completions("", start_position=0)
+    if state.context == "flag_value" and not partial:
+        hint = {
+            "--timeout": "Startup timeout in seconds, e.g. 30",
+            "--name": "Name for this connection",
+            "--auth": "Bearer token from an environment variable, e.g. ${TOKEN}",
+            "--protocol": "auto, modern or legacy",
+        }.get(state.value_flag or "")
+        return [Completion("", display=hint)] if hint else []
+    if not state.target_count or state.context not in {"new_token", "flag"}:
+        return []
 
-    if connect_context.context == "flag" and connect_context.target_count > 0:
-        return _mcp_connect_flag_completions(connect_context.partial)
-
-    return []
-
-
-def _mcp_connect_flag_completions(
-    partial: str,
-    *,
-    start_position: int | None = None,
-) -> list[Completion]:
-    return _flag_completions(
-        partial,
-        mcp_connect_flag_descriptions(),
-        start_position=start_position,
+    mode = (
+        completer._configured_mcp_auth_mode(state.first_target)
+        if allow_saved and state.target_count == 1
+        else None
     )
+    exclude = set(state.flags)
+    if mode is not None:
+        exclude.update(ad_hoc)
+        oauth = mode in {"auto", "headers_auto", "oauth"}
+    else:
+        oauth = state.first_target.lower().startswith(("http://", "https://"))
+        if not oauth:
+            exclude.add("--auth")
+    if not oauth or state.flags.intersection({"--oauth", "--no-oauth", "--auth"}):
+        exclude.update(("--oauth", "--no-oauth"))
+    if "--oauth" in state.flags:
+        exclude.add("--auth")
+    flags = {
+        flag: description
+        for flag, description in mcp_connect_flag_descriptions().items()
+        if connect_flag_name(flag) not in exclude
+    }
+    return _flag_completions(partial, flags)
 
 
 def _subcommand_completions(
@@ -1207,6 +1228,29 @@ def _model_command_completions(
     )
 
 
+def _mcp_config_completions(completer: "AgentCompleter", partial: str) -> list[Completion]:
+    config = getattr(completer._current_agent_object(), "mcp_config", None)
+    if not isinstance(config, McpConfig):
+        return []
+    selector, space, flag = partial.rpartition(" ")
+    if space and (not flag or flag.startswith("-")):
+        try:
+            if len(split_commandline(selector, syntax="posix")) == 1:
+                return _flag_completions(flag, MCP_CONFIG_FLAGS)
+        except ValueError:
+            return []
+    return [
+        Completion(
+            join_commandline([server.label], syntax="posix"),
+            start_position=-len(partial),
+            display=server.label,
+            display_meta=completer._format_mcp_server_meta(server.description) or "No description",
+        )
+        for server in config.servers()
+        if starts_with_casefold(server.label, partial) or starts_with_casefold(server.key, partial)
+    ]
+
+
 def _mcp_cache_completions(completer: "AgentCompleter", remainder: str) -> list[Completion]:
     action, space, partial = remainder.partition(" ")
     if not space:
@@ -1240,6 +1284,7 @@ def _mcp_prefix_completion(
             lambda owner, partial: owner._complete_configured_mcp_servers(partial, use_labels=True),
         ),
         ("/mcp cache ", _mcp_cache_completions),
+        ("/mcp config ", _mcp_config_completions),
         ("/mcp disconnect ", _complete_mcp_connections),
         ("/mcp reconnect ", _complete_mcp_connections),
         ("/mcp connect ", _mcp_connect_completions),

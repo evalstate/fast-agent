@@ -14,6 +14,7 @@ from mcp.types import (
     ToolsCapability,
 )
 from rich.cells import cell_len
+from rich.console import Console
 
 from fast_agent.mcp.aggregator_status import ServerStatus, ToolCacheSnapshot
 from fast_agent.mcp.app_integrations.models import AppServerConfig
@@ -41,6 +42,26 @@ from fast_agent.ui.live.styles import ASCII_GLYPHS, UNICODE_GLYPHS
 
 if TYPE_CHECKING:
     from fast_agent.commands.mcp_command_intents import ToolsCacheQuery
+
+
+def test_oauth_configuration_and_verified_connection_are_distinct_without_color() -> None:
+    console = Console()
+    status = ServerStatus(server_name="docs", auth_mode="oauth", is_connected=True)
+    colors = []
+    for verified in (False, True):
+        status.oauth_succeeded = verified
+        colored = build_mcp_view_lines("docs", status, tab="connection", no_color=False)
+        plain = build_mcp_view_lines("docs", status, tab="connection", no_color=True)
+        auth = next(line for line in colored if "OAuth" in line.plain)
+        unstyled = next(line for line in plain if "OAuth" in line.plain)
+        assert auth.plain == unstyled.plain
+        offset = auth.plain.index("Signed in" if verified else "Configured")
+        assert unstyled.get_style_at_offset(console, offset).color is None
+        colors.append(auth.get_style_at_offset(console, offset).color)
+        explanation = " ".join(line.plain for line in plain)
+        assert ("Signed in" in explanation) is verified
+        assert ("Configured" in auth.plain) is not verified
+    assert all(colors) and colors[0] != colors[1]
 
 
 def _make_full_nuance_statuses() -> dict[str, ServerStatus]:
@@ -326,7 +347,8 @@ def test_mcp_server_sheet_responsive_widths_height_stability_and_ansi16_discipli
     )
     for token in (
         "https://api.githubcopilot.com/mcp",
-        "oauth",
+        "OAuth",
+        "Configured",
         "optimistic",
         "server primitives",
         "extensions & features",
@@ -674,6 +696,50 @@ def test_mcp_server_sheet_shared_chrome_hints_and_empty_state() -> None:
     empty_plain = format_hints_plain(empty_sheet.frame().hints)
     assert "c connect" in empty_plain
     assert "esc close" in empty_plain
+
+
+@pytest.mark.asyncio
+async def test_mcp_config_jump_uses_server_key_and_stays_read_only_mid_turn() -> None:
+    visits: list[str | None] = []
+
+    async def visit(key: str | None) -> str | None:
+        visits.append(key)
+        return key
+
+    busy = True
+    sheet = McpServerSheet({}, open_config=visit, is_turn_active=lambda: busy)
+    for event in (KeyEvent("enter"), TextEvent("c")):
+        step = sheet.handle(event)
+        assert step and not step.done and step.effect is None
+    assert all(h.key != "c" for h in sheet.frame().hints)
+    step = sheet.handle(KeyEvent("f5"))
+    assert step and step.effect
+    await step.effect()
+    assert visits == [None]
+    busy = False
+    step = sheet.handle(TextEvent("c"))
+    assert step and step.result == "/connect"
+
+    status = ServerStatus(
+        server_key="work",
+        server_name="Docs team",
+        is_connected=True,
+        transport="http",
+        endpoint="https://example.net/v1/mcp",
+        oauth_succeeded=True,
+    )
+    sheet = McpServerSheet({"Docs team": status}, open_config=visit)
+    row = sheet.frame().rows[0]
+    assert "OAuth" in row.meta and "example.net" in row.meta
+    sheet.handle(KeyEvent("enter"))
+    detail = sheet.frame().detail
+    assert detail is not None
+    assert any("OAuth" in line.plain and "Signed in" in line.plain for line in detail.lines)
+    step = sheet.handle(KeyEvent("f5"))
+    assert step and step.effect
+    await step.effect()
+    assert visits == [None, "work"]
+    assert sheet.frame().tabs
 
 
 @pytest.mark.asyncio

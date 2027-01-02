@@ -10,10 +10,10 @@ social:
 
 # Connect to MCP Servers
 
-For convenience, **`fast-agent`** lets you connect to MCP Servers with command
-line switches or runtime commands. Use `/connect <name>` or `/mcp attach <name>`
-for a server in the configured registry. Use `/connect <target>` or
-`/mcp connect <target>` for an ad-hoc URL, package, or stdio command.
+Use `/connect` for both saved servers and new connections. It looks for a
+configured name first, then treats an unknown name as an ad-hoc target.
+To accept only a saved name, use `/mcp attach <name>`. To skip the lookup
+for a URL, package, or stdio command, use `/mcp connect <target>`.
 
 From the command line:
 
@@ -164,7 +164,7 @@ mcp:
 
 `target` is mutually exclusive with the expanded source fields `transport`,
 `url`, `command`, `args`, and `connector_id`. Other settings such as `headers`,
-`auth`, `protocol_mode`, and `load_on_start` can accompany a `target`.
+`auth`, `protocol_mode`, `load_on_start`, and `auto_connect` can accompany a `target`.
 
 `target` must be a pure target string (URL/package/command only). Do not embed
 fast-agent CLI flags like `--auth`/`--oauth` inside `target`; use `headers` and
@@ -230,6 +230,7 @@ not accept this setting.
 
 - `/mcp list` lists attached servers and configured servers that remain detached.
 - `/mcp status` shows detailed protocol, transport, health, activity, and capability status.
+- `/mcp config <name>` shows server metadata as JSON without connecting. It identifies npx and uvx launchers but omits endpoints, package names, arguments, environment and credentials.
 - `/mcp cache` opens the Cache tab in the live UI or shows a local report in text clients. Opening it does not contact the servers.
 - `/mcp cache refresh [server]` fetches fresh tool definitions.
 - `/mcp cache clear [server]` deletes the disk entry only. It doesn't reset the active catalog or what the model has seen.
@@ -247,7 +248,146 @@ Quote the full label, for example `/mcp cache refresh "docs [internal]"`.
 
 In the terminal and ACP, bare `/mcp` is a shortcut for detailed status. Both
 surfaces expose `/mcp list` for inventory and top-level `/connect` for
-configured names and ad-hoc targets.
+configured names and ad-hoc targets. For a bearer token, reference a variable
+in fast-agent's environment instead of pasting its value into the prompt:
+
+```text
+/connect --name docs --auth ${DOCS_TOKEN} https://example.org/mcp
+```
+
+### Manage server entries in Live
+
+Open `/mcp` to see live connections. Press **F5** (or **Ctrl+X** then **5**)
+to open **MCP Config** on the selected server. **Esc** returns to `/mcp`.
+From the composer, use **F5 → Tab** to open **MCP Config** directly.
+
+- **Connect now:** In **MCP Config**, select a server and press **c**.
+  This uses the saved settings and leaves your draft alone. The result appears
+  in the panel. **Esc** cancels a connection in progress.
+- **Review options first:** When nothing is connected, press **Enter** on a
+  saved entry in `/mcp` to put `/connect <name>` in the composer. Press
+  **Enter** again to connect as-is, or use **↑/↓** and **Tab** to add an
+  option such as `--timeout 30`. Typing a saved name followed by a space
+  opens the same menu. Press **c** in `/mcp` to enter a different target.
+
+For HTTP and SSE, **MCP Config** shows the URL without credentials, query
+strings or fragments, and masks suspicious path segments. It separates the
+OAuth setting from your sign-in status:
+
+- **OAuth: Enabled by default** means there’s no explicit OAuth setting.
+  fast-agent can ask you to [sign in](mcp-oauth.md#sign-in-during-a-tool-call)
+  if the server requires it, including on a protected tool call.
+- **OAuth: Configured** means OAuth is explicitly enabled. It doesn't mean
+  you've signed in. Other HTTP headers can be present in either mode.
+- **Saved login:** Press **v** to check the OS keyring for this server.
+  This can trigger a system prompt. A saved login may have expired. The check
+  doesn't contact the server, show a token or start a sign-in.
+- **OAuth: Signed in** means the server accepted an OAuth-authenticated request
+  on this connection. After disconnecting, you may see **signed in earlier this session**.
+
+Opening **MCP Config** alone never reads stored credentials or connects.
+Use `/connect <name> --oauth` to start OAuth at connection time, or `--no-oauth`
+to skip it for one connection. These flags don't change the saved entry.
+Local commands don't use OAuth.
+
+Press **a** to add an entry. Choose a short name for `/connect`, then
+**Tab** between fields. On **Type**, use
+**←/→** or **Space** to choose the connection:
+
+| Type | What to enter | Example |
+| --- | --- | --- |
+| HTTP | Exact HTTP(S) endpoint, including its path | `https://example.org/mcp` |
+| npx | npm package and optional arguments | `-y @modelcontextprotocol/server-everything` |
+| uvx | Python package and optional arguments | `mcp-server-fetch` |
+
+For npx and uvx, omit the launcher itself and quote arguments containing spaces.
+By default **Enter** saves a detached entry for this agent only. **Esc** discards the draft.
+Nothing is downloaded, executed or contacted when you save. Review the package
+or endpoint before pressing **c** to connect or running `/connect <name>`.
+Keep secrets out of endpoints, arguments and descriptions.
+
+Use the last field to pass **one environment variable** to a trusted server.
+Set it in the environment before starting fast-agent. Both `$NAME` and
+`${NAME}` work. The editor checks that the variable is set and nonempty.
+
+| Field | Enter | Result |
+| --- | --- | --- |
+| **HTTP header** | `${DOCS_TOKEN}` | `Authorization: Bearer ${DOCS_TOKEN}` |
+| **HTTP header** | `X-API-Key: ${DOCS_KEY}` | Sends the key in `X-API-Key` instead |
+| **Environment** (npx/uvx) | `${DOCS_KEY}` | Passes `DOCS_KEY` to the package |
+| **Environment** (npx/uvx) | `API_KEY=${DOCS_KEY}` | Passes `DOCS_KEY` under the name `API_KEY` |
+
+Leave the HTTP header blank for automatic OAuth. For multiple headers or variables, other
+auth settings, or endpoints with query parameters, edit the YAML file.
+
+You can also paste an MCP Server Card or an AI Catalog entry with inline
+`data` into the add form. Review the suggested name, description and public
+HTTPS endpoint before saving. This only fills in the form: it doesn't verify
+the publisher, follow links, import headers or install packages.
+For linked cards or larger catalogs use `/discover <url>`.
+
+- **e** opens the selected entry with the cursor in **Description**. For a saved
+  server, **Source** shows where it came from and **Save to** defaults to that
+  **Project** or **Global** file. Press **Enter** to review the path and changes,
+  then **Enter** again to write. Choose **Session** for a temporary override
+  instead. An existing session override stays temporary unless you select the file.
+- Leave **Connection** on **Keep** to preserve the target and credentials.
+  To change the target, disconnect first with `/mcp disconnect <name>`, then
+  **Tab** to **Connection** and press **Space** to select **Replace**. Enter
+  the new target and any variable reference. A replacement doesn't inherit
+  credentials. Edit existing file-backed credentials in YAML.
+- **x**, then **Enter**, removes a session entry, revealing any original
+  definition underneath it. On a file-backed server it hides the entry instead.
+  **r** restores the last hidden entry.
+
+### Save an ad-hoc connection
+
+After `/connect`, open **F5 → MCP Config**, select the attached server and press **e**.
+**Tab** to **Save to** and use **←/→** or **Space** to choose:
+
+- **Session** (default): keep the edit with this agent. F5 session targets
+  aren't written to YAML or restored on resume.
+- **Project**: write to the active configuration file, normally
+  `.fast-agent/fast-agent.yaml`.
+- **Global**: make the shortcut available across projects, normally in
+  `~/.fast-agent/fast-agent.yaml`.
+
+For a file, **Tab** to **Auto-connect** and press **Space** to turn it on if
+you want the server to start on future interactive launches. It defaults to
+**Off**. **Tab** again for **HTTP header** or **Environment**. A plain
+`/connect --auth $DOCS_TOKEN` reference fills in the Bearer header for you.
+Clear it with **Ctrl+U** to omit it.
+
+Press **Enter** to review the path, target, variable reference and startup
+choice, then **Enter** to write or **Esc** to go back. YAML stores `${NAME}`,
+not the resolved value. The current connection stays open and unchanged.
+To turn auto-connect off later, edit the entry and set **Auto-connect** to **Off**.
+
+The editor can copy HTTP endpoints without embedded credentials, queries or
+fragments, and simple `npx` or `uvx` package launches (including `npx -y`).
+It never copies literal tokens, references with fallback values, or credentials
+from the running transport. For arbitrary commands or extra command arguments,
+add a new entry manually instead of copying a running process.
+Existing file entries can be updated in their own file, not silently moved
+between projects and the global config. **x** never deletes YAML.
+`--no-home` disables file saves in this editor.
+
+### Edit a server description
+
+You can also inspect a server or edit its description at the prompt and
+through `slash_command` when harness tools are enabled:
+
+```text
+/mcp config docs
+/mcp config docs --description "Project API documentation"
+/mcp config docs --reset
+```
+
+The override appears in the harness and server completions. It doesn't rename
+the server, change its connection or write to your configuration files.
+Use `--reset` or save an empty **Session** description to restore the configured
+description. To make it permanent, use **Save to** in the editor or set
+`description` in the server definition.
 
 ### Global shortcuts for `/connect`
 
@@ -267,9 +407,26 @@ Type `/connect ` (including the space) or `/mcp attach ` to see detached
 servers marked `global`. The menu shows the optional `description` and a
 redacted URL; Tab inserts only the shortcut (for example, `hf`).
 
-Global entries never start automatically. A project definition with the same
-name replaces the entire entry, including credentials. Put matching headers in the global
-`fast-agent.secrets.yaml`, not in the project.
+Global shortcuts are on demand by default. To start a trusted server on
+interactive launches, set `auto_connect: true` on that entry, for example:
+
+```yaml
+mcp:
+  servers:
+    docs:
+      target: https://example.org/mcp
+      auto_connect: true
+```
+
+This adds the server to the primary interactive agent's selection alongside
+`--servers`. It doesn't implicitly add servers to one-shot runs, `serve`,
+multi-model fanout or delegated workers. `load_on_start: false` still defers a
+selected server. Setting only `load_on_start: true` does not opt a global
+shortcut in.
+
+A project definition with the same name replaces the entire global entry,
+including the startup choice and credentials. Put matching headers in the
+global `fast-agent.secrets.yaml`, not in the project.
 
 `--no-home` skips these shortcuts. If set, `FAST_AGENT_HOME` replaces
 `~/.fast-agent` as the global directory. When that directory is itself the
@@ -548,7 +705,7 @@ mcp:
       read_transport_sse_timeout_seconds: 300
       # request headers for connection
       headers:
-        Authorization: "Bearer <secret>"
+        Authorization: "Bearer ${EXAMPLE_TOKEN}"
 
     # name used in agent servers array
     server_three:

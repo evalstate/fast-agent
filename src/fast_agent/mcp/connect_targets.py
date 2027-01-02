@@ -34,14 +34,14 @@ McpProtocolMode = Literal["auto", "modern", "legacy"]
 
 MCP_CONNECT_FLAG_DESCRIPTIONS: dict[str, str] = {
     "--name": "set attached server name",
-    "-n": "set attached server name",
-    "--auth": "set bearer token for URL servers",
     "--timeout": "set startup timeout in seconds",
+    "--oauth": "start OAuth on connect; browser sign-in if needed",
+    "--no-oauth": "skip OAuth for this connection",
+    "--auth": "send a Bearer token from ${TOKEN} to this URL",
     "--protocol": "set MCP protocol mode: auto, modern, or legacy",
-    "--oauth": "enable oauth flow",
-    "--no-oauth": "disable oauth flow",
     "--reconnect": "force reconnect and refresh tools",
-    "--no-reconnect": "disable reconnect-on-disconnect",
+    "--no-reconnect": "do not reconnect if the connection drops",
+    "-n": "set attached server name",
 }
 _NPX_PACKAGE_VALUE_OPTIONS = frozenset({"--package", "-p"})
 _UVX_PACKAGE_VALUE_OPTIONS = frozenset({"--from"})
@@ -58,34 +58,41 @@ def _rewrite_shell_single_quotes_for_windows(text: str) -> str:
     )
 
 
+def _bare_token(raw_value: str) -> str:
+    token = raw_value.strip()
+    return token[7:].strip() if token.casefold().startswith("bearer ") else token
+
+
+def _env_reference(value: str) -> tuple[str, str | None] | None:
+    if match := _AUTH_ENV_BRACED_RE.fullmatch(value):
+        return match["name"], match["default"]
+    if match := _AUTH_ENV_SIMPLE_RE.fullmatch(value):
+        return match["name"], None
+    return None
+
+
+def connect_env_name(value: str, *, allow_bearer: bool = False) -> str | None:
+    """Only a plain reference can be saved. Never retain a literal or a fallback."""
+    reference = _env_reference(_bare_token(value) if allow_bearer else value)
+    if reference is None:
+        return None
+    name, default = reference
+    return name if default is None else None
+
+
 def resolve_connect_auth_token(raw_value: str) -> str:
     """Normalize an auth token and resolve supported environment references."""
-    normalized = strip_to_none(raw_value) or ""
-    if strip_casefold(normalized).startswith("bearer "):
-        normalized = strip_to_none(normalized[7:]) or ""
+    normalized = _bare_token(raw_value)
     if not normalized:
         raise ValueError("Missing value for --auth")
-
-    match = _AUTH_ENV_BRACED_RE.match(normalized)
-    if match:
-        env_name = match.group("name")
-        default = match.group("default")
-        resolved = os.environ.get(env_name)
-        if resolved is not None:
-            return resolved
-        if default is not None:
-            return default
-        raise ValueError(f"Environment variable '{env_name}' is not set")
-
-    match = _AUTH_ENV_SIMPLE_RE.match(normalized)
-    if match:
-        env_name = match.group("name")
-        resolved = os.environ.get(env_name)
-        if resolved is None:
-            raise ValueError(f"Environment variable '{env_name}' is not set")
-        return resolved
-
-    return normalized
+    reference = _env_reference(normalized)
+    if reference is None:
+        return normalized
+    name, default = reference
+    resolved = os.environ.get(name, default)
+    if resolved is None:
+        raise ValueError(f"Environment variable '{name}' is not set")
+    return resolved
 
 
 def _split_connect_command_text(
@@ -606,21 +613,44 @@ def _reject_bare_domain(command: str) -> None:
         )
 
 
-def parse_connect_command_tokens(tokens: Sequence[str]) -> ParsedMcpConnectRequest:
+def parse_connect_command_tokens(
+    tokens: Sequence[str], *, resolve_configured_name: bool = False
+) -> ParsedMcpConnectRequest:
     if not tokens:
         raise ValueError("Connection target is required")
 
     options = _ConnectOptionState()
-    target_slice = _split_connect_options_from_target(tokens, options)
-    target_tokens = _consume_trailing_connect_options(target_slice, options)
-
-    target = _normalize_target_tokens(target_tokens, server_name=options.server_name)
-    if target.mode == "stdio" and target.command:
-        # parse_connect_command_text defers errors for configured-name candidates.
-        _reject_bare_domain(target.command)
+    candidate = tokens[0] if resolve_configured_name and len(tokens) == 1 else None
+    parse_error = None
+    try:
+        target_slice = _split_connect_options_from_target(tokens, options)
+        target_tokens = _consume_trailing_connect_options(target_slice, options)
+        # A saved key can itself look like a launcher or domain. Attach options
+        # such as --timeout must not change which server the picker selected.
+        if (
+            resolve_configured_name
+            and len(target_tokens) == 1
+            and options.server_name is None
+            and options.auth_token is None
+            and options.protocol_mode is None
+        ):
+            candidate = target_tokens[0]
+        target = _normalize_target_tokens(target_tokens, server_name=options.server_name)
+        if target.mode == "stdio" and target.command:
+            _reject_bare_domain(target.command)
+    except ValueError as exc:
+        if candidate is None:
+            raise
+        # Defer the target error until the runtime has checked for this exact name.
+        if len(tokens) == 1:
+            options = _ConnectOptionState()  # A flag-like key is not itself an option.
+        target = _stdio_target(mode="stdio", command=candidate, args=(), server_name=None)
+        parse_error = str(exc)
 
     return ParsedMcpConnectRequest(
         target=target,
+        configured_name_candidate=candidate,
+        configured_name_parse_error=parse_error,
         options=McpConnectOptions(
             auth_token=options.auth_token,
             timeout_seconds=options.timeout_seconds,
@@ -722,31 +752,7 @@ def parse_connect_command_text(
     resolve_configured_name: bool = False,
 ) -> ParsedMcpConnectRequest:
     tokens = _split_connect_command_text(text, syntax=syntax)
-    candidate = tokens[0] if resolve_configured_name and len(tokens) == 1 else None
-    try:
-        request = parse_connect_command_tokens(tokens)
-    except ValueError as exc:
-        if candidate is None:
-            raise
-        return ParsedMcpConnectRequest(
-            target=_stdio_target(
-                mode="stdio",
-                command=candidate,
-                args=(),
-                server_name=None,
-            ),
-            options=McpConnectOptions(
-                auth_token=None,
-                timeout_seconds=None,
-                protocol_mode=None,
-                trigger_oauth=None,
-                reconnect_on_disconnect=None,
-                force_reconnect=False,
-            ),
-            configured_name_candidate=candidate,
-            configured_name_parse_error=str(exc),
-        )
-    return replace(request, configured_name_candidate=candidate) if candidate else request
+    return parse_connect_command_tokens(tokens, resolve_configured_name=resolve_configured_name)
 
 
 def render_normalized_target(
@@ -755,6 +761,34 @@ def render_normalized_target(
     syntax: CommandLineSyntax = "auto",
 ) -> str:
     return join_commandline(_render_target_argv(target), syntax=syntax)
+
+
+def display_mcp_endpoint(url: str) -> str | None:
+    """Display an HTTP endpoint without credentials, query parameters or fragments."""
+    if not url.isprintable() or "\\" in url:
+        return None
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not host or any(c.isspace() for c in host):
+        return None
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None:
+        authority += f":{port}"
+    # Webhook-style URLs sometimes put a secret in the path itself. Retain
+    # ordinary route segments, but stop before credential markers or opaque IDs.
+    path = []
+    for part in parsed.path.split("/"):
+        if not re.fullmatch(r"[A-Za-z0-9._~-]{0,32}", part) or re.search(
+            r"(?i)(?:secret|password|token|api[-_]?key|^sk[-_]|^ghp_)", part
+        ):
+            path.append("…")
+            break
+        path.append(part)
+    return urlunsplit((parsed.scheme, authority, "/".join(path), "", ""))
 
 
 def redact_mcp_url(url: str) -> str:
@@ -1031,7 +1065,9 @@ __all__ = [
     "render_connect_request",
     "render_normalized_target",
     "render_redacted_target",
+    "display_mcp_endpoint",
     "redact_mcp_url",
+    "connect_env_name",
     "resolve_connect_auth_token",
     "resolve_target_entry",
 ]

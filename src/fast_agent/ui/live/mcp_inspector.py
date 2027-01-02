@@ -12,6 +12,7 @@ from rich.text import Text
 
 from fast_agent.mcp.skills_extension import server_supports_directory_read
 from fast_agent.ui.live.markdown import _wrap_cell_text
+from fast_agent.ui.live.mcp_auth import auth_parts
 from fast_agent.ui.live.styles import (
     GlyphSet,
     no_color_enabled,
@@ -1759,12 +1760,9 @@ def _render_connection_view_section(
                     "client", cli_label, no_color=no_color, value_slot="text", col_width=left_w
                 )
             )
-    if status.auth_mode:
-        left_kv.extend(
-            _kv_wrapped(
-                "auth", status.auth_mode, no_color=no_color, value_slot="text", col_width=left_w
-            )
-        )
+    auth_label, auth = auth_parts(status.auth_mode, oauth_succeeded=status.oauth_succeeded)
+    if auth:
+        left_kv.extend(_kv_parts(auth_label, auth, no_color=no_color, col_width=left_w))
 
     right_kv: list[Text] = []
     proto_parts: list[tuple[str, str]] = [(status.protocol_version or "unknown", "text")]

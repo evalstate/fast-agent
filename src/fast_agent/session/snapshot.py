@@ -1303,15 +1303,25 @@ def _capture_card_provenance(agent: "AgentProtocol") -> list[SessionCardProvenan
     return [SessionCardProvenanceRef(ref=str(_normalize_path_in_memory(source_path)))]
 
 
+def _session_only_mcp_names(agent: "AgentProtocol") -> set[str]:
+    """A live editor target may shadow a different server under the same name on resume."""
+    from fast_agent.mcp.server_config import McpConfig
+
+    config = getattr(_unwrap_history_agent(agent), "mcp_config", None)
+    return config.session_attachment_names() if isinstance(config, McpConfig) else set()
+
+
 def _capture_attachment_refs(agent: "AgentProtocol") -> list[SessionAttachmentRef]:
     refs: list[SessionAttachmentRef] = []
     list_servers = getattr(agent, "list_attached_mcp_servers", None)
     if callable(list_servers):
         servers = list_servers()
         if isinstance(servers, Sequence) and not isinstance(servers, (str, bytes)):
+            temporary = _session_only_mcp_names(agent)
             refs.extend(
                 SessionAttachmentRef(ref=f"mcp_server:{server_name}")
                 for server_name in sorted(server for server in servers if isinstance(server, str))
+                if server_name not in temporary
             )
     if isinstance(agent, AgentBackedToolProvider):
         child_names = sorted(
@@ -1367,9 +1377,10 @@ def _capture_http_mcp_servers(agent: "AgentProtocol") -> list[SessionHttpMcpServ
     if not isinstance(configs, Mapping):
         return []
 
+    temporary = _session_only_mcp_names(source_agent)
     snapshots: list[SessionHttpMcpServerSnapshot] = []
     for server_name, config in sorted(configs.items()):
-        if not isinstance(server_name, str):
+        if not isinstance(server_name, str) or server_name in temporary:
             continue
         if config.management != "client":
             continue
@@ -1402,8 +1413,11 @@ def _capture_event_subscriptions(
         return []
     subscriptions = source_agent.aggregator.list_active_event_subscriptions()
 
+    temporary = _session_only_mcp_names(source_agent)
     snapshots: list[SessionEventSubscriptionSnapshot] = []
     for subscription in subscriptions:
+        if subscription.server_name in temporary:
+            continue
         snapshots.append(
             SessionEventSubscriptionSnapshot(
                 server=subscription.server_name,

@@ -42,6 +42,8 @@ type SteeringChoice = Literal["steer", "queue"]
 
 type TurnKind = Literal["user", "command", "wake", "peer"]
 
+type SheetKind = Literal["user", "nested", "blocking"]
+
 type LivePhase = Literal[
     "idle",
     "sending",

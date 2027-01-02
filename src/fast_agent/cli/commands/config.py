@@ -119,6 +119,11 @@ def show_mcp_config(
         if view == "source"
         else {"servers": mcp.effective_server_view()}
     )
+    # A custom HTTP header may carry an environment secret under any name.
+    # Keep the names for diagnostics, never print the resolved values.
+    for server in payload.get("servers", {}).values():
+        if headers := server.get("headers"):
+            server["headers"] = dict.fromkeys(headers, "[REDACTED]")
     output = YAML()
     output.default_flow_style = False
     output.dump({"mcp": payload}, sys.stdout)

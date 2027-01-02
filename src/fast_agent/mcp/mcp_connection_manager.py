@@ -169,6 +169,8 @@ class ServerConnection:
         self._oauth_wait_accumulated_seconds = 0.0
         self._oauth_callback_timed_out = False
         self._auth_challenge_received = False
+        self.trigger_oauth: bool | None = None
+        self.oauth_succeeded = False
         self._oauth_abort_event = threading.Event()
         self._stdio_stderr_lines: deque[str] = deque(maxlen=STDIO_STDERR_BUFFER_LINES)
         self._lifecycle_cancel_scope: CancelScope | None = None
@@ -300,6 +302,9 @@ class ServerConnection:
 
     def recent_stdio_stderr_lines(self) -> tuple[str, ...]:
         return tuple(self._stdio_stderr_lines)
+
+    def record_oauth_result(self, succeeded: bool) -> None:
+        self.oauth_succeeded = succeeded
 
     async def capture_http_response(self, response: httpx2.Response) -> None:
         """Capture public HTTP response metadata before SDK normalization."""
@@ -1131,6 +1136,7 @@ class MCPConnectionManager(ContextDependent):
             ),
             callback_runtime=connection_callback_runtime,
         )
+        server_conn.trigger_oauth = trigger_oauth
         server_conn_holder.append(server_conn)
 
         if transport_metrics is not None:
@@ -1211,6 +1217,7 @@ class MCPConnectionManager(ContextDependent):
                 no_home=self.server_registry.no_home,
                 stderr_line_handler=server_conn.record_stdio_stderr,
                 http_response_handler=server_conn.capture_http_response,
+                oauth_result_handler=server_conn.record_oauth_result,
                 oauth_event_handler=self._build_oauth_event_handler(
                     server_conn, oauth_event_handler
                 ),

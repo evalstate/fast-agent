@@ -2357,6 +2357,7 @@ def render_inspector_lines(
                 lines.extend(_wrap_cell_text(Text(f"  {tools} · {activity}", style=muted), cols))
         else:
             lines.append(_fit_line(Text("no MCP servers attached", style=muted), cols))
+            lines.extend(_wrap_cell_text(Text("  /connect · F5 MCP Config", style=strong), cols))
 
         ptc_status = "enabled" if world.ptc_enabled else "disabled"
         keys_str = ", ".join(

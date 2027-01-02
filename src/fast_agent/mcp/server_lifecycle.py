@@ -209,6 +209,12 @@ class ServerLifecycle:
             {key: (display_name(key), entry.phase, entry.failure) for key, entry in entries.items()}
         )
 
+    def deselect(self, key: str) -> None:
+        """A session edit replaces a cold definition, never a live connection or startup job."""
+        if self.phase(key) not in (ServerPhase.CONFIGURED, ServerPhase.DETACHED):
+            raise ValueError("Disconnect the server before changing its target.")
+        self._entries.pop(key, None)
+
     def set_providers(self, keys: Iterable[str]) -> None:
         providers = dict.fromkeys(keys, _Entry(ServerPhase.PROVIDER))
         local = {k: s for k, s in self._entries.items() if s.phase is not ServerPhase.PROVIDER}

@@ -11,6 +11,7 @@ from fast_agent.commands.mcp_command_intents import (
     MCP_TOP_LEVEL_ACTIONS,
     is_mcp_server_name_action,
     parse_mcp_cache_tokens,
+    parse_mcp_config_tokens,
     parse_mcp_no_args_tokens,
     parse_mcp_server_name_tokens,
 )
@@ -62,6 +63,7 @@ from fast_agent.ui.command_payloads import (
     LoadPromptCommand,
     McpAttachCommand,
     McpCacheCommand,
+    McpConfigCommand,
     McpConnectCommand,
     McpDisconnectCommand,
     McpListCommand,
@@ -174,7 +176,15 @@ def _parse_mcp_cache_command(tokens: list[str], _remainder: str) -> CommandPaylo
     return McpCacheCommand(argument=argument)
 
 
+def _parse_mcp_config_command(tokens: list[str], _remainder: str) -> CommandPayload:
+    try:
+        return McpConfigCommand(argument=parse_mcp_config_tokens(tokens))
+    except ValueError as exc:
+        return CommandError(str(exc))
+
+
 _MCP_TOKEN_PARSERS: dict[str, _McpTokenParser] = {
+    "config": _parse_mcp_config_command,
     "cache": _parse_mcp_cache_command,
     "list": _parse_mcp_list_command,
     "status": _parse_mcp_status_command,

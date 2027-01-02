@@ -727,7 +727,10 @@ async def test_connect_alias_explicit_name_keeps_target_ad_hoc() -> None:
 
 
 @pytest.mark.asyncio
-async def test_connect_alias_attaches_configured_name_that_looks_like_target_syntax() -> None:
+@pytest.mark.parametrize("command", ["npx", "npx --oauth --timeout 12"])
+async def test_connect_alias_attaches_configured_name_that_looks_like_target_syntax(
+    command: str,
+) -> None:
     manager = _Runtime()
     ctx = CommandContext(
         agent_provider=_Provider(),
@@ -744,7 +747,7 @@ async def test_connect_alias_attaches_configured_name_that_looks_like_target_syn
             )
         ),
     )
-    request = parse_connect_command_text("npx", resolve_configured_name=True)
+    request = parse_connect_command_text(command, resolve_configured_name=True)
 
     outcome = await mcp_runtime.handle_mcp_connect(
         ctx,
@@ -756,6 +759,9 @@ async def test_connect_alias_attaches_configured_name_that_looks_like_target_syn
 
     assert _outcome_text(outcome) == "npx connected · 1 tool · 1 prompt"
     assert manager.last_config is None
+    if "--oauth" in command:
+        assert manager.last_options is not None and manager.last_options.trigger_oauth
+        assert manager.last_options.startup_timeout_seconds == 12
 
 
 @pytest.mark.asyncio

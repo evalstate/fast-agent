@@ -7,6 +7,7 @@ from fast_agent.mcp.connect_targets import (
     build_server_config_from_target,
     connect_flag_name,
     connect_flag_requires_value_token,
+    display_mcp_endpoint,
     infer_server_name,
     mcp_connect_flag_descriptions,
     normalize_connect_config_target,
@@ -332,6 +333,19 @@ def test_parse_connect_command_text_rejects_duplicate_url_fast_agent_flags(
 def test_parse_connect_command_text_infers_mode(target_text: str, mode: str) -> None:
     request = parse_connect_command_text(target_text)
     assert request.target.mode == mode
+
+
+def test_display_endpoint_shows_routes_but_strips_credentials_and_opaque_paths() -> None:
+    assert (
+        display_mcp_endpoint("https://me:password@[::1]:9443/api/v1/mcp?key=value#fragment")
+        == "https://[::1]:9443/api/v1/mcp"
+    )
+    assert display_mcp_endpoint("http://host:8080/mcp/token/value") == "http://host:8080/mcp/…"
+    assert display_mcp_endpoint("https://host/mcp/" + "x" * 48) == "https://host/mcp/…"
+    assert display_mcp_endpoint("https://host/abc%2Fprivate") == "https://host/…"
+    assert display_mcp_endpoint("https://host:bad/mcp") is None
+    assert display_mcp_endpoint("https://user\\@host/mcp") is None
+    assert display_mcp_endpoint("https://host/mcp\ninjected") is None
 
 
 def test_render_connect_request_redacts_auth() -> None:

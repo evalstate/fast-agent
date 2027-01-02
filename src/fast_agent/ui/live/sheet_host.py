@@ -1269,11 +1269,13 @@ def layout_frame(
         line.append_text(frame.link_line)
         link_lines.append((truncate_text_cells(line, safe_cols, ellipsis=g.ellipsis), False))
 
-    prompt = (
-        _wrap_plain_with_indent(frame.prompt, width=safe_cols, first_prefix="  ", rest_prefix="  ")
-        if frame.prompt
-        else []
-    )
+    prompt: list[Text] = []
+    if frame.prompt:
+        message = frame.prompt if isinstance(frame.prompt, Text) else Text(frame.prompt)
+        prompt = [
+            Text("  ", style=text_s) + line
+            for line in _wrap_cell_text(message, max(8, safe_cols - 2))
+        ]
     min_body = 0 if frame.input_value is not None or (prompt and not frame.rows) else 1
     # Reserve a line for the question and, on small screens, its paging controls.
     max_chrome = max(0, budget - min_body - min(2, len(prompt)))
@@ -1312,7 +1314,7 @@ def layout_frame(
             controls = (("pageup", "PgUp"), ("", f"{page + 1}/{pages}"), ("pagedown", "PgDn"))
             pager = _control_bar(controls, min(30, safe_cols - 2), glyphs=g, no_color=no_color)
             header_lines.append((Text("  ") + pager, False))
-        header_lines.extend((Text(line, style=text_s), False) for line in prompt)
+        header_lines.extend((line, False) for line in prompt)
 
     top_lines = [*header_lines, *tab_lines, *query_lines, *input_lines, *link_lines]
     bottom_lines = [*echo_lines, *status_lines, *hint_lines]
@@ -1537,7 +1539,7 @@ def layout_frame(
         )
         return [*top_lines, *_pad_mid(narrow_body), *bottom_lines][:budget]
 
-    target_list = max(3, avail_mid * 2 // 5)
+    target_list = max(3, frame.min_list_rows, avail_mid * 2 // 5)
     fixed_list_slot = target_mid >= 8
     if fixed_list_slot:
         list_h = min(target_list, avail_mid - 2)
