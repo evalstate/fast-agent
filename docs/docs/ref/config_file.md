@@ -71,7 +71,7 @@ Enablement precedence (highest first):
 1. CLI `--ptc`, `--ptc-search` or `--ptc-all` to enable, or `--no-ptc` to disable.
 2. Model query `ptc=on|true|off|false`, for example `glm53flash?ptc=off`.
 3. YAML `ptc.enabled: true` or `false`.
-4. Model database default (see [PTC model defaults](#ptc-model-defaults)).
+4. On in supported local POSIX environments, with [model exceptions](#ptc-model-defaults).
 
 Omit `ptc.enabled` or set it to `null` to use model defaults. Limits and tool
 exposure settings are independent of enablement:
@@ -92,8 +92,7 @@ add this to your shell profile and restart fast-agent from that environment:
 export PTC__FUNCTION_PERSISTENCE=session
 ```
 
-This does **not** enable PTC itself. Use `--ptc` for a specific launch or
-`PTC__ENABLED=true` to default to PTC as well. The active YAML file takes
+This does **not** override the PTC enablement policy. The active YAML file takes
 precedence: `ptc.function_persistence: "off"` opts out, as does disabling PTC
 or type checking, or selecting profile names. An explicit incompatible
 `session` setting in that file is an error.

@@ -681,7 +681,7 @@ def test_deepseek_v4_flash_uses_learned_shell_contract() -> None:
 
     pro = ModelDatabase.get_model_params("deepseek-v4-pro")
     assert pro is not None
-    assert pro.ptc_enabled is False
+    assert pro.ptc_enabled is True
     assert pro.model_specific == ModelDatabase.MODEL_PREFERS_WRITER_EDITOR
     assert "write_text_file" in pro.model_specific
 

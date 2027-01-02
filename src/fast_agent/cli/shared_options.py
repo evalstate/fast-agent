@@ -294,7 +294,7 @@ class CommonAgentOptions:
             "--ptc/--no-ptc",
             help=(
                 "Enable or disable programmatic tool calling through a Python code tool "
-                "(local POSIX only). When omitted, use the model/configuration default."
+                "(on by default on supported local POSIX systems, with model exceptions)."
             ),
         )
 

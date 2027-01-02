@@ -133,8 +133,8 @@ that require reasoning but support multiple effort levels, `reasoning=off`
 or `none` selects the lowest effort. It doesn't turn reasoning off.
 Check `/model reasoning` for the effective setting.
 
-Some models use [programmatic tool calling](../../ref/config_file.md#ptc-model-defaults)
-by default. Use `--no-ptc` to call tools directly.
+[Programmatic tool calling](../../ref/config_file.md#ptc-model-defaults) is on by default
+on supported local POSIX systems. Use `--no-ptc` to call tools directly.
 
 ### Inference cost
 

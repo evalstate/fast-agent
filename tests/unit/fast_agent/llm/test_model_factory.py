@@ -1187,6 +1187,7 @@ def test_deepseek_hf_alias_resolves_to_fireworks_1214() -> None:
     "model",
     [
         "deepseek",
+        "deepseekpro",
         "deepseek-v4-flash",
         "deepseek-hf",
         "deepseek-hf-coreweave",
@@ -1195,14 +1196,9 @@ def test_deepseek_hf_alias_resolves_to_fireworks_1214() -> None:
         "hf.deepseek-ai/DeepSeek-V4-Flash-0731:baseten",
     ],
 )
-def test_deepseek_flash_defaults_to_ptc_unless_disabled(model: str) -> None:
+def test_deepseek_defaults_to_ptc_unless_disabled(model: str) -> None:
     assert ModelFactory.resolve_model_spec(model).resolve_ptc_enabled()
     assert not ModelFactory.resolve_model_spec(f"{model}?ptc=off").resolve_ptc_enabled()
-
-
-def test_deepseek_pro_keeps_ptc_opt_in() -> None:
-    assert not ModelFactory.resolve_model_spec("deepseekpro").resolve_ptc_enabled()
-    assert ModelFactory.resolve_model_spec("deepseekpro?ptc=on").resolve_ptc_enabled()
 
 
 def test_hf_routed_gpt_oss_alias_resolves_model_metadata():

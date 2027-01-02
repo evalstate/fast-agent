@@ -41,6 +41,7 @@ from fast_agent.utils.text import strip_casefold, strip_to_none
 if TYPE_CHECKING:
     from openai.types.shared import ChatModel
 
+DEFAULT_PTC_ENABLED: Final = True
 GPT_63_ASTRA_MODEL: Final["ChatModel"] = "gpt-6.3-astra"
 
 # GPT-5.6 and later keep a prompt cache for at least 30 minutes, so a managed-process
@@ -100,7 +101,7 @@ class ModelParameters(BaseModel):
     shell_tool_profile: ResolvedShellToolProfile | None = None
     """Optional model-specific shell contract selected when shell tool profile is auto."""
 
-    ptc_enabled: bool = False
+    ptc_enabled: bool = DEFAULT_PTC_ENABLED
     """Default programmatic tool calling policy; explicit CLI/model/config settings win."""
 
     ptc_tool_format: Literal["json", "freeform"] | None = None
@@ -611,6 +612,7 @@ class ModelDatabase:
     )
 
     FAST_AGENT_STANDARD = ModelParameters(
+        ptc_enabled=False,
         context_window=1000000,
         max_output_tokens=100000,
         tokenizes=TEXT_ONLY,
@@ -734,8 +736,6 @@ class ModelDatabase:
     )
 
     OPENAI_GPT_6_ASTRA = ModelParameters(
-        # PTC is on by default for the current Astra/Sol/Terra/Luna generation.
-        ptc_enabled=True,
         json_mode="schema",
         structured_tool_policy="always",
         context_window=272_000,
@@ -890,7 +890,6 @@ class ModelDatabase:
     # Opus and Sonnet 5.6 share always-on adaptive thinking and medium effort.
     ANTHROPIC_56 = _model_variant(
         ANTHROPIC_OPUS_55,
-        ptc_enabled=True,
         anthropic_task_budget_supported=True,
         anthropic_web_search_version="web_search_20260318",
         anthropic_web_fetch_version="web_fetch_20260318",
@@ -995,10 +994,8 @@ class ModelDatabase:
         shell_tool_name="Shell",
         shell_edit_tool="write_text_file",
     )
-    # Flash defaults to PTC, where the direct writer/editor contract does not apply.
     DEEPSEEK_V4_FLASH = _model_variant(
         DEEPSEEK_V4_PRO,
-        ptc_enabled=True,
         model_specific=PYTHON_SANDBOX_REMINDER,
     )
     DEEPSEEK_V41_FLASH = _model_variant(DEEPSEEK_V4_FLASH, tokenizes=[*OPENAI_VISION, "image/gif"])
@@ -1079,7 +1076,7 @@ class ModelDatabase:
     # streaming output cap here; larger outputs require long-decode continuation.
     # https://aistudio.google.com/docs/models/gemini-4-argon
     GEMINI_4_STANDARD = GEMINI_38_FLASH.model_copy(
-        update={"reasoning_effort_spec": GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC, "ptc_enabled": True}
+        update={"reasoning_effort_spec": GOOGLE_GEMINI_4_THINKING_LEVEL_SPEC}
     )
     # https://aistudio.google.com/docs/models/gemini-helium
     GEMINI_HELIUM = GEMINI_4_STANDARD.model_copy(
@@ -1168,9 +1165,8 @@ class ModelDatabase:
         model_specific="You have image understanding capabilities.",
     )
 
-    # K3.1 keeps K3's API limits and reasoning contract; PTC is validated on both routes.
-    KIMI_K31 = _model_variant(KIMI_K3, ptc_enabled=True)
-    KIMI_K31_HF = _model_variant(KIMI_K3_HF, ptc_enabled=True)
+    KIMI_K31 = KIMI_K3
+    KIMI_K31_HF = KIMI_K3_HF
 
     NEMOTRON_CASCADE_3 = ModelParameters(
         context_window=1_048_576,
@@ -1181,7 +1177,6 @@ class ModelDatabase:
         reasoning_effort_spec=GLM_REASONING_TOGGLE_SPEC,
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
-        ptc_enabled=True,
     )
 
     # Glimmer 1.5 has a 1M context and defaults to xhigh. Do not inherit
@@ -1225,7 +1220,6 @@ class ModelDatabase:
     NEMOCHONK_NANO = ModelParameters(
         context_window=1_048_576,
         max_output_tokens=262_144,
-        ptc_enabled=True,
         tokenizes=OPENAI_VISION,
         json_mode="schema",
         reasoning="reasoning_content",
@@ -1354,7 +1348,6 @@ class ModelDatabase:
     )
 
     GLM_5_3_FLASH = ModelParameters(
-        ptc_enabled=True,
         context_window=1_000_000,
         max_output_tokens=131072,
         tokenizes=ZAI_GLM_53_FLASH_MULTIMODAL,
@@ -1374,7 +1367,6 @@ class ModelDatabase:
         max_output_tokens=943_718,
         json_mode="schema",
         structured_tool_policy="defer",
-        ptc_enabled=True,
     )
 
     HY4_FLASH_DEV = ModelParameters(
@@ -1390,7 +1382,6 @@ class ModelDatabase:
     )
 
     HY4_HF = ModelParameters(
-        ptc_enabled=True,
         context_window=1_048_576,
         max_output_tokens=65536,
         tokenizes=OPENAI_VISION,
@@ -1509,7 +1500,6 @@ class ModelDatabase:
     )
 
     HF_PROVIDER_QWEN38_2_4T = ModelParameters(
-        ptc_enabled=True,
         context_window=1_000_000,
         max_output_tokens=131_072,
         tokenizes=TEXT_ONLY,
@@ -1533,7 +1523,6 @@ class ModelDatabase:
         compaction_trigger_tokens=300_000,
         default_provider=Provider.HUGGINGFACE,
         default_temperature=1.0,
-        ptc_enabled=True,
     )
 
     # Groq-hosted Qwen3.6-27B. Groq's OpenAI-compatible API returns reasoning in

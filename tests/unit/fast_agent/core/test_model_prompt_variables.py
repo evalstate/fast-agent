@@ -15,6 +15,7 @@ from fast_agent.core.instruction_utils import (
     build_agent_instruction_context,
 )
 from fast_agent.llm.model_factory import ModelFactory
+from fast_agent.ptc import PTC_BATCHING_INSTRUCTION
 from fast_agent.types import RequestParams
 
 if TYPE_CHECKING:
@@ -42,7 +43,10 @@ async def test_model_placeholders_follow_attachment_and_switch(
         assert agent.instruction == "Agent=parent Model=passthrough Provider=fast-agent"
 
         await agent.set_model("$models.primary")
-        assert agent.instruction == "Agent=parent Model=gpt-5-mini Provider=responses"
+        expected = "Agent=parent Model=gpt-5-mini Provider=responses"
+        if isinstance(agent, McpAgent) and agent.ptc_enabled:
+            expected += f"\n\n{PTC_BATCHING_INSTRUCTION}"
+        assert agent.instruction == expected
         assert agent.llm is not None
         assert agent.llm.instruction == agent.instruction
         assert agent.llm.default_request_params.system_prompt == agent.instruction
@@ -50,11 +54,11 @@ async def test_model_placeholders_follow_attachment_and_switch(
         await apply_instruction_context(
             [agent], {"modelName": "stale-parent-model", "modelProvider": "stale-provider"}
         )
-        assert agent.instruction == "Agent=parent Model=gpt-5-mini Provider=responses"
+        assert agent.instruction == expected
 
         if isinstance(agent, McpAgent):
             await rebuild_agent_instruction(agent)
-            assert agent.instruction == "Agent=parent Model=gpt-5-mini Provider=responses"
+            assert agent.instruction == expected
     finally:
         await agent.shutdown()
 

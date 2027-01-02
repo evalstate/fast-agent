@@ -282,7 +282,9 @@ helpers.
 
 ## When to use Code Mode
 
-Try `--ptc` for batches of lookups or large results you can filter in code.
+Code Mode is on by default on supported local POSIX systems, with a few
+[model exceptions](../ref/config_file.md#ptc-model-defaults). It works well
+for batches of lookups or large results you can filter in code.
 Use `--ptc-search` to defer eligible definitions even for a small catalog,
 or `--ptc-all` to include all stubs upfront. For a direct comparison, repeat
 the task with `--no-ptc`.

@@ -360,7 +360,7 @@ async def test_glimmer_15_discovery_keeps_wire_id_and_live_limits(
     resolved = ModelFactory.resolve_model_spec(f"{overlay.name}?reasoning=high")
     assert resolved.context_window == 65_536
     assert resolved.max_output_tokens == 65_536
-    assert resolved.resolve_ptc_enabled() is False
+    assert resolved.resolve_ptc_enabled() is True
     llm = ModelFactory.create_factory_for_resolved_model(resolved)(
         agent=LlmAgent(AgentConfig(name="glimmer-discovery")),
         context=Context(config=Settings()),

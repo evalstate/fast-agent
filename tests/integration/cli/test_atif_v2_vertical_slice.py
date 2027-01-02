@@ -204,6 +204,7 @@ async def _launch(
                 "--no-update-check",
                 "go",
                 *mode,
+                "--no-ptc",  # The scripted model calls probes__probe directly.
                 "--servers",
                 "probes",
                 "--trajectory-output",

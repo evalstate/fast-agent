@@ -473,7 +473,7 @@ The CLI flags `--ptc`, `--ptc-search`, `--ptc-all` and `--no-ptc` take precedenc
 `--ptc-search` enables PTC and forces [tool search](../ref/config_file.md#tool-search)
 even for small catalogs. `--ptc-all` enables PTC with all function stubs upfront.
 
-See [PTC model defaults](../ref/config_file.md#ptc-model-defaults) for the catalog list and provider exceptions.
+See [PTC model defaults](../ref/config_file.md#ptc-model-defaults) for model and provider exceptions.
 
 Canonical PTC uses the same `shell`, `process`, and file functions for every model;
 model-specific shell names, profiles, and edit preferences apply only to direct mode.

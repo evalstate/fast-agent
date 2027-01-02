@@ -778,27 +778,27 @@ def generate_ptc_model_defaults_snippet() -> str:
     """Generate the bundled catalog's PTC defaults, not runtime overlay models."""
     from fast_agent.llm.model_database import ModelDatabase
 
-    models = {name for name, params in ModelDatabase.MODELS.items() if params.ptc_enabled}
+    direct = {name for name, params in ModelDatabase.MODELS.items() if not params.ptc_enabled}
     exceptions = sorted(
         (f"{provider.value}.{name}", params.ptc_enabled)
         for (provider, name), params in ModelDatabase._PROVIDER_MODEL_OVERRIDES.items()
-        if params.ptc_enabled != (name in models)
+        if params.ptc_enabled != (name not in direct)
     )
     lines = [
         "<!-- GENERATED FILE — DO NOT EDIT. Source: ModelParameters.ptc_enabled -->\n\n",
         (
-            "PTC defaults to **on** for these catalog model IDs, including aliases that resolve "
-            "to them:\n\n"
+            "PTC defaults to **on** in supported local POSIX environments, including for models "
+            "not in the catalog. These model IDs and their aliases default to **direct tools**:\n\n"
         ),
     ]
-    lines.extend(f"- `{name}`\n" for name in sorted(models))
+    lines.extend(f"- `{name}`\n" for name in sorted(direct))
     if exceptions:
         lines.append("\nProvider-specific defaults override the list above:\n\n")
         for route, enabled in exceptions:
             lines.append(f"- `{route}`: **{'on' if enabled else 'off'}**\n")
     lines.append(
-        "\nOther models default to **off**. Model defaults apply only in supported local POSIX "
-        "environments; unsupported environments fall back to direct tools.\n"
+        "\nUnsupported environments fall back to direct tools unless you explicitly enable "
+        "PTC, in which case fast-agent reports a configuration error.\n"
     )
     return "".join(lines)
 
