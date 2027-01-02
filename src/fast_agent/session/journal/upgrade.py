@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fast_agent.session.format import session_root
-from fast_agent.session.locking import SessionBusyError, SessionCheckpointBusyError
+from fast_agent.session.locking import (
+    SessionBusyError,
+    SessionCheckpointBusyError,
+    session_busy_reason,
+)
 from fast_agent.session.session_manager import (
     display_session_name,
     journal_id_matches,
@@ -16,10 +20,12 @@ from fast_agent.session.session_manager import (
 )
 
 from .bulk import _scan
-from .legacy import _checkpoint
+from .legacy import EarlySnapshot, checkpoint_metadata
 from .migrate import (
     MigrationCompleted,
+    MigrationDetails,
     MigrationSkipped,
+    ParentCheckpoint,
     ReceiptError,
     _check_destination,
     _present,
@@ -38,16 +44,31 @@ if TYPE_CHECKING:
 class LegacyUpgradeError(ValueError):
     """An upgrade could not safely select or copy a checkpoint."""
 
+    def __init__(
+        self,
+        reason: str,
+        *,
+        session_id: str | None = None,
+        recovery: Literal["preview", "import_parent", "retry"] = "preview",
+    ) -> None:
+        super().__init__(reason)
+        self.session_id = session_id
+        self.recovery = recovery
+
 
 def _latest_id(root: Path, names: list[str], *, workspace: Path) -> str | None:
     activity: dict[str, datetime] = {}
     for name in names:
         directory = root / name
         try:
-            with _checkpoint(directory) as source:
-                saved = source.snapshot
+            with checkpoint_metadata(directory) as saved:
                 if saved.session_id != name:
                     raise ValueError("snapshot ID does not match directory")
+                if isinstance(saved, EarlySnapshot):
+                    # An old, unsupported save must neither block a newer one
+                    # nor silently send us back to an older conversation.
+                    activity[name] = saved.last_activity
+                    continue
                 if saved.execution.child_link or not saved.execution.resumable:
                     continue
                 if not matches_workspace(saved.continuation.cwd, workspace):
@@ -64,7 +85,8 @@ def _latest_id(root: Path, names: list[str], *, workspace: Path) -> str | None:
         except (OSError, ValueError) as exc:
             # Without a timestamp we cannot know which session was latest.
             raise LegacyUpgradeError(
-                "cannot determine the latest legacy session; specify its full ID"
+                "cannot determine the latest legacy session from the saved metadata; "
+                "specify the full ID of the session to resume"
             ) from exc
 
     store = session_root(root.parent)
@@ -123,14 +145,16 @@ async def upgrade_legacy_session(
     *,
     workspace: Path,
     accepts_id: Callable[[str], bool],
+    migration_details: MigrationDetails | None = None,
 ) -> Manifest | None:
-    """Copy at most one legacy checkpoint. None as a selector means latest.
+    """Copy at most one legacy session tree. None as a selector means latest.
 
     Call only for an unpinned journal miss. Use the returned manifest instance
     for the subsequent journal open rather than running selector discovery again.
     """
     if selector is not None and not accepts_id(selector):
         return None
+    session_id = None
     try:
         home = home.resolve()
         root = home / "sessions"
@@ -163,13 +187,20 @@ async def upgrade_legacy_session(
                 workspace=workspace,
                 migration="apply",
                 require_recorded_workspace=selector is None,
+                migration_details=migration_details,
             )
     except LegacyUpgradeError:
         raise
     except MigrationSkipped as exc:
-        raise LegacyUpgradeError(str(exc)) from exc
+        raise LegacyUpgradeError(
+            str(exc),
+            session_id=session_id,
+            recovery="import_parent" if isinstance(exc, ParentCheckpoint) else "preview",
+        ) from exc
     except (SessionBusyError, SessionCheckpointBusyError) as exc:
-        raise LegacyUpgradeError("busy; close the session and retry") from exc
+        raise LegacyUpgradeError(
+            session_busy_reason(exc, root_id=session_id), session_id=session_id, recovery="retry"
+        ) from exc
     except FileExistsError as exc:
         raise LegacyUpgradeError("v9 ID already exists") from exc
     except ReceiptError as exc:
@@ -177,6 +208,6 @@ async def upgrade_legacy_session(
     except Exception as exc:
         if str(exc) == "another migration is in progress":
             raise LegacyUpgradeError(
-                "another migration is in progress; retry once it finishes"
+                "another migration is in progress; retry once it finishes", recovery="retry"
             ) from exc
         raise LegacyUpgradeError("storage failure; check the v9 store before retrying") from exc

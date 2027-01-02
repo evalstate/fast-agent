@@ -45,13 +45,35 @@ fast-agent --resume aBc123
 ```
 
 The CLI looks in v9 first. If the ID or unique short label is missing, it
-can copy **one** eligible checkpoint from `.fast-agent/sessions/` and
+can copy **one** eligible session tree from `.fast-agent/sessions/` and
 continue under the same ID. It reports the copy on stderr. Bare `--resume`
 prefers a resumable journal and only looks for the latest older session
-when there is none. If that checkpoint has no recorded workspace, bare
-`--resume` stops rather than assigning it to the current directory or
-skipping to an older conversation. Run `fast-agent --resume FULL_ID`
-from the intended workspace.
+when there is none. It compares saved activity times, not folder names or
+modification times. A v1–3 checkpoint with a valid ID and timestamp can
+be ordered this way, but only v4–8 checkpoints can be imported. If the
+latest checkpoint can't be migrated, fast-agent stops rather than opening
+an older conversation. For a missing workspace, run
+`fast-agent --resume FULL_ID` from the intended workspace.
+
+If the session is **busy**, check for another fast-agent process, including
+in a detached terminal. When available, the error shows its local PID.
+Continue in that terminal or use `/exit` there before retrying. If a save
+is in progress, wait for it to finish instead.
+
+For a parent with nested Herdr workers or built-in subagents, **close
+the parent and all its workers first**. Resume the parent as usual.
+The upgrade includes the nested conversations under their original IDs
+and reports how many were copied. They remain under the parent, not in
+the top-level session list. A child with no recorded workspace inherits
+its parent's; a different recorded workspace blocks the upgrade. No old
+process or terminal is reconnected.
+
+If any child is busy, incomplete or cannot be verified, no part of that
+tree is published. Correct the problem and retry. Migration supports up
+to 128 sessions including the parent and 16 levels of children; the OS
+open-file limit may further restrict large trees. If you only want the
+parent conversation, `fast-agent session journal import FULL_ID --start`
+makes a separate copy **without** the child sessions.
 
 To review all older sessions, or to use them with ACP or a pinned terminal,
 preview the plan and then apply it:
@@ -65,15 +87,13 @@ fast-agent session list
 If interrupted, rerun the command with the original files still in place.
 Reconnect clients using the new journal identity rather than a stale pointer.
 If a Herdr terminal still points to an old session, choose `n` to start
-fresh without recovering or clearing its workers. To copy just a parent's
-conversation, close the old process and run
-`fast-agent session journal import FULL_ID --start`. This does not copy children.
+fresh without recovering or clearing its workers.
 
 Migration copies eligible checkpoints into v9 **under the same IDs**.
 It does not rewrite the originals or overwrite an existing journal.
 It keeps a migration receipt outside the copied session so repeating the
 command won't bring back a copy you later deleted. Run the preview again
-to check what remains. Busy, multi-agent, parent/child, other-workspace
+to check what remains. Busy, multi-agent, orphaned, other-workspace
 and unverifiable checkpoints are skipped rather than silently reduced to
 partial histories. For individual exceptions see
 [Make a separate copy](#make-a-separate-copy) below.

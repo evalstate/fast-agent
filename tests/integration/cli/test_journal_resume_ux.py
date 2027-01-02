@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -13,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from fast_agent.session.journal import application, catalog
+from fast_agent.session.locking import SessionLockStore
 from tests.integration.cli.terminal import TIMEOUT
 from tests.integration.cli.terminal import cli as _cli  # noqa: F401
 from tests.support.legacy_session import write_legacy_session
@@ -151,6 +153,107 @@ def test_resume_copies_once_without_changing_legacy(cli: _Cli, legacy: Path, sel
     assert saved.snapshot.manifest.instance == new.instance
     _assert_turns(saved, "first", "second")
     assert _contents(legacy) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows probes do not read legacy owner metadata")
+def test_locked_legacy_session_identifies_the_owner_without_exposing_metadata(
+    cli: _Cli, legacy: Path
+) -> None:
+    locks = SessionLockStore(legacy.parent)
+    lease = locks.acquire_owner(
+        legacy, started_at="private-start", surface="private-surface", token="private-token"
+    )
+    try:
+        for args in (("--resume",), ("session", "journal", "import", legacy.name, "--start")):
+            result = _invoke(cli, *args)
+            assert result.returncode == 1
+            message = " ".join(result.stderr.split())
+            assert f"PID {os.getpid()}" in message
+            assert "session migrate" not in message and "private-" not in message
+            assert locks.is_owned(legacy)
+        assert not list((legacy.parent.parent / "sessions-v9").glob("*/session.json"))
+    finally:
+        lease.release()
+
+
+def test_bulk_migration_counts_workers_without_listing_them_as_chats(
+    cli: _Cli, legacy: Path
+) -> None:
+    for index in range(12):
+        write_legacy_session(legacy.parent.parent, cli.cwd, f"worker-{index}", parent=legacy)
+    before = _contents(legacy)
+    folder = legacy.parent.parent / "sessions-v9" / legacy.name
+    preview = _run(cli, "session", "migrate")
+    assert f"Would copy {legacy.name}, including 12 nested sessions" in preview
+    assert not folder.exists()
+    applied = _run(cli, "session", "migrate", "--apply")
+    assert f"Copied {legacy.name}, including 12 nested sessions" in applied
+    listing = _run(cli, "session", "list")
+    assert legacy.name in listing and "worker-" not in listing
+    assert len(list((folder / "children").glob("*/session.json"))) == 12
+    assert _contents(legacy) == before
+
+
+def test_latest_migrates_all_descendants_once_and_resumes_parent(cli: _Cli, legacy: Path) -> None:
+    home = legacy.parent.parent
+    worker = write_legacy_session(home, cli.cwd, "2601010100-Def456", parent=legacy)
+    built_in = write_legacy_session(
+        home, cli.cwd, "2601010200-Ghi789", parent=worker, tool="subagent", text="review"
+    )
+    before = _contents(legacy)
+    result = _invoke(cli, "--resume", stdin="continue\n/exit\n")
+    assert result.returncode == 0, result.stderr
+    assert "including 2 nested sessions" in result.stderr
+    saved = _only_journal(cli)
+    assert saved.session_id == legacy.name
+    target = home / "sessions-v9" / legacy.name / built_in.relative_to(legacy)
+    messages = application.read_messages(target, "agent")
+    assert [m.first_text() for m in messages] == ["review", "review"]
+    instance = application.inspect_profile(target).instance
+    assert _run(cli, "--resume", legacy.name, "-m", "again") == "again\n"
+    assert application.inspect_profile(target).instance == instance
+    _assert_turns(_only_journal(cli), "continue", "again")
+    assert _contents(legacy) == before
+
+
+def test_resume_in_mixed_store_offers_parent_import_without_skipping_it(
+    cli: _Cli, legacy: Path
+) -> None:
+    home = legacy.parent.parent
+    old = write_legacy_session(home, cli.cwd, "2507010000-Old123")
+    metadata = old / "session.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "session_id": old.name,
+                "last_activity": "2025-07-02T08:35:41.451982",
+            }
+        ),
+        encoding="utf-8",
+    )
+    parent = write_legacy_session(home, cli.cwd, "2602010000-New456", text="original")
+    metadata = parent / "session.json"
+    saved = json.loads(metadata.read_text(encoding="utf-8"))
+    saved["last_activity"] = "2026-02-05T12:38:55Z"
+    metadata.write_text(json.dumps(saved), encoding="utf-8")
+    (parent / "children" / "worker").mkdir(parents=True)
+    sources = (old, legacy, parent)
+    before = [_contents(path) for path in sources]
+
+    result = _invoke(cli, "--resume")
+    assert result.returncode == 1
+    message = " ".join(result.stderr.split())
+    assert "parent with children" in message
+    assert f"fast-agent session journal import {parent.name} --start" in message
+    assert not list((home / "sessions-v9").glob("*/session.json"))
+    assert [_contents(path) for path in sources] == before
+
+    _run(cli, "session", "journal", "import", parent.name, "--start", stdin="started\n/exit\n")
+    copy = _only_journal(cli)
+    assert copy.session_id != parent.name
+    _assert_turns(copy, "started")
+    assert [_contents(path) for path in sources] == before
 
 
 @pytest.mark.parametrize("command", [("export", "--list"), ("session", "list")])

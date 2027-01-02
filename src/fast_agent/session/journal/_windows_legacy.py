@@ -8,12 +8,6 @@ import sys
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
-from fast_agent.session.locking import (
-    SessionBusyError,
-    SessionCheckpointBusyError,
-    SessionLockStore,
-)
-
 from . import _windows
 from .legacy import _read_file, _stamp
 
@@ -54,6 +48,11 @@ def _file(stack: ExitStack, path: Path, *, lock: bool = False, create: bool = Fa
     return fd
 
 
+def lock_file(stack: ExitStack, path: Path, *, create: bool) -> int:
+    """Open a legacy lock with the same sharing mode as the v8 manager."""
+    return _file(stack, path, lock=True, create=create)
+
+
 def _locks(stack: ExitStack, root: Path, *, preview: bool) -> Path | None:
     path = root / ".locks"
     if not preview:
@@ -74,7 +73,7 @@ def _hold(stack: ExitStack, path: Path, *, preview: bool) -> None:
     # v8's Windows FileLock locks byte zero. Cooperate on that byte without
     # truncating, unlinking or reading/writing any owner metadata.
     try:
-        fd = _file(stack, path, lock=True, create=not preview)
+        fd = lock_file(stack, path, create=not preview)
     except FileNotFoundError:
         if preview:
             return
@@ -98,30 +97,6 @@ def scan(root: Path, *, apply: bool) -> Generator[list[str]]:
             except BlockingIOError as exc:
                 raise ValueError("another migration is in progress") from exc
         yield os.listdir(root)
-
-
-@contextmanager
-def guard(directory: Path, *, preview: bool) -> Generator[os.stat_result]:
-    root = directory.parent
-    with ExitStack() as stack:
-        _pin(stack, root)
-        _pin(stack, directory)
-        before = directory.lstat()
-        locks = _locks(stack, root, preview=preview)
-        if locks is not None:
-            # Construct only with the existing .locks directory pinned.
-            key = SessionLockStore(root, create=False).lock_key_for(directory)
-            try:
-                with ExitStack() as namespace:
-                    _hold(namespace, locks / "_namespace.lock", preview=preview)
-                    _hold(stack, locks / f"{key}.owner.lock", preview=preview)
-            except BlockingIOError as exc:
-                raise SessionBusyError(directory.name, None) from exc
-            try:
-                _hold(stack, locks / f"{key}.checkpoint.lock", preview=preview)
-            except BlockingIOError as exc:
-                raise SessionCheckpointBusyError(directory.name) from exc
-        yield before
 
 
 @contextmanager

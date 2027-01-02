@@ -11,6 +11,7 @@ Testing notes:
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -211,7 +212,7 @@ async def test_resume_rejects_busy_or_ambiguous_legacy_sessions(
         legacy, started_at="2026-01-01T00:00:00Z", surface="test", token="old-process"
     )
     try:
-        with pytest.raises(AgentConfigError, match="busy; close the session"):
+        with pytest.raises(AgentConfigError, match=rf"busy \(local PID {os.getpid()}\)"):
             await _select_startup_model_if_needed(_make_request(home=tmp_path, resume="abc123"))
     finally:
         lease.release()

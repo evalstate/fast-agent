@@ -107,6 +107,19 @@ class SessionCheckpointBusyError(RuntimeError):
         )
 
 
+def session_busy_reason(
+    exc: SessionBusyError | SessionCheckpointBusyError, *, root_id: str | None = None
+) -> str:
+    """Explain contention without printing arbitrary strings from a lock file."""
+    prefix = f"child {exc.session_id!a} is " if root_id and exc.session_id != root_id else ""
+    if isinstance(exc, SessionCheckpointBusyError):
+        return f"{prefix}busy saving a checkpoint; wait for the save to finish and retry"
+    owner = exc.owner
+    if owner and 0 < owner.pid <= 0xFFFFFFFF and owner.host == socket.gethostname():
+        return f"{prefix}busy (local PID {owner.pid}); switch to that session or close it and retry"
+    return f"{prefix}busy; close the session and retry"
+
+
 class SessionClosedError(RuntimeError):
     """Raised when an operation is attempted on an aborted or closed session handle."""
 
@@ -205,7 +218,10 @@ class SessionLockStore:
 
     def lock_key_for(self, target: Path | str | object) -> str:
         """Return a stable, collision-free lock key derived from canonical directory identity."""
-        resolved_dir = self.resolve_target_dir(target)
+        return self.lock_key_for_resolved(self.resolve_target_dir(target))
+
+    def lock_key_for_resolved(self, resolved_dir: Path) -> str:
+        """Derive the same key for an already pinned, canonical directory."""
         try:
             rel = resolved_dir.relative_to(self.sessions_dir).as_posix()
         except ValueError:
@@ -407,4 +423,5 @@ __all__ = [
     "SessionLockStore",
     "SessionOwner",
     "SessionOwnerLease",
+    "session_busy_reason",
 ]

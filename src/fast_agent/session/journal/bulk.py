@@ -9,10 +9,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from fast_agent.session.locking import SessionBusyError, SessionCheckpointBusyError
+from fast_agent.session.locking import (
+    SessionBusyError,
+    SessionCheckpointBusyError,
+    session_busy_reason,
+)
 
 from . import wire
-from .migrate import MigrationSkipped, ReceiptError, import_checkpoint
+from .migrate import MigrationDetails, MigrationSkipped, ReceiptError, import_checkpoint
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Generator
@@ -23,6 +27,14 @@ if TYPE_CHECKING:
 class MigrationResult:
     session_id: str
     skipped: str | None = None
+    children: int = 0
+
+
+def nested_summary(children: int) -> str:
+    if not children:
+        return ""
+    noun = "session" if children == 1 else "sessions"
+    return f", including {children} nested {noun}"
 
 
 @contextmanager
@@ -79,15 +91,20 @@ async def migrate_sessions(
                 yield MigrationResult(name, "unsafe or unsupported ID")
                 continue
             try:
+                details = MigrationDetails()
                 await import_checkpoint(
-                    home, name, workspace=workspace, migration="apply" if apply else "preview"
+                    home,
+                    name,
+                    workspace=workspace,
+                    migration="apply" if apply else "preview",
+                    migration_details=details,
                 )
             except MigrationSkipped as exc:
                 yield MigrationResult(name, str(exc))
             except FileExistsError:
                 yield MigrationResult(name, "v9 ID already exists")
-            except (SessionBusyError, SessionCheckpointBusyError):
-                yield MigrationResult(name, "busy; close the session and retry")
+            except (SessionBusyError, SessionCheckpointBusyError) as exc:
+                yield MigrationResult(name, session_busy_reason(exc, root_id=name))
             except ReceiptError as exc:
                 raise ValueError(f"{name}: {exc}") from exc
             except Exception as exc:
@@ -98,4 +115,4 @@ async def migrate_sessions(
                     "check the v9 store before retrying"
                 ) from exc
             else:
-                yield MigrationResult(name)
+                yield MigrationResult(name, children=details.children)

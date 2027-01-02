@@ -245,6 +245,43 @@ async def test_latest_cannot_claim_an_unscoped_checkpoint_from_a_shared_home(
 
 
 @pytest.mark.asyncio
+async def test_latest_can_rank_an_older_v2_snapshot_but_cannot_import_it(tmp_path: Path) -> None:
+    older = write_legacy_session(tmp_path, tmp_path, OTHER)
+    # Pre-v4 saves use local wall time and don't have the current continuation schema.
+    _patch_snapshot(
+        older, schema_version=2, last_activity="2025-07-02T08:35:41.451982", continuation={}
+    )
+    before = _payloads(older)
+    write_legacy_session(tmp_path, tmp_path, SESSION)
+
+    request = _request(tmp_path, "latest")
+    assert await resume_bootstrap_model(request) == "passthrough"
+    assert request.resume == SESSION
+    with pytest.raises(AgentConfigError, match="unsupported snapshot version"):
+        await resume_bootstrap_model(_request(tmp_path, OTHER))
+    assert _destinations(tmp_path) == {SESSION}
+    assert _payloads(older) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", [2, 99, True, "2"])
+async def test_latest_never_guesses_past_newer_or_unknown_formats(
+    tmp_path: Path, version: object
+) -> None:
+    write_legacy_session(tmp_path, tmp_path, SESSION)
+    latest = write_legacy_session(tmp_path, tmp_path, OTHER)
+    _newer(latest)
+    _patch_snapshot(latest, schema_version=version)
+    with pytest.raises(AgentConfigError) as error:
+        await resume_bootstrap_model(_request(tmp_path, "latest"))
+    if version == 2:
+        assert "unsupported snapshot version" in str(error.value) and OTHER in str(error.value)
+    else:
+        assert "cannot determine the latest legacy session" in str(error.value)
+    assert not _destinations(tmp_path)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["empty", "child", "non-resumable", "foreign", "deleted"])
 async def test_latest_ignores_known_non_candidates(tmp_path: Path, kind: str) -> None:
     older = write_legacy_session(tmp_path, tmp_path, SESSION, text="wanted")
@@ -292,7 +329,7 @@ async def test_latest_does_not_skip_potentially_resumable_conversations(
     elif kind == "parent":
         _patch_snapshot(newest, continuation={})
         (newest / "children").mkdir()
-        expected = "parent with children"
+        expected = "empty or missing agent history"
     elif kind == "corrupt history":
         (newest / "history_agent.json").write_text("not JSON", encoding="utf-8")
         expected = "invalid checkpoint"
@@ -339,10 +376,15 @@ async def test_never_skip_busy_latest_legacy_checkpoint(tmp_path: Path) -> None:
     locks = SessionLockStore(newest.parent)
     lease = locks.acquire_owner(newest, started_at="now", surface="test", token="test")
     try:
-        with pytest.raises(AgentConfigError, match="busy; close the session and retry"):
+        with pytest.raises(AgentConfigError, match="busy") as error:
             await resume_bootstrap_model(_request(tmp_path, "latest"))
+        assert OTHER in str(error.value) and "session migrate" not in str(error.value)
     finally:
         lease.release()
+    with locks.checkpoint(newest):
+        with pytest.raises(AgentConfigError, match="wait for the save") as error:
+            await resume_bootstrap_model(_request(tmp_path, "latest"))
+        assert "close" not in str(error.value) and "session migrate" not in str(error.value)
     assert not _destinations(tmp_path)
 
 

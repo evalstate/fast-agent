@@ -12,13 +12,15 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
+from pydantic import BaseModel
+
 from fast_agent.mcp.prompt_serialization import _SERIALIZED_MESSAGES_ADAPTER, unique_json_object
 from fast_agent.ptc import store as ptc
 from fast_agent.ptc.catalog import PtcNameLedger
 from fast_agent.ptc.session_helpers import HelperCheckpoint
 from fast_agent.ptc.store import MAX_STORE_BYTES, SandboxStore
 from fast_agent.ptc.transcript import restore_session_transcript
-from fast_agent.session.snapshot import _ptc_store_filename, load_session_snapshot
+from fast_agent.session.snapshot import UtcDatetime, _ptc_store_filename, load_session_snapshot
 
 from .messages import pending_calls
 from .sandbox import _object, validated_value
@@ -226,12 +228,30 @@ def _read_file(fd: int, limit: int) -> tuple[bytes, tuple[int, ...]]:
     return data, _stamp(info)
 
 
-def _decode(read: Callable[[str, int], bytes]) -> _Checkpoint:
+class EarlySnapshot(BaseModel):
+    """The only fields used from pre-v4 sessions. They are not importable."""
+
+    session_id: str
+    last_activity: UtcDatetime
+
+
+def _snapshot_document(read: Callable[[str, int], bytes]) -> tuple[dict[str, object], int]:
     document = _document(read("session.json", _MAX_SNAPSHOT))
     version = document.get("schema_version")
-    if type(version) is not int or not 4 <= version <= 8:
+    if type(version) is not int or not 1 <= version <= 8:
         raise ValueError("unsupported legacy snapshot version")
-    return _Checkpoint(load_session_snapshot(document), version, read)
+    return document, version
+
+
+@contextmanager
+def checkpoint_metadata(directory: Path) -> Generator[SessionSnapshot | EarlySnapshot]:
+    """Read just session.json under the same file checks as a full import."""
+    with _reader(directory) as read:
+        document, version = _snapshot_document(read)
+        if version < 4:
+            yield EarlySnapshot.model_validate(document)
+        else:
+            yield load_session_snapshot(document)
 
 
 @contextmanager
@@ -241,24 +261,31 @@ def _checkpoint(
     expected: os.stat_result | None = None,
     observed: dict[str, str] | None = None,
 ) -> Generator[_Checkpoint]:
-    """Pin a folder and recheck every file read, including any linked archives."""
+    with _reader(directory, expected=expected) as reader:
 
-    def decode(read: Callable[[str, int], bytes]) -> _Checkpoint:
-        if observed is None:
-            return _decode(read)
-
-        def tracked(name: str, limit: int) -> bytes:
-            data = read(name, limit)
-            observed[name] = sha256(data).hexdigest()
+        def read(name: str, limit: int) -> bytes:
+            data = reader(name, limit)
+            if observed is not None:
+                observed[name] = sha256(data).hexdigest()
             return data
 
-        return _decode(tracked)
+        document, version = _snapshot_document(read)
+        if version < 4:
+            raise ValueError("unsupported legacy snapshot version")
+        yield _Checkpoint(load_session_snapshot(document), version, read)
+
+
+@contextmanager
+def _reader(
+    directory: Path, *, expected: os.stat_result | None = None
+) -> Generator[Callable[[str, int], bytes]]:
+    """Pin a folder and recheck every file read, including any linked archives."""
 
     if sys.platform == "win32":
         from . import _windows_legacy
 
         with _windows_legacy.reader(directory, expected) as reader:
-            yield decode(reader)
+            yield reader
         return
     if os.name != "posix":
         raise NotImplementedError("legacy import requires local journal storage")
@@ -280,7 +307,7 @@ def _checkpoint(
         if expected is not None and not os.path.samestat(expected, info):
             raise ValueError("legacy session directory changed during lock acquisition")
         folder_stamp = _stamp(info)
-        yield decode(read)
+        yield read
         for name, stamp in seen.items():
             if _stamp(os.stat(name, dir_fd=folder, follow_symlinks=False)) != stamp:
                 raise ValueError("legacy snapshot changed during import")

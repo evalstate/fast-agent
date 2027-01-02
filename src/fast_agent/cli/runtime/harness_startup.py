@@ -289,6 +289,8 @@ async def _upgrade_harness_resume_session(
     import typer
 
     from fast_agent.core.harness import HARNESS_SESSION_ID_PATTERN
+    from fast_agent.session.journal.bulk import nested_summary
+    from fast_agent.session.journal.migrate import MigrationDetails
     from fast_agent.session.journal.upgrade import LegacyUpgradeError, upgrade_legacy_session
 
     from .model_bootstrap import load_request_settings
@@ -307,23 +309,34 @@ async def _upgrade_harness_resume_session(
                 )
             return latest
 
+    details = MigrationDetails()
     try:
         manifest = await upgrade_legacy_session(
             manager.home_dir,
             selector.strip() if selector is not None else None,
             workspace=manager.workspace_dir,
             accepts_id=lambda name: HARNESS_SESSION_ID_PATTERN.fullmatch(name) is not None,
+            migration_details=details,
         )
     except LegacyUpgradeError as exc:
-        raise AgentConfigError(
-            f"Cannot upgrade legacy session {selector or 'latest'!r}: {exc}.",
-            "Run fast-agent session migrate to preview older sessions.",
-        ) from exc
+        target = exc.session_id or selector
+        subject = f"legacy session {target!r}" if target else "the latest legacy session"
+        hint = ""
+        if exc.recovery == "preview":
+            hint = "Run fast-agent session migrate to preview older sessions."
+        elif exc.recovery == "import_parent":
+            hint = (
+                "To start a separate copy of the parent conversation without its children, "
+                "run in the same workspace and home:\n"
+                f"  fast-agent session journal import {exc.session_id} --start"
+            )
+        raise AgentConfigError(f"Cannot upgrade {subject}: {exc}.", hint) from exc
     if manifest is None:
         return None
 
     typer.echo(
-        f"Upgraded legacy session {manifest.session_id!r} to v9; kept the original checkpoint.",
+        f"Upgraded legacy session {manifest.session_id!r} to v9"
+        f"{nested_summary(details.children)}; kept the original checkpoint.",
         err=True,
     )
     request.resume = manifest.session_id

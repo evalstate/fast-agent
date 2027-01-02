@@ -44,7 +44,11 @@ def _command(
     from pydantic import ValidationError
 
     from fast_agent.session.journal.retention import Busy
-    from fast_agent.session.locking import SessionBusyError, SessionCheckpointBusyError
+    from fast_agent.session.locking import (
+        SessionBusyError,
+        SessionCheckpointBusyError,
+        session_busy_reason,
+    )
 
     options = ensure_context_object(ctx)
     workspace = options.get("workspace") or Path.cwd()
@@ -54,7 +58,9 @@ def _command(
         return
     except typer.Abort:
         raise
-    except (SessionBusyError, SessionCheckpointBusyError, Busy):
+    except (SessionBusyError, SessionCheckpointBusyError) as exc:
+        reason = f"session is {session_busy_reason(exc)}"
+    except Busy:
         reason = "session is busy"
     except FileNotFoundError:
         reason = "session or required file not found"

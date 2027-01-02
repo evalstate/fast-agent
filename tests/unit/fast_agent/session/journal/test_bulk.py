@@ -149,9 +149,12 @@ def test_busy_sources_are_retryable(tmp_path: Path) -> None:
     try:
         with locks.checkpoint(saving):
             before = _files(tmp_path)
-            assert _migrate(tmp_path).count("busy") == 2
+            preview = _migrate(tmp_path)
+            assert preview.count("busy") == 2 and "wait for the save" in preview
             assert _files(tmp_path) == before
-            assert _migrate(tmp_path, "--apply").count("busy") == 2
+            applied = _migrate(tmp_path, "--apply")
+            assert applied.count("busy") == 2 and "wait for the save" in applied
+            assert "secret" not in applied
             assert not (tmp_path / "sessions-v9").exists()
     finally:
         lease.release()
@@ -161,7 +164,7 @@ def test_busy_sources_are_retryable(tmp_path: Path) -> None:
 def test_partial_migration_reports_skips_without_discarding_state(tmp_path: Path) -> None:
     _source(tmp_path, sid="future", version=12)
     _source(tmp_path, sid="ok")
-    (_source(tmp_path, sid="tree") / "children").mkdir()
+    (_source(tmp_path, sid="tree") / "children" / "missing").mkdir(parents=True)
     _update(
         _source(tmp_path, sid="child"),
         execution={"child_link": {"parent_session_id": "tree", "parent_agent_name": "dev"}},
@@ -192,7 +195,7 @@ def test_partial_migration_reports_skips_without_discarding_state(tmp_path: Path
     for args in ((), ("--apply",)):
         output = _migrate(tmp_path, *args)
         assert "secret" not in output and "bad\nname" not in output
-        assert "'many': multi-agent" in output and "'tree': child" in output
+        assert "'many': multi-agent" in output and "'tree': parent with children" in output
         assert "'child': child" in output and "'link': unsafe" in output
         assert "'future': unsupported" in output and "'wrong': unsafe" in output
         assert "'empty': empty" in output and "'foreign': different workspace" in output

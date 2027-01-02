@@ -58,10 +58,10 @@ class LegacyHcTerminalBinding(AgentConfigError):
                 else f"{session_id} --start"
             )
             message += (
-                "\nAfter closing any old fast-agent process, eligible sessions can be copied with "
-                "`fast-agent session migrate --apply` and resumed explicitly. Bulk migration "
-                "skips parents with children. To try a separate v9 copy of this checkpoint (not "
-                "its hc children), run from the same workspace with the same fast-agent home:\n"
+                "\nClose the old session and its workers, then run "
+                "`fast-agent session migrate --apply` to preserve eligible nested sessions. "
+                "Resume the migrated parent explicitly. For a separate v9 copy of just the "
+                "parent, run from the same workspace with the same fast-agent home:\n"
                 f"  fast-agent session journal import {args}"
             )
         super().__init__(message)

@@ -36,13 +36,14 @@ def migrate(
 ) -> None:
     """Preview copying closed, single-agent v4–8 checkpoints to v9.
 
+    Includes nested workers and subagents. All sessions in the tree must be closed.
     Copies verified history, linked archives, sandbox state and safe display
     metadata, not live connections or runtime configuration. Keeps public IDs
     and leaves originals unchanged. Never overwrites a v9 ID or recreates a
     previously migrated session. Use session journal import for a separate
     copy or to select one agent explicitly.
     """
-    from fast_agent.session.journal.bulk import migrate_sessions
+    from fast_agent.session.journal.bulk import migrate_sessions, nested_summary
 
     async def run(home: Path, workspace: Path) -> None:
         copied = skipped = 0
@@ -59,7 +60,7 @@ def migrate(
                 typer.echo(f"Skipped {result.session_id!r}: {result.skipped}")
             else:
                 copied += 1
-                typer.echo(f"{verb} {result.session_id}")
+                typer.echo(f"{verb} {result.session_id}{nested_summary(result.children)}")
         typer.echo(f"{verb} {copied}; skipped {skipped}. Originals unchanged.")
         if not apply:
             typer.echo("Preview only. Run fast-agent session migrate --apply to copy.")
