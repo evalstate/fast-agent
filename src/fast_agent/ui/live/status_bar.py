@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import random
 import re
 import time
 from dataclasses import dataclass
@@ -17,10 +16,9 @@ from fast_agent.llm.reasoning_effort import EFFORT_LEVELS
 from fast_agent.types.view_mode import DEFAULT_VIEW_MODE, VIEW_MODE_NAMES
 from fast_agent.ui.context_usage_display import resolve_context_severity
 from fast_agent.ui.live.animation import (
-    TV_FRAME_SECONDS,
     current_spinner_tick,
     render_diffuse_cloud_frame,
-    render_tv_static,
+    render_startup_tv_static,
     render_tv_switch_off,
 )
 from fast_agent.ui.live.model import (
@@ -1354,9 +1352,7 @@ def render_startup_status_bar(
 ) -> Text:
     """Keep the normal gauge and model slots in place while input is queued."""
     ctx = _build_status_bar_context(world, cols=cols, toast=toast, glyphs=glyphs, no_color=no_color)
-    # Repainting the same tick (e.g. while typing) must not change the snow.
-    rng = random.Random(int(elapsed / TV_FRAME_SECONDS))
-    pulse = render_tv_static(ctx.inner_w, rng, ascii_mode=ctx.ascii_mode)
+    pulse = render_startup_tv_static(ctx.inner_w, elapsed, ascii_mode=ctx.ascii_mode)
     left = _build_conduit(ctx, pulse, resolve_style("state.loading", no_color=ctx.is_no_color))
     if world.stdio_startups and not toast:
         progress = _stdio_progress_bar(ctx, world, left, "enter queue")

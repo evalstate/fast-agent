@@ -222,11 +222,10 @@ def test_startup_snow_changes_texture_without_pulsing_or_moving_the_model() -> N
 
     first = loading(0)
     assert _conduit(first) == _conduit(loading(0.04))
-    snow = {_conduit(loading(t)) for t in (0, 0.06, 0.12, 1.55, 3.0)}
+    # These times share a frame even though the ramp crosses a dot boundary.
+    assert _conduit(loading(2.15)) == _conduit(loading(2.198))
+    snow = {_conduit(loading(t)) for t in (0, 0.06, 0.12, 1.55, 1.99)}
     assert len(snow) == 5
-    densities = {sum((ord(ch) - 0x2800).bit_count() for ch in frame if ch != " ") for frame in snow}
-    assert len(densities) == 1
-    assert 0.4 < densities.pop() / 56 < 0.5
     assert "cyan" in _style_at(first, 1)
     assert "connecting tools" not in loading(1.99).plain
     slow = loading(2)
@@ -236,6 +235,20 @@ def test_startup_snow_changes_texture_without_pulsing_or_moving_the_model() -> N
     ready = _bar(world, cols=100)
     assert first.plain.index(world.model) == ready.plain.index(world.model)
     assert _conduit(first) != _conduit(ready)
+
+
+@pytest.mark.parametrize("cols", [40, 100])
+@pytest.mark.parametrize(
+    ("elapsed", "density"),
+    [(0, 0.30), (2, 0.30), (5.5, 0.525), (9, 0.75), (15, 0.75)],
+)
+def test_startup_snow_density_ramps_and_holds(cols: int, elapsed: float, density: float) -> None:
+    bar = render_startup_status_bar(
+        _world(None), cols=cols, elapsed=elapsed, status="Starting agent", glyphs=UNICODE_GLYPHS
+    )
+    frame = _conduit(bar)
+    dots = sum((ord(ch) - 0x2800).bit_count() for ch in frame if ch != " ")
+    assert dots == round(len(frame) * 8 * density)
 
 
 def test_stdio_status_respects_individual_clocks_and_interactive_priority() -> None:
