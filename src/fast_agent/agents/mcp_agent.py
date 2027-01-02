@@ -645,6 +645,25 @@ class McpAgent(ABC, ToolAgent):
         mcp_clone = cast("McpAgent", clone)
         # Tool invocations can share names and context, but not search references.
         mcp_clone._codex_web_search.detached = True
+        from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler
+        from fast_agent.mcp.tool_permission_handler import NoOpToolPermissionHandler
+        from fast_agent.tools.local_filesystem_runtime import LocalFilesystemRuntime
+
+        if not isinstance(self._aggregator.permission_handler, NoOpToolPermissionHandler):
+            mcp_clone._aggregator.set_permission_handler(self._aggregator.permission_handler)
+        if not isinstance(self._aggregator.tool_execution_handler, NoOpToolExecutionHandler):
+            mcp_clone._aggregator.set_tool_execution_handler(
+                self._aggregator.tool_execution_handler
+            )
+        if self._external_runtime is not None:
+            mcp_clone.set_external_runtime(self._external_runtime)
+        fs_runtime = self._shell.filesystem_runtime
+        if fs_runtime is not None:
+            if isinstance(fs_runtime, CompositeFilesystemRuntime):
+                if not isinstance(fs_runtime.primary, LocalFilesystemRuntime):
+                    mcp_clone.set_filesystem_runtime(fs_runtime.primary)
+            elif not isinstance(fs_runtime, LocalFilesystemRuntime):
+                mcp_clone.set_filesystem_runtime(fs_runtime)
         attached = set(mcp_clone.list_attached_mcp_servers())
         for server_name in self.list_attached_mcp_servers():
             if server_name not in attached:
