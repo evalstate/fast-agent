@@ -730,7 +730,9 @@ async def test_mcp_config_jump_uses_server_key_and_stays_read_only_mid_turn() ->
     )
     sheet = McpServerSheet({"Docs team": status}, open_config=visit)
     row = sheet.frame().rows[0]
-    assert "OAuth" in row.meta and "example.net" in row.meta
+    badges = row.meta.split(" · ")
+    assert "OAuth" in badges
+    assert badges[-1] == "example.net"
     sheet.handle(KeyEvent("enter"))
     detail = sheet.frame().detail
     assert detail is not None

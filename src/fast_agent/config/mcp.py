@@ -1,7 +1,7 @@
 """MCP server, client, authentication, event, and diagnostics configuration models."""
 
 import warnings
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
 from mcp_types import Implementation
 from pydantic import (
@@ -27,13 +27,11 @@ from fast_agent.mcp.server_declaration import (
     ZeroTtlPolicy,
     effective_server_view,
 )
+from fast_agent.mcp.server_entry import McpEnvBinding
 from fast_agent.utils.text import strip_str_to_none
 from fast_agent.utils.transports import McpClientTransport
 
 from ._validation import _has_nonblank, _parse_duration_seconds, _reject_bool_integer_field
-
-if TYPE_CHECKING:
-    from fast_agent.mcp.server_entry import McpEnvBinding
 
 
 class MCPServerAuthSettings(BaseModel):
@@ -254,7 +252,7 @@ class MCPServerSettings(BaseModel):
 
     _from_global_home: bool = PrivateAttr(default=False)
     # Only retain references explicitly entered via /connect or F5, never reverse-map secrets.
-    _env_binding: "McpEnvBinding | None" = PrivateAttr(default=None)
+    _env_binding: McpEnvBinding | None = PrivateAttr(default=None)
 
     name: str | None = None
     """The name of the server."""

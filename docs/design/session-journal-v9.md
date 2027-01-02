@@ -778,7 +778,7 @@ async with LocalSession.create(home, agent, workspace=workspace) as live:
     await live.send("A")
     await live.send("B")
     draft = await live.rewind(2)  # returns "B", does not send it
-    await live.send("C")          # stays on b2
+    await live.send("C")  # stays on b2
     await live.switch(live.show("b1"))
     child_id = await live.fork()  # independent copy of A, B
 
