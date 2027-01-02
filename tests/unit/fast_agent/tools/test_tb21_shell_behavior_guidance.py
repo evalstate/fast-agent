@@ -54,6 +54,15 @@ def test_truncation_guidance_requires_targeted_retained_output_inspection(
     assert str(retained) in text
 
 
+def test_minimal_bash_guidance_requires_test_scripts_invoke_target_program() -> None:
+    tool = build_minimal_bash_tool(shell_name="bash", extended_guidance=True)
+    assert tool.description is not None
+    description = tool.description
+
+    assert "invoke the target program directly" in description
+    assert "reimplementing its logic" in description
+
+
 def test_concise_minimal_tools_omit_extended_guidance() -> None:
     bash = build_minimal_bash_tool(shell_name="bash")
     process = build_minimal_process_tool(
@@ -63,6 +72,7 @@ def test_concise_minimal_tools_omit_extended_guidance() -> None:
 
     assert "use process to inspect, wait for, or stop it" in (bash.description or "")
     assert "task-relevant verification" not in (bash.description or "")
+    assert "invoke the target program directly" not in (bash.description or "")
     assert "before relying on its result or ending the task" not in (process.description or "")
 
 
