@@ -39,7 +39,7 @@ from fast_agent.tools.filesystem_trace import (
 )
 from fast_agent.utils.text import split_lines
 
-from .execution_environment import EnvironmentFilesystemWithBytes
+from .execution_environment import EnvironmentFilesystemWithBytes, ExclusiveTextCreator
 
 if TYPE_CHECKING:
     from mcp_types import CallToolResult
@@ -73,6 +73,7 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
         self._filesystem = filesystem
         super().__init__(
             tracking_source="environment",
+            supports_create_only=isinstance(filesystem, ExclusiveTextCreator),
             enable_read=enable_read,
             enable_write=enable_write,
             enable_apply_patch=enable_apply_patch,
@@ -119,7 +120,14 @@ class EnvironmentFilesystemRuntime(FilesystemRuntimeBase):
                 path=parsed.path,
                 scope=environment_scope(parsed.path, self._filesystem),
             )
-            await self._filesystem.write_text(parsed.path, parsed.content)
+            if parsed.overwrite:
+                await self._filesystem.write_text(parsed.path, parsed.content)
+            elif isinstance(self._filesystem, ExclusiveTextCreator):
+                await self._filesystem.create_text_exclusive(parsed.path, parsed.content)
+            else:
+                return text_result(
+                    "This filesystem does not support overwrite=false", is_error=True
+                )
         except Exception as exc:
             return text_result(f"Error writing file: {exc}", is_error=True)
         return text_result(f"Successfully wrote file: {parsed.path}", is_error=False)

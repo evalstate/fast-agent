@@ -1,8 +1,11 @@
+import asyncio
 import base64
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path, PureWindowsPath
 from random import Random
+from threading import Barrier
 
 import pytest
 from mcp_types import (
@@ -78,28 +81,16 @@ def test_read_text_file_tool_schema_matches_acp_signature() -> None:
     }
 
 
-def test_write_text_file_tool_schema_matches_acp_signature() -> None:
+def test_write_text_file_tool_schema_supports_optional_overwrite() -> None:
     runtime = LocalFilesystemRuntime(logging.getLogger("local-filesystem-runtime-test"))
 
     tool = _tool_by_name(runtime, "write_text_file")
     assert tool is not None
     assert tool.name == "write_text_file"
-    assert tool.input_schema == {
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "Absolute path to the file to write.",
-            },
-            "content": {
-                "type": "string",
-                "description": "The text content to write to the file.",
-            },
-        },
-        "required": ["path", "content"],
-        "additionalProperties": False,
-    }
-    assert list(tool.input_schema["properties"]) == ["path", "content"]
+    assert list(tool.input_schema["properties"]) == ["path", "content", "overwrite"]
+    assert tool.input_schema["required"] == ["path", "content"]
+    assert tool.input_schema["properties"]["overwrite"]["type"] == "boolean"
+    assert tool.input_schema["additionalProperties"] is False
 
 
 def test_tools_property_respects_enable_flags() -> None:
@@ -983,3 +974,45 @@ async def test_attach_media_accepts_windows_absolute_paths(
     with Image.open(BytesIO(base64.b64decode(pending[0].data))) as staged:
         assert staged.size == (1, 1)
         assert staged.convert("RGBA").tobytes() == bytes([0, 0, 0, 255])
+
+
+def test_exclusive_creation_has_one_winner(tmp_path: Path) -> None:
+    barrier = Barrier(2)
+
+    def create(content: str) -> bool:
+        runtime = LocalFilesystemRuntime(logging.getLogger("test"), working_directory=tmp_path)
+        barrier.wait(timeout=5)
+        result = asyncio.run(
+            runtime.write_text_file(
+                {"path": "new/demo.txt", "content": content, "overwrite": False}
+            )
+        )
+        return not result.is_error
+
+    candidates = ["one\r\n", "two\n"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(create, candidates))
+    assert results.count(True) == 1
+    assert (tmp_path / "new/demo.txt").read_bytes() == candidates[results.index(True)].encode()
+
+
+@pytest.mark.asyncio
+async def test_create_only_preserves_dangling_symlink(tmp_path: Path) -> None:
+    runtime = LocalFilesystemRuntime(logging.getLogger("test"), working_directory=tmp_path)
+    link = tmp_path / "demo"
+    try:
+        link.symlink_to("missing")
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    result = await runtime.write_text_file({"path": "demo", "content": "x", "overwrite": False})
+    assert result.is_error and link.is_symlink()
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["false", 0, None])
+async def test_invalid_overwrite_never_writes(tmp_path: Path, invalid: object) -> None:
+    runtime = LocalFilesystemRuntime(logging.getLogger("test"), working_directory=tmp_path)
+    result = await runtime.write_text_file({"path": "demo", "content": "x", "overwrite": invalid})
+    assert result.is_error
+    assert not (tmp_path / "demo").exists()

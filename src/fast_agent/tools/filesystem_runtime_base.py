@@ -56,6 +56,7 @@ class FilesystemRuntimeBase(ABC):
         self,
         *,
         tracking_source: str,
+        supports_create_only: bool = False,
         enable_read: bool = True,
         enable_write: bool = True,
         enable_apply_patch: bool = False,
@@ -75,7 +76,9 @@ class FilesystemRuntimeBase(ABC):
         self._model_info = model_info
         self._host = host
         self._read_tool = set_tool_source(build_read_text_file_tool(), SHELL_TOOL_SOURCE)
-        self._write_tool = set_tool_source(build_write_text_file_tool(), SHELL_TOOL_SOURCE)
+        self._write_tool = set_tool_source(
+            build_write_text_file_tool(supports_create_only=supports_create_only), SHELL_TOOL_SOURCE
+        )
         self._apply_patch_tool = set_tool_source(build_apply_patch_tool(), SHELL_TOOL_SOURCE)
         self._edit_file_tool = set_tool_source(build_edit_file_tool(), SHELL_TOOL_SOURCE)
         self._pending_media_attachments: list[ContentBlock] = []

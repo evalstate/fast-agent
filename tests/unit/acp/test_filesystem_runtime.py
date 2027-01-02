@@ -510,3 +510,12 @@ async def test_write_permission_denial_logs_write_action_label() -> None:
 
     assert "File write denied by permission handler" in logger.info_messages
     assert "File writ denied by permission handler" not in logger.info_messages
+
+
+@pytest.mark.asyncio
+async def test_acp_rejects_create_only_without_writing() -> None:
+    connection = _RecordingConnection()
+    runtime = _runtime(connection, _RecordingPermissionHandler(), _RecordingToolHandler())
+    result = await runtime.write_text_file({"path": "demo", "content": "x", "overwrite": False})
+    assert result.is_error
+    assert not connection.writes

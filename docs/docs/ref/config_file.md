@@ -160,8 +160,9 @@ With local shell access, every model gets the same keyword-only functions:
 - `process(process_id=..., action=..., wait_sec=..., offset=..., limit=..., query=...)`,
   with the existing `list`, `status`, `wait`, `stop`, and `read_output` actions.
 - `write_text_file` and `edit_file`. Use `write_text_file` for intentional
-  whole-file writes. To create a file without overwriting, call `edit_file`
-  without `old_string`. To edit, supply a unique exact match or set
+  whole-file writes. To create a local file without overwriting, pass
+  `overwrite=False` to `write_text_file` or call `edit_file` without
+  `old_string`. To edit, supply a unique exact match or set
   `replace_all=True` for all matches. Only `shell_execution.write_text_file_mode: off`
   disables both tools in PTC. Model edit preferences and `apply_patch` are
   direct-mode only.

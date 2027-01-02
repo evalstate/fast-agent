@@ -79,7 +79,7 @@ async def warnings_recorded() -> AsyncIterator[list[Event]]:
 SIGNATURES = {
     "shell": "shell(*, command: str, working_directory: str = ..., background: bool = ..., timeout: int = ..., check: bool = ...) -> dict[str, Any]",
     "process": 'process(*, process_id: str = ..., action: Literal["list", "status", "wait", "stop", "read_output"] = ..., wait_sec: int = ..., offset: int = ..., limit: int = ..., query: str = ...) -> str | Any',
-    "write_text_file": "write_text_file(*, path: str, content: str) -> str | Any",
+    "write_text_file": "write_text_file(*, path: str, content: str, overwrite: bool = ...) -> str | Any",
     "edit_file": "edit_file(*, path: str, new_string: str, old_string: str = ..., replace_all: bool = ...) -> str | Any",
     "attach_media": "attach_media(*, source: str, mime_type: str = ..., name: str = ..., description: str = ...) -> str | Any",
     "subagent": "subagent(*, message: str, model: str | None = ..., label: str | None = ..., include_user_message: bool = ...) -> dict[str, Any]",
@@ -557,6 +557,13 @@ async def test_ptc_distinguishes_create_overwrite_and_exact_edit(tmp_path: Path)
             {"code": f"await edit_file(path={str(path)!r}, new_string='wrong')"},
         )
         assert collision.is_error and "already exists" in str(collision.content)
+        exclusive = await agent.call_tool(
+            "exec_sandbox",
+            {
+                "code": f"await write_text_file(path={str(path)!r}, content='wrong', overwrite=False)"
+            },
+        )
+        assert exclusive.is_error and "already exists" in str(exclusive.content)
         assert path.read_text() == "previous content"
         result = await agent.call_tool(
             "exec_sandbox",

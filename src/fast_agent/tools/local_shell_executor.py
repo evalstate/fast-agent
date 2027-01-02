@@ -802,6 +802,12 @@ class LocalEnvironment(LocalShellExecutor):
         ) as handle:
             return handle.read()
 
+    async def create_text_exclusive(self, path: str, content: str) -> None:
+        target = self.working_directory() / Path(path).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+
     async def write_text(self, path: str, content: str) -> None:
         resolved = self._resolve_filesystem_path(path)
         resolved.parent.mkdir(parents=True, exist_ok=True)

@@ -109,6 +109,12 @@ File tools are workspace tools: `read_text_file`, `write_text_file`,
 `edit_file`, and `apply_patch` are exposed only when they operate on the same
 tree the shell sees.
 
+Local `write_text_file` calls overwrite existing files by default. To create a
+new file only, pass `{"path": "demo.py", "content": "...", "overwrite": false}`.
+Exclusive creation fails if the destination already exists, including a dangling
+symlink. Only backends supporting exclusive creation advertise this option.
+ACP and unsupported environments reject it without writing.
+
 `edit_file` creates a missing text file when `old_string` is omitted or empty,
 including missing parent directories. Creation never overwrites an existing
 path; exact replacement still requires a non-empty `old_string`.

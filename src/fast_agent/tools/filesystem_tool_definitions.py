@@ -101,9 +101,9 @@ def build_read_text_file_tool() -> Tool:
     )
 
 
-def build_write_text_file_tool() -> Tool:
+def build_write_text_file_tool(*, supports_create_only: bool = False) -> Tool:
     """Return the shared ``write_text_file`` tool definition."""
-    return Tool(
+    tool = Tool(
         name=WRITE_TEXT_FILE_TOOL_NAME,
         description="Write content to a text file. Creates or overwrites the file. ",
         input_schema={
@@ -122,3 +122,9 @@ def build_write_text_file_tool() -> Tool:
             "additionalProperties": False,
         },
     )
+    if supports_create_only:
+        tool.input_schema["properties"]["overwrite"] = {
+            "type": "boolean",
+            "description": "Set false to create a new file only. Defaults to true.",
+        }
+    return tool
