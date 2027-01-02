@@ -317,6 +317,7 @@ class McpAgent(ABC, ToolAgent):
             working_directory_provider=lambda: self._shell.effective_working_directory(),
             display_provider=lambda: self.display,
             tool_handler_lookup=self.tool_handler_for,
+            file_permission_check=self._ptc_file_permission_error,
         )
         self._update_skill_data(manifests)
         self.skill_registry = self._resolve_skill_registry(context)
@@ -1344,6 +1345,37 @@ class McpAgent(ABC, ToolAgent):
         ):
             return "local_filesystem"
         return runtime.metadata().get("type") or "local_filesystem"
+
+    async def _ptc_file_permission_error(
+        self,
+        writing: bool,
+        operation: str,
+        path: str | None,
+        tool_use_id: str | None,
+        request_params: RequestParams | None,
+    ) -> str | None:
+        from fast_agent.tools.filesystem_tool_definitions import (
+            READ_TEXT_FILE_TOOL_NAME,
+            WRITE_TEXT_FILE_TOOL_NAME,
+        )
+
+        tool_name = WRITE_TEXT_FILE_TOOL_NAME if writing else READ_TEXT_FILE_TOOL_NAME
+        arguments: dict[str, Any] = {"operation": operation}
+        if path is not None:
+            arguments["path"] = path
+        denial = await self._local_permission_denial(
+            tool_name,
+            "local_filesystem",
+            arguments,
+            tool_use_id,
+            request_params,
+        )
+        if denial is None:
+            return None
+        messages = [
+            block.text for block in denial.content if isinstance(block, TextContent) and block.text
+        ]
+        return "\n".join(messages) if messages else "Permission denied for local filesystem access."
 
     async def _local_permission_denial(
         self,

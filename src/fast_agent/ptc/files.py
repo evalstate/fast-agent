@@ -18,7 +18,10 @@ from pydantic_monty import NOT_HANDLED, MontyFileHandle
 from pydantic_monty.os_access import AbstractOS, OsFunction, StatResult, path_from_arg
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Awaitable, Callable, Generator
+
+FilePermissionCheck = "Callable[[bool, str, str | None], Awaitable[str | None]]"
+
 
 MAX_BINARY_READ_BYTES = 512 * 1024
 MAX_TEXT_READ_BYTES = 4 * 1024 * 1024
@@ -43,12 +46,20 @@ _WRITE_OPERATIONS = frozenset(
 class SandboxFilesystem(AbstractOS):
     """Forward Monty's file callbacks to local Python, without caches or deferred writes."""
 
-    def __init__(self, *, read: bool, write: bool, environ: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        read: bool,
+        write: bool,
+        environ: dict[str, str] | None = None,
+        permission_check: Callable[[bool, str, str | None], Awaitable[str | None]] | None = None,
+    ) -> None:
         self._environ = dict(environ or {})
         if read:
             self._environ["HOME"] = Path.home().as_posix()  # os.path.expanduser("~")
         self._read = read
         self._write = write
+        self._permission_check = permission_check
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -77,6 +88,11 @@ class SandboxFilesystem(AbstractOS):
                 + ("writing" if writing else "reading")
                 + " is not enabled for this agent"
             )
+        if self._permission_check is not None:
+            target_path = _permission_target_path(args)
+            denial = await self._permission_check(writing, str(name), target_path)
+            if denial is not None:
+                raise PermissionError(denial)
         async with self._lock:
             if self._closed:
                 raise asyncio.CancelledError
@@ -266,3 +282,13 @@ def format_size(size: int) -> str:
         if size >= scale:
             return f"{size / scale:.1f}".removesuffix(".0") + f" {unit}"
     return f"{size} bytes"
+
+
+def _permission_target_path(args: tuple[Any, ...]) -> str | None:
+    if not args:
+        return None
+    first = args[0]
+    try:
+        return str(path_from_arg(first))
+    except Exception:
+        return str(first)

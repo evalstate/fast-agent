@@ -146,6 +146,10 @@ class McpPtcCoordinator:
         working_directory_provider: Callable[[], str] | None = None,
         display_provider: Callable[[], ConsoleDisplay] | None = None,
         tool_handler_lookup: ToolHandlerLookup | None = None,
+        file_permission_check: Callable[
+            [bool, str, str | None, str | None, RequestParams | None], Awaitable[str | None]
+        ]
+        | None = None,
     ) -> None:
         self._name = name
         self._config = config
@@ -173,6 +177,7 @@ class McpPtcCoordinator:
             display_provider if display_provider is not None else self.default_display
         )
         self._tool_handler_lookup = tool_handler_lookup
+        self._file_permission_check = file_permission_check
         self._fallback_display: ConsoleDisplay | None = None
 
         # Decided at session start (LLM attachment or environment binding), then fixed.
@@ -971,6 +976,17 @@ class McpPtcCoordinator:
                 search_arguments, result, name=self._name, tool_call_id=call_id
             )
 
+        file_permission_check = None
+        if self._file_permission_check is not None:
+            checker = self._file_permission_check
+
+            async def _check_file_permission(
+                writing: bool, operation: str, path: str | None
+            ) -> str | None:
+                return await checker(writing, operation, path, tool_use_id, request_params)
+
+            file_permission_check = _check_file_permission
+
         try:
             result = await runtime.execute(
                 arguments,
@@ -980,6 +996,7 @@ class McpPtcCoordinator:
                 parent_call_started_at=parent_call_started_at,
                 cwd=self._working_directory_provider(),
                 on_search=on_search,
+                file_permission_check=file_permission_check,
             )
         finally:
             if transcript is not None:
