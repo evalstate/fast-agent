@@ -762,6 +762,8 @@ class ProgrammaticToolRuntime:
         parent_call_started_at: float | None = None,
         cwd: str | None = None,
         on_search: SearchObserver | None = None,
+        file_permission_check: Callable[[bool, str, str | None], Awaitable[str | None]]
+        | None = None,
     ) -> CallToolResult:
         """Run model code; nested call ids derive from ``parent_call_id`` when it is known.
 
@@ -788,6 +790,7 @@ class ProgrammaticToolRuntime:
             parent_call_started_at=parent_call_started_at,
             cwd=cwd,
             on_search=observe,
+            file_permission_check=file_permission_check,
         )
         result.meta = {
             **(result.meta or {}),
@@ -808,6 +811,8 @@ class ProgrammaticToolRuntime:
         parent_call_started_at: float | None,
         cwd: str | None,
         on_search: SearchObserver | None,
+        file_permission_check: Callable[[bool, str, str | None], Awaitable[str | None]]
+        | None = None,
     ) -> CallToolResult:
         """Execute validated code and collect nested calls."""
         # Accept both input formats: history can contain calls made before a model switch.
@@ -849,6 +854,7 @@ class ProgrammaticToolRuntime:
                 read=self._file_read,
                 write=self._file_write,
                 environ=self._environment() if self._environment else None,
+                permission_check=file_permission_check,
             )
             dispatches = calls.tasks
             lookup: dict[str, Callable[..., Awaitable[Any]]] = {
