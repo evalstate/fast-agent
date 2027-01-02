@@ -48,12 +48,12 @@
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     },
     {
-      "tokens": 121,
+      "tokens": 127,
       "paths": [
         "fast_agent/cli/runtime/request_builders.py",
         "fast_agent/cli/runtime/request_builders.py"
       ],
-      "code_hash": "2f0a04b2fa18e089ad7f6d3da7f1027bb469462987dfe4dfa7aadc7196ce3f7d",
+      "code_hash": "72ea3a0e67c3bc784b2e0e267a2201be00e134b58fde252be8fcec7f4b369d16",
       "rationale": "Public request-building boundaries intentionally retain explicit typed keyword signatures."
     }
   ]

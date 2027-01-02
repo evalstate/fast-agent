@@ -223,6 +223,13 @@ class _PtyEnv:
         assert self.out.count(ENTER_ALT) == 1
         assert LEAVE_ALT not in self.out and CLEAR not in self.out
 
+    def quit_workbench(self) -> None:
+        assert self.master is not None
+        # A response can render before the turn is idle. Confirm the exit if
+        # the Workbench is still busy.
+        os.write(self.master, b"\x04\x04")
+        assert self.wait_exit() == 0
+
     def wait_connecting(self) -> None:
         self.wait_event("initialize_blocked")
         self.wait_for(PASTE)
@@ -347,8 +354,7 @@ main()
         (env.ctl / "release").touch()
         env.wait_for("workbench commands")
         env.assert_one_screen()
-        os.write(env.master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
 
 
 def _seed_resume_history(tmp_path: Path) -> None:
@@ -398,10 +404,8 @@ def test_startup_workbench_queues_and_dispatches_once(tmp_path: Path, resume: bo
         env.assert_one_screen()
         os.write(env.master, b"-draft\r")
         env.wait_for("continued-draft")
-        env.drain(0.4)
-        os.write(env.master, b"\x04")
-        env.wait_for(LEAVE_ALT)
-        assert env.wait_exit() == 0
+        env.quit_workbench()
+        assert LEAVE_ALT in env.out
         calls = [e for e in env.events() if e.get("event") == "tools_call"]
         assert [call["args"]["msg"] for call in calls] == [tag, "follow-up"]
         assert _wait_dead(env.pids()) == []
@@ -481,8 +485,7 @@ def test_uvx_crash_allows_interactive_retry_but_fails_one_shot(
         os.write(env.master, b'***CALL_TOOL concierge__ping {"msg":"retry-ok"}\r')
         env.wait_for("PONG:retry-ok")
         env.assert_one_screen()
-        os.write(env.master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
         assert env.out.count(LEAVE_ALT) == 1
         assert b"ModuleNotFoundError" not in env.out.split(LEAVE_ALT)[-1]
         assert _wait_dead(env.pids()) == []
@@ -519,8 +522,7 @@ def test_mcp_f5_connects_without_leaving_the_picker(tmp_path: Path, mode: str) -
         os.write(env.master, b"\r")
         env.wait_for("PONG:from-f5")
         assert len(env.pids()) == 1
-        os.write(env.master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
         assert _wait_dead(env.pids()) == []
 
 
@@ -546,8 +548,7 @@ def test_configured_server_can_be_detached_attached_and_reconnected(tmp_path: Pa
         assert [call["args"]["msg"] for call in calls] == ["attached", "reconnected"]
         assert calls[0]["pid"] != calls[1]["pid"]
         env.assert_one_screen()
-        os.write(master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
         assert _wait_dead(env.pids()) == []
 
 
@@ -570,8 +571,7 @@ def test_failed_cli_target_can_be_dismissed_and_replaced(tmp_path: Path) -> None
         os.write(env.master, b'***CALL_TOOL missing__ping {"msg":"replacement"}\r')
         env.wait_for("PONG:replacement")
         env.assert_one_screen()
-        os.write(env.master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
         assert _wait_dead(env.pids()) == []
 
 
@@ -601,8 +601,7 @@ def test_failed_startup_retry_keeps_healthy_server_and_queued_tool_call(tmp_path
         assert [c["args"]["msg"] for c in calls] == ["queued", "after-retry"]
         assert calls[0]["pid"] == calls[1]["pid"]
         env.assert_one_screen()
-        os.write(env.master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
         assert _wait_dead(env.pids()) == []
 
 
@@ -618,9 +617,7 @@ def test_startup_workbench_can_submit_draft_after_server_failure(tmp_path: Path)
         os.write(env.master, b"-sent\r")
         env.wait_for("precious-draft-42-sent")
         env.assert_one_screen()
-        env.drain()
-        os.write(env.master, b"\x04")
-        assert env.wait_exit() == 0
+        env.quit_workbench()
         assert _wait_dead(env.pids()) == []
 
 

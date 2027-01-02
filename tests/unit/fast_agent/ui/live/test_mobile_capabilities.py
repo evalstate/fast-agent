@@ -16,7 +16,12 @@ from fast_agent.mcp.aggregator_status import ServerStatus
 from fast_agent.mcp.common import SEP
 from fast_agent.mcp.events_extension import EventDescriptor
 from fast_agent.ui.live.a2a_sheet import A2AAgentSheet
-from fast_agent.ui.live.picker_sheets import EventsPickerSheet, McpServerSheet, ToolCapabilitySheet
+from fast_agent.ui.live.picker_sheets import (
+    EventsPickerSheet,
+    McpServerSheet,
+    ToolCapabilitySheet,
+    ToolSheetFollowup,
+)
 from fast_agent.ui.live.sheet_host import KeyEvent, SheetHost, TextEvent, layout_frame
 from fast_agent.ui.live.sheets import WorkbenchSheetWidget
 from fast_agent.ui.live.skill_sheet import SkillCapabilitySheet
@@ -81,7 +86,7 @@ def test_touch_tool_row_focuses_without_folding_or_staging() -> None:
     sheet.handle(_tap(3))
     assert sheet.frame().rows[3].marked is False
     applied = sheet.handle(KeyEvent("enter"))
-    assert applied.done and applied.result is not None
+    assert applied.done and isinstance(applied.result, ToolStagingResult)
     assert applied.result.added == ("alerts",)
 
 
@@ -90,7 +95,7 @@ def test_touch_tool_row_focuses_without_folding_or_staging() -> None:
 async def test_compact_workbench_touch_stages_after_explicit_toggle_and_apply(size) -> None:
     sheet = _tool_sheet()
 
-    class TestApp(App[ToolStagingResult]):
+    class TestApp(App[ToolStagingResult | ToolSheetFollowup]):
         def compose(self) -> ComposeResult:
             self.host = SheetHost(sheet, on_redraw=self._redraw, on_finish=self.exit)
             self.widget = WorkbenchSheetWidget(self.host)
@@ -121,7 +126,7 @@ async def test_compact_workbench_touch_stages_after_explicit_toggle_and_apply(si
 
         await pilot.click(offset=target("apply"))
 
-    assert app.return_value is not None
+    assert isinstance(app.return_value, ToolStagingResult)
     assert app.return_value.added == ("alerts",)
 
 
