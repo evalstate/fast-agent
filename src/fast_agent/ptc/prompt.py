@@ -379,8 +379,8 @@ def _input_note(catalog: PtcCatalog, *, freeform: bool, guidance: str, show: boo
             f"{example}"
         )
     return (
-        "- For files or scripts put text beside `code` in `literals` for this call only. "
-        "Read it as `literals['src']`, NOT `src`:\n"
+        "- For file contents, scripts or other multiline text, use `literals` beside `code` "
+        "for this call only. Read as `literals['src']`, NOT `src`:\n"
         f"{example}\n"
     )
 
