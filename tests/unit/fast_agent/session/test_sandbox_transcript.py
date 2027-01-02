@@ -28,9 +28,12 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
-def session(tmp_path: Path) -> Iterator[Session]:
+def session(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[Session]:
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+        session_format=getattr(request, "param", None),
     )
     try:
         yield manager.create_session()
@@ -71,6 +74,7 @@ def _history() -> list[PromptMessageExtended]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("session", [8], indirect=True)
 async def test_checkpoint_then_full_save_preserves_transcript_only_in_metadata(
     session: Session,
 ) -> None:
@@ -90,6 +94,7 @@ async def test_checkpoint_then_full_save_preserves_transcript_only_in_metadata(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("session", [8], indirect=True)
 async def test_public_exports_omit_restored_transcript(session: Session, tmp_path: Path) -> None:
     path = await session.save_history(_agent(_history()))
     assert path is not None

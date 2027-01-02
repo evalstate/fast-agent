@@ -228,7 +228,10 @@ async def test_session_round_trip_preserves_timeout_policy(
     agent = await _agent("responses.gpt-5.5?reasoning=high", params)
     agent.load_message_history([Prompt.user("saved context")])
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+        session_format=8 if legacy else None,
     )
     try:
         session = manager.create_session()

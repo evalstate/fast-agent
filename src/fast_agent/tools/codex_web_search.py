@@ -96,7 +96,11 @@ class CodexWebSearchAdapter:
             current = manager.current_session
             return (manager, current) if current is not None else None
         # ACP agents share a manager: never write another thread's current session.
-        name = manager.resolve_session_name(context.acp.session_id)
+        name = (
+            context.acp.session_id
+            if manager.format_version == 9
+            else manager.resolve_session_name(context.acp.session_id)
+        )
         if name is None:
             return None
         target: Session | StoredSession | None = manager.get_owned_session(

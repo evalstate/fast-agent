@@ -23,6 +23,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from fast_agent.mcp.prompt_serialization import load_messages
+from fast_agent.session.journal.application import read_snapshot
+from fast_agent.session.journal.catalog import Pinned
+from fast_agent.session.session_manager import SessionManager
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -57,6 +62,7 @@ class IsolatedHcRecoveryHarness:
         self.root = root
         self.home = root / "fast-agent-home"
         self.home.mkdir()
+        self.manager = SessionManager(cwd=ROOT, home_override=self.home, respect_env_override=False)
         (root / "run").mkdir()
         (root / "config").mkdir()
         (root / "state").mkdir()
@@ -110,6 +116,7 @@ class IsolatedHcRecoveryHarness:
             sys.executable,
             "-m",
             "fast_agent.cli",
+            "--no-update-check",
             "go",
             "--model",
             "passthrough",
@@ -119,7 +126,10 @@ class IsolatedHcRecoveryHarness:
             "--quiet",
         )
         # Set this inside the pane: the core supplies its own login environment.
-        return f"FAST_AGENT_DISABLE_PROGRAM_RESUME={int(not report_resume)} {shlex.join(argv)}"
+        return (
+            f"FAST_AGENT_SESSION_FORMAT={self.manager.format_version} "
+            f"FAST_AGENT_DISABLE_PROGRAM_RESUME={int(not report_resume)} {shlex.join(argv)}"
+        )
 
     def send_keys(self, address: str, text: str) -> None:
         # Use `hc send --raw` (or plain `hc send` when terminal is in raw/shell mode)
@@ -160,24 +170,24 @@ class IsolatedHcRecoveryHarness:
         _wait_until("isolated core restart", _restarted, timeout=20.0)
 
     def load_session_histories(self) -> dict[str, list[dict[str, Any]]]:
-        sessions_dir = self.home / "sessions"
+        """Poll completed turns only: v9 admits the input before the reply."""
         result: dict[str, list[dict[str, Any]]] = {}
-        if not sessions_dir.exists():
-            return result
-        for session_dir in sorted(sessions_dir.iterdir()):
-            if not session_dir.is_dir():
-                continue
-            histories = sorted(
-                p
-                for p in session_dir.glob("history_*.json")
-                if not p.name.endswith("_previous.json")
-            )
-            if not histories:
-                continue
-            data = json.loads(histories[0].read_text(encoding="utf-8"))
-            messages = data.get("messages") if isinstance(data, dict) else []
-            if isinstance(messages, list):
-                result[session_dir.name] = messages
+        for session in self.manager.list_sessions():
+            if self.manager.format_version == 9:
+                snapshot = read_snapshot(session.directory, workspace=ROOT)
+                histories = (
+                    Pinned(snapshot, name).messages()
+                    for name, agent in snapshot.view.agents.items()
+                    if not agent.head().in_progress
+                )
+            else:
+                histories = (
+                    load_messages(str(session.directory / name))
+                    for name in session.snapshot.history_files
+                )
+            for messages in histories:
+                if messages and messages[-1].role == "assistant" and not messages[-1].tool_calls:
+                    result[session.session_id] = [msg.model_dump(mode="json") for msg in messages]
         return result
 
     def setup_interrupted_session_with_stale_child(
@@ -263,6 +273,7 @@ class IsolatedHcRecoveryHarness:
         return parent, stale_child, original_session_id
 
     def close(self) -> None:
+        self.manager.close()
         subprocess.run(
             ["hc", "server", "stop"],
             env=self.env,

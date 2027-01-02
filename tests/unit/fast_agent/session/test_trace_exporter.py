@@ -238,6 +238,7 @@ def _build_manager(tmp_path: Path) -> SessionManager:
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
+        session_format=8,
     )
 
 

@@ -31,6 +31,7 @@ from acp.schema import (
 )
 
 from fast_agent.acp.command_io import ACPCommandIO
+from fast_agent.acp.session_address import storage_id
 from fast_agent.acp.slash.handlers import cards as cards_slash_handlers
 from fast_agent.acp.slash.handlers import cards_manager as cards_manager_slash_handlers
 from fast_agent.acp.slash.handlers import clear as clear_slash_handlers
@@ -265,6 +266,7 @@ class SlashCommandHandler:
             mcp_runtime: Session MCP backend, mutually exclusive with legacy MCP callbacks
         """
         self.session_id = session_id
+        self._storage_id = storage_id(session_id)
         self.instance = instance
         self.primary_agent_name = primary_agent_name
         self._logger = get_logger(__name__)
@@ -730,6 +732,10 @@ class SlashCommandHandler:
             self._acp_context.session_store_cwd,
         )
 
+    @property
+    def is_journal_session(self) -> bool:
+        return self._storage_id != self.session_id
+
     def _build_command_context(self) -> CommandContext:
         settings = get_settings()
         raw_session_cwd, session_store_scope, raw_session_store_cwd = (
@@ -743,7 +749,7 @@ class SlashCommandHandler:
         )
         session_manager = agent_context.session_manager if agent_context else None
         session_runtime = None
-        if not self._no_home and session_manager is None:
+        if not self._no_home and session_manager is None and not self.is_journal_session:
             from fast_agent.commands.session_runtime import SessionManagerCommandRuntime
 
             session_runtime = SessionManagerCommandRuntime(
@@ -764,7 +770,7 @@ class SlashCommandHandler:
             io=ACPCommandIO(),
             settings=settings,
             no_home=self._no_home,
-            acp_session_id=self.session_id,
+            acp_session_id=self._storage_id,
             session_cwd=(
                 Path(str(raw_session_cwd)).expanduser().resolve() if raw_session_cwd else None
             ),
@@ -814,7 +820,9 @@ class SlashCommandHandler:
         manager = agent_context.session_manager if agent_context else None
         if manager is None:
             raise RuntimeError("ACP slash command session update has no active session manager.")
-        target = manager.get_owned_session(self.session_id) or manager.read_session(self.session_id)
+        target = manager.get_owned_session(self._storage_id) or manager.read_session(
+            self._storage_id
+        )
         if target is None:
             return
 
@@ -952,8 +960,8 @@ class SlashCommandHandler:
         session_manager = command_context.resolve_session_manager()
         parent_session = (
             (
-                session_manager.get_owned_session(self.session_id)
-                or session_manager.read_session(self.session_id)
+                session_manager.get_owned_session(self._storage_id)
+                or session_manager.read_session(self._storage_id)
             )
             if session_manager is not None and self.session_id
             else None

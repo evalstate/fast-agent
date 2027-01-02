@@ -116,6 +116,7 @@ def test_anthropic_on_demand_compaction_observes_no_context() -> None:
 
     assert turn.total == 152_000
     assert turn.context_tokens == 0
+    assert UsageAccumulator(turns=[turn]).current_context_tokens == 0
 
 
 def test_anthropic_preserves_optional_cache_and_thinking_details_as_unknown() -> None:
@@ -466,6 +467,22 @@ def test_aggregation_uses_complete_data_semantics_per_metric() -> None:
     assert accumulator.summary.completion.total == 5
     assert accumulator.summary.completion.reasoning == 1
     assert accumulator.summary.total == 35
+
+
+def test_provider_usage_snapshot_is_detached_and_json_preserves_scalar_types() -> None:
+    values = [False, 0, 1.0, "3", None]
+    turn = TurnUsage(
+        provider=Provider.OPENAI,
+        usage_schema=UsageSchema.OPENAI_CHAT,
+        model="gpt",
+        prompt=PromptTokenUsage(total=10),
+        completion=CompletionTokenUsage(total=2),
+        raw_usage={"details": [{"values": values}]},
+    )
+    values.clear()
+    saved = turn.model_dump_json()
+    assert '"values":[false,0,1.0,"3",null]' in saved
+    assert TurnUsage.model_validate_json(saved).model_dump_json() == saved
 
 
 def test_versioned_usage_payload_has_no_legacy_fields() -> None:

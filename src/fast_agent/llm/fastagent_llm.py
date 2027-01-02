@@ -20,6 +20,7 @@ from typing import (
     ClassVar,
     Generic,
     Literal,
+    Protocol,
     TypeVar,
     cast,
 )
@@ -146,6 +147,19 @@ if TYPE_CHECKING:
     from fast_agent.llm.provider.request_images import ImageFitReport, WireImageFormat, _ImageSlot
     from fast_agent.llm.resolved_model import ResolvedModelSpec
     from fast_agent.llm.usage_tracking import RequestUsage
+
+
+class AttemptObserver(Protocol):
+    """Optional owner of dispatch admission and per-attempt receipts, independent of tracing."""
+
+    async def before_attempt(self, source: UsageAccumulator) -> None: ...
+
+    def after_attempt(
+        self, source: UsageAccumulator, response_id: str, turns: list[TurnUsage]
+    ) -> None: ...
+
+
+attempt_observer: ContextVar[AttemptObserver | None] = ContextVar("attempt_observer", default=None)
 
 
 # Context variable for storing MCP metadata
@@ -913,6 +927,9 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                         e, attempt=attempt, retries=retries, wait_time=wait_seconds
                     )
                     if request:
+                        # Admission is not provider work. Never classify or retry its errors.
+                        if observer := attempt_observer.get():
+                            await observer.before_attempt(request.source)
                         request.begin_attempt(cause="transport_retry")
             else:
                 self._notify_stream_listeners(StreamChunk(event="commit"))
@@ -1339,6 +1356,8 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                 },
             )
 
+        if observer := attempt_observer.get():
+            await observer.before_attempt(self.usage_accumulator)
         with self._model_request(
             prepared_request_params,
             prepared_messages,
@@ -1598,7 +1617,7 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         request.attempt_start = len(turns)
         response_id, request.response_id = request.response_id, None
         clock, request.attempt_clock = request.attempt_clock, None
-        if response_id is None or not trace.enabled():
+        if response_id is None:
             return
         if (
             request.guard
@@ -1606,6 +1625,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             and isinstance(request.failure, RepetitionError)
         ):
             # Preflight veto before the first byte of a replacement went out.
+            return
+        if observer := attempt_observer.get():
+            observer.after_attempt(request.source, response_id, turns[start:])
+        if not trace.enabled():
             return
         # One native step per attempt. History still holds all turns; never
         # attribute an earlier receipt to a later (possibly unmetered) response.

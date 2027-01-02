@@ -140,6 +140,15 @@ class _Observations:
         self.truncated |= len(self.previous) == _MAX_PREVIOUS
         self.previous.append(item)
 
+    def forget(self, cell: HelperCell, key: str) -> None:
+        # Keep activity metadata, but no source or diff lineage, even after an overwrite.
+        if self.previous:
+            self.previous = deque(
+                (item for item in self.previous if item.summary.key != key), maxlen=_MAX_PREVIOUS
+            )
+        if old := self.current.pop(key, None):
+            self.record(cell, "forgotten", old.summary)
+
     def save(self, summary: HelperSummary, source: str) -> None:
         if len(self.current) == _MAX_CURRENT and summary.key not in self.current:
             del self.current[next(iter(self.current))]
@@ -258,14 +267,10 @@ class HelperHistory:
             self._native.record(cell, "restored", item.summary)
 
     def native_forgotten(self, cell: HelperCell, name: str) -> None:
-        old = self._native.current.pop(name, None)
-        if old:
-            # Keep the activity record, but no source or diff lineage across a forget.
-            self._native.previous = deque(
-                (item for item in self._native.previous if item.summary.name != name),
-                maxlen=_MAX_PREVIOUS,
-            )
-            self._native.record(cell, "forgotten", old.summary)
+        self._native.forget(cell, name)
+
+    def stored_forgotten(self, cell: HelperCell, key: str) -> None:
+        self._stored.forget(cell, key)
 
     def native_status(self, reasons: dict[str, str]) -> None:
         """Refresh readiness, without logging a new save or inferring any calls."""

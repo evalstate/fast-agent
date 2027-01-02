@@ -79,6 +79,12 @@ class StartupSession:
     title: str
     last_activity: datetime
     model_spec: str | None
+    instance: str | None = None
+    display_id: str | None = None
+
+    @property
+    def resume_label(self) -> str:
+        return self.display_id or self.session_id
 
 
 @dataclass(frozen=True, slots=True)

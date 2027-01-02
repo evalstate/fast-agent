@@ -387,7 +387,7 @@ class TestReactiveCompactionEndToEnd:
         from fast_agent.history.compaction import compact_conversation
         from fast_agent.session.session_manager import SessionManager
 
-        manager = SessionManager(cwd=tmp_path)
+        manager = SessionManager(cwd=tmp_path, session_format=8)
         session = manager.create_session()
 
         llm = _ReactiveFakeLLM(

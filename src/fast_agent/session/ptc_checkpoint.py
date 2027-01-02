@@ -10,13 +10,15 @@ from __future__ import annotations
 import hmac
 import json
 import os
-import secrets
 import stat
-import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from fast_agent.ptc.store import MAX_STORE_BYTES
+from fast_agent.session.local_key import checkpoint_key
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 # Leave room for JSON framing, escaped keys, the source-only index and helper pins.
 _MAX_DOCUMENT = 2 * MAX_STORE_BYTES
@@ -38,40 +40,6 @@ def read_store(path: Path) -> bytes:
         return data
 
 
-def _local_key(*, create: bool) -> bytes:
-    if os.name != "posix":
-        raise ValueError("PTC helpers require local POSIX execution")
-    root = Path(os.environ.get("XDG_STATE_HOME", ""))
-    if not root.is_absolute():
-        root = Path.home() / ".local" / "state"
-    directory = root / "fast-agent"
-    key = directory / "ptc-checkpoint.key"
-    if create:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = directory.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise ValueError("unsafe local PTC checkpoint directory")
-    if create and not key.exists():
-        # Only publish a complete, private key. Concurrent first saves share the winner.
-        with tempfile.NamedTemporaryFile(dir=directory) as temp:
-            temp.write(secrets.token_bytes(32))
-            temp.flush()
-            os.fsync(temp.fileno())
-            try:
-                os.link(temp.name, key)
-            except FileExistsError:
-                pass
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(key, flags), "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
-            raise ValueError("unsafe local PTC checkpoint key")
-        secret = stream.read(33)
-    if len(secret) != 32:
-        raise ValueError("invalid local PTC checkpoint key")
-    return secret
-
-
 @dataclass(frozen=True, slots=True)
 class HelperScope:
     workspace: Path
@@ -81,7 +49,7 @@ class HelperScope:
     def _tag(self, state: str, *, create: bool) -> str:
         context = json.dumps([str(self.workspace), str(self.directory), self.agent])
         data = context.encode() + b"\0" + state.encode()
-        return hmac.digest(_local_key(create=create), data, "sha256").hex()
+        return hmac.digest(checkpoint_key("ptc", create=create), data, "sha256").hex()
 
     def seal(self, values: str, state: str) -> str | None:
         """Attach the registry without re-encoding a potentially large data store."""

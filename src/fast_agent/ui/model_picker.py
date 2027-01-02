@@ -96,7 +96,7 @@ class _AllSessions(ListSheet[StartupSession]):
                     label=session.title,
                     meta=session.model_spec or "",
                     trail=session_age(session),
-                    search_blob=session.session_id,
+                    search_blob=f"{session.session_id} {session.resume_label}",
                     value=session,
                 )
                 for session in sessions
@@ -107,10 +107,11 @@ class _AllSessions(ListSheet[StartupSession]):
     def frame(self, *, compact: bool = False) -> SheetFrame:
         frame = super().frame()
         empty = "Loading sessions…" if self.loading else "No resumable sessions found."
+        selected = self._filtered[frame.cursor].value if frame.rows else None
         return replace(
             frame,
             summary=f"{frame.summary} sessions" if frame.query else "All sessions",
-            echo=f"--resume {frame.rows[frame.cursor].key}" if frame.rows else None,
+            echo=f"--resume {selected.resume_label}" if selected is not None else None,
             query_placeholder="title, model or ID…" if not compact else "search…",
             empty_message="No matching sessions." if frame.query and not self.loading else empty,
             fit_rows=True,
@@ -266,7 +267,7 @@ class StandaloneModelPicker:
             compact_actions=tuple(actions) if frame.compact_controls else (),
             preview=detail.lines if self.models.show_detail else (),
             detail=None,
-            echo=f"--resume {session.session_id}",
+            echo=f"--resume {session.resume_label}",
             hints=(
                 (esc_hint("back"), action_hint("↓", "models"), enter_hint("resume"))
                 if frame.compact_controls

@@ -866,7 +866,10 @@ def test_hc_child_ledgers_are_named_cached_and_priced(
     )
 
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+        session_format=8,
     )
     parent = manager.create_session()
     child = manager.create_child_session(

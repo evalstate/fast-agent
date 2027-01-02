@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import os
 import re
 import sys
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, cast
@@ -314,6 +316,17 @@ def test_replay_argv_preserves_flags_strips_resume_and_single_model_and_skips_un
     )
 
 
+def test_import_handoff_replays_only_the_new_journal(tmp_path: Path) -> None:
+    command = build_cli_resume_command(
+        _make_request(workspace=tmp_path),
+        "new-id",
+        raw_argv=("fast-agent", "--home", "here", "session", "journal", "import", "old", "--start"),
+        cwd=tmp_path,
+    )
+    assert command is not None
+    assert command.argv[1:] == ("--home", "here", "go", "--resume", "new-id")
+
+
 def test_resume_replay_keeps_root_options_and_flag_like_values(tmp_path: Path) -> None:
     command = build_cli_resume_command(
         _make_request(workspace=tmp_path),
@@ -391,7 +404,7 @@ def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_d
     records = _parse_7577(resume_terminal.getvalue())
     assert len(records) == 1
     decoded = _decode_argv(records[0]["argv"])
-    assert decoded[1:] == ["go", "--shell", "--resume", "2611260946-abc123"]
+    assert decoded[-4:] == ["go", "--shell", "--resume", "2611260946-abc123"]
     assert "--model" not in decoded
 
     # SIGCONT refresh re-emits the current command.
@@ -415,6 +428,88 @@ def test_capture_strips_token_and_lifecycle_reports_refreshes_and_preserves_on_d
     records = _parse_7577(resume_terminal.getvalue())
     assert len(records) == 5
     assert records[4].get("clear") == "1"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
+@pytest.mark.asyncio
+async def test_terminal_resume_pins_owned_format_for_same_local_id(
+    monkeypatch: pytest.MonkeyPatch,
+    resume_terminal: TtyStream,
+    tmp_path: Path,
+) -> None:
+    from typer import BadParameter
+
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.tool_agent import ToolAgent
+    from fast_agent.cli.runtime.harness_startup import (
+        initial_harness_session_id,
+        resume_bootstrap_model,
+    )
+    from fast_agent.core.exceptions import AgentConfigError
+    from fast_agent.mcp.prompt import Prompt
+    from fast_agent.session import SessionManager
+
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setenv(PROGRAM_RESUME_TOKEN_ENV, "secret-token-0123456789abcdef")
+    program_resume.capture_program_resume_token()
+    request = _make_request(workspace=tmp_path)
+    capture_cli_invocation(("fast-agent", "go"), cwd=tmp_path)
+    program_resume.configure_program_resume(lambda sid: build_cli_resume_command(request, sid))
+
+    agent = ToolAgent(AgentConfig("agent"))
+    try:
+        agent.load_message_history([Prompt.user("saved")])
+        for version in (8, 9):
+            monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8" if version == 9 else "9")
+            manager = SessionManager(cwd=tmp_path, home_override=tmp_path, session_format=version)
+            try:
+                session = manager.create_session_with_id("same")
+                await session.save_history(agent)
+                herdr_session.report_session(session)
+            finally:
+                manager.close()
+    finally:
+        await agent.shutdown()
+
+    legacy, journal = _parse_7577(resume_terminal.getvalue())
+    for record, expected in ((legacy, "8"), (journal, "9")):
+        env, assignment, executable, *args = _decode_argv(record["argv"])
+        assert os.path.isabs(env) and os.path.basename(env) == "env"
+        assert assignment == f"FAST_AGENT_SESSION_FORMAT={expected}"
+        assert os.path.basename(executable) == "fast-agent"
+        assert args[:2] == ["go", "--resume"]
+    assert _decode_argv(legacy["argv"])[-1] == "same"
+    address = _decode_argv(journal["argv"])[-1]
+
+    # Both stores have this ID. A forced downgrade before or after parsing
+    # must not reopen the legacy session.
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
+    with pytest.raises(BadParameter, match="format 9"):
+        replace(request, home=tmp_path, resume=address)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    with pytest.raises(BadParameter, match="Invalid journal address"):
+        replace(request, home=tmp_path, resume=f"{address}/extra")
+    replay = replace(request, home=tmp_path, resume=address)
+    assert initial_harness_session_id(replay) == "same"
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
+    with pytest.raises(AgentConfigError):
+        await resume_bootstrap_model(replay)
+
+    # The original OSC record must not adopt a later journal with the same ID.
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    manager = SessionManager(home_override=tmp_path)
+    try:
+        assert manager.delete_session("same")
+        replacement = manager.create_session_with_id("same")
+        replacement.set_title("replacement")
+        manifest = replacement.directory / "session.json"
+    finally:
+        manager.close()
+    before = manifest.read_bytes()
+    with pytest.raises(AgentConfigError, match="removed or replaced"):
+        await resume_bootstrap_model(replace(request, home=tmp_path, resume=address))
+    assert manifest.read_bytes() == before
 
 
 def test_disable_env_suppresses_output_while_still_stripping_token(
@@ -503,4 +598,5 @@ async def test_interactive_send_reports_program_resume_after_first_turn_saves_hi
 
     records = _parse_7577(resume_terminal.getvalue())
     assert len(records) == 1
-    assert _decode_argv(records[0]["argv"]) == ["fast-agent", "go", "--resume", "2612011743-turn1"]
+    argv = _decode_argv(records[0]["argv"])
+    assert argv[-4:] == ["fast-agent", "go", "--resume", "2612011743-turn1"]

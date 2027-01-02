@@ -646,7 +646,9 @@ async def test_session_restores_original_routes_and_reports_missing_tools(
 async def test_invalid_saved_bindings_are_dropped_and_hydration_continues(
     tmp_path: Path, invalid: str, restore_transcript: bool
 ) -> None:
-    manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
+    manager = SessionManager(
+        session_format=8, cwd=tmp_path, home_override=tmp_path, respect_env_override=False
+    )
     session = manager.create_session()
     async with _running(name="first") as first, _running(name="second") as second:
         for state in (first, second):

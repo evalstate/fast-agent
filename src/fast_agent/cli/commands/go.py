@@ -874,8 +874,16 @@ def go(
         "--atif2",
         metavar="PATH.atif.jsonl",
         help=(
-            "Capture ATIF v2 and retain the PATH.atif-e.jsonl event journal. "
-            "Both files must be new and may contain sensitive prompts and tool data."
+            "Capture ATIF v2 without saving a session by default. Both this file and "
+            "PATH.atif-e.jsonl must be new and may contain sensitive prompts and tool data."
+        ),
+    ),
+    atif2_with_session: bool = typer.Option(
+        False,
+        "--atif2-with-session",
+        help=(
+            "Save a resumable session alongside --atif2 even if session_history is off. "
+            "Required for --resume with --atif2."
         ),
     ),
     atif2_exclude_tool_errors: bool = typer.Option(
@@ -892,7 +900,10 @@ def go(
         None,
         "--resume",
         metavar="[ID]",
-        help="Resume the specified session, or the latest one if no ID is given.",
+        help=(
+            "Resume by ID, short label, or latest if omitted. "
+            "For older sessions, run fast-agent session migrate first."
+        ),
     ),
     workspace: Path | None = CommonAgentOptions.workspace(),
     home: Path | None = CommonAgentOptions.home(),
@@ -975,6 +986,7 @@ def go(
             "--image-gen": image_gen is True,
             "--image-gen-model": image_gen_model is not None,
             "--resume": resume is not None,
+            "--atif2-with-session": atif2_with_session,
             "--reload": reload,
             "--watch": watch,
         },
@@ -1024,6 +1036,17 @@ def go(
     )
     effective_home = resolved_home
 
+    if atif2_with_session:
+        if atif2_output is None:
+            raise typer.BadParameter("Requires --atif2-output.", param_hint="--atif2-with-session")
+        if no_home:
+            raise typer.BadParameter(
+                "Cannot combine with --no-home.", param_hint="--atif2-with-session"
+            )
+    elif atif2_output is not None and resume is not None:
+        raise typer.BadParameter(
+            "With --atif2, add --atif2-with-session to resume.", param_hint="--resume"
+        )
     if atif2_exclude_tool_errors and atif2_output is None:
         raise typer.BadParameter(
             "Requires --atif2-output.", param_hint="--atif2-exclude-tool-errors"
@@ -1191,6 +1214,7 @@ def go(
         result_file=results,
         trajectory_output=trajectory_output,
         atif2_output=atif2_output,
+        atif2_with_session=atif2_with_session,
         atif2_exclude_tool_errors=atif2_exclude_tool_errors,
         trajectory_format="atif",
         resume=resume,

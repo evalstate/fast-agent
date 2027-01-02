@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+from contextvars import Context as TaskContext
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal
@@ -16,9 +18,11 @@ from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.config import MCPServerSettings, Settings
 from fast_agent.context import Context
 from fast_agent.mcp_server_registry import ServerRegistry
+from fast_agent.session.session_manager import SessionManager
 from fast_agent.skills import SkillManifest
 from fast_agent.skills.mcp_registry import McpRegistrySkill, McpSkillRegistry
 from fast_agent.tools.function_tool_loader import build_default_function_tool
+from fast_agent.trace import capture_run, enabled
 from fast_agent.ui.live.command_io import LiveCommandIO
 from fast_agent.ui.live.controller import LiveSessionController
 from fast_agent.ui.live.model import SessionActivityStore
@@ -771,6 +775,90 @@ async def test_paste_inline_catalog_into_add_form_only_populates_a_draft() -> No
         assert not agent.aggregator.initialized
     finally:
         await agent.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("version", "state"),
+    [
+        (8, "Legacy v8"),
+        pytest.param(
+            9, "Journal v9", marks=pytest.mark.skipif(os.name != "posix", reason="v9 needs POSIX")
+        ),
+    ],
+)
+def test_history_status_tracks_attached_session(
+    version: Literal[8, 9], state: str, tmp_path: Path
+) -> None:
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path, session_format=version)
+    controller = _controller(ToolAgent(AgentConfig("dev")))
+    # Same fallback used when Live comes through a harness session.
+    controller.harness_session = SimpleNamespace(session_manager=manager, id="in-memory")
+
+    def history_status(expected: str) -> str:
+        sheet = controller.build_harness_sheet(LiveCommandIO(), lambda: False)
+        index = next(i for i, row in enumerate(sheet.frame().rows) if row.key == "session_history")
+        for _ in range(index):
+            sheet.handle(KeyEvent("down"))
+        frame = sheet.frame()
+        assert frame.rows[frame.cursor].trail == expected
+        assert frame.rows[frame.cursor].marked is None
+        assert not any(h.key == "space" for h in frame.hints)
+        sheet.handle(TextEvent(" "))
+        assert "Read-only" in sheet.frame().status
+        return _detail(sheet)
+
+    assert "--atif2-with-session" in history_status("Not saved")
+    session_id, label = (
+        ("fb12ac5f000000000000000000000000", "jfb12ac")
+        if version == 9
+        else ("2701011010-a0BcF4", "a0BcF4")
+    )
+    session = manager.create_session_with_id(session_id)
+    try:
+        details = history_status(state)
+        assert f"Session: {label}" in details
+        assert "Storage:" in details
+    finally:
+        manager.release_session(session)
+    assert "No saved session is attached" in history_status("Not saved")
+
+
+@pytest.mark.asyncio
+async def test_workbench_f5_sees_real_atif_capture_outside_its_task_context(tmp_path: Path) -> None:
+    output = tmp_path / "workbench.atif.jsonl"
+
+    async def inspect_from_frontend(controller: LiveSessionController) -> None:
+        assert not enabled()  # The UI cannot read the producer's ContextVar.
+        app = WorkbenchApp(controller=controller)
+        async with app.run_test(size=(110, 32)) as pilot:
+            await pilot.press("f5")
+            await pilot.pause()
+            sheet = app._open_sheet()
+            assert sheet is not None
+            rows = sheet.host.frame().rows
+            assert next(row for row in rows if row.key == "session_history").trail == "Not saved"
+            index = next(i for i, row in enumerate(rows) if row.key == "atif2")
+            await pilot.press(*(["down"] * index))
+            frame = sheet.host.frame()
+            assert frame.rows[frame.cursor].trail == "Recording"
+            assert frame.rows[frame.cursor].marked is None
+            assert not any(h.key == "space" for h in frame.hints)
+            assert frame.detail is not None
+            details = " ".join(line.plain for line in frame.detail.lines)
+            assert output.name in details
+            assert "omitted (error codes kept)" in details
+
+    async with capture_run(output, exclude_tool_errors=True):
+        controller = _controller(ToolAgent(AgentConfig("dev")))
+        await asyncio.create_task(inspect_from_frontend(controller), context=TaskContext())
+
+    assert output.is_file()
+    sheet = controller.build_harness_sheet(LiveCommandIO(), lambda: False)
+    index = next(i for i, row in enumerate(sheet.frame().rows) if row.key == "atif2")
+    for _ in range(index):
+        sheet.handle(KeyEvent("down"))
+    assert sheet.frame().rows[index].trail == "Off"
+    assert "--atif2 PATH" in _detail(sheet)
 
 
 @pytest.mark.asyncio

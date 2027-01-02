@@ -46,6 +46,7 @@ from fast_agent.ui.command_payloads import (
     ExportSessionCommand,
     ForkSessionCommand,
     HelpersCommand,
+    HistoryBranchCommand,
     HistoryFixCommand,
     HistoryReviewCommand,
     HistoryRewindCommand,
@@ -592,20 +593,30 @@ async def _handle_history_view(
     payload: HistoryViewCommand, args: _StandardDispatchArgs
 ) -> CommandOutcome:
     return await history_handlers.handle_show_history(
-        args.context, agent_name=payload.agent or args.current_agent
-    )
-
-
-async def _handle_history_rewind(
-    payload: HistoryRewindCommand, args: _StandardDispatchArgs
-) -> CommandOutcome:
-    outcome = await history_handlers.handle_history_rewind(
         args.context,
-        agent_name=args.current_agent,
-        turn_index=payload.turn_index,
-        error=payload.error,
+        agent_name=payload.agent or args.current_agent,
+        typed_turns=payload.view == "overview",
     )
-    if args.on_history_mutated is not None:
+
+
+async def _handle_history_navigation(
+    payload: HistoryRewindCommand | HistoryBranchCommand, args: _StandardDispatchArgs
+) -> CommandOutcome:
+    if isinstance(payload, HistoryRewindCommand):
+        outcome = await history_handlers.handle_history_rewind(
+            args.context,
+            agent_name=args.current_agent,
+            turn_index=payload.turn_index,
+            error=payload.error,
+        )
+    else:
+        outcome = await history_handlers.handle_journal_history(
+            args.context,
+            agent_name=args.current_agent,
+            action=payload.action,
+            branch=payload.branch,
+        )
+    if args.on_history_mutated and (outcome.requires_refresh or outcome.buffer_prefill is not None):
         args.on_history_mutated(args.current_agent)
     return outcome
 
@@ -625,9 +636,11 @@ async def _handle_history_review(
 async def _handle_history_fix(
     payload: HistoryFixCommand, args: _StandardDispatchArgs
 ) -> CommandOutcome:
-    return await history_handlers.handle_history_fix(
-        args.context, agent_name=payload.agent or args.current_agent
-    )
+    target = payload.agent or args.current_agent
+    outcome = await history_handlers.handle_history_fix(args.context, agent_name=target)
+    if target == args.current_agent and args.on_history_mutated and outcome.requires_refresh:
+        args.on_history_mutated(target)
+    return outcome
 
 
 async def _handle_history_webclear(
@@ -649,7 +662,11 @@ async def _handle_clear(payload: ClearCommand, args: _StandardDispatchArgs) -> C
         return outcome
 
     outcome = await history_handlers.handle_history_clear_all(args.context, agent_name=target_agent)
-    if target_agent == args.current_agent and args.on_history_cleared_all is not None:
+    if (
+        target_agent == args.current_agent
+        and args.on_history_cleared_all is not None
+        and not any(message.channel == "error" for message in outcome.messages)
+    ):
         args.on_history_cleared_all(target_agent)
     return outcome
 
@@ -677,7 +694,8 @@ _STANDARD_PAYLOAD_HANDLERS: dict[type[CommandPayload], _StandardPayloadHandler] 
     SaveHistoryCommand: _handle_save_history,
     LoadHistoryCommand: _handle_load_history,
     HistoryViewCommand: _handle_history_view,
-    HistoryRewindCommand: _handle_history_rewind,
+    HistoryRewindCommand: _handle_history_navigation,
+    HistoryBranchCommand: _handle_history_navigation,
     HistoryReviewCommand: _handle_history_review,
     HistoryFixCommand: _handle_history_fix,
     HistoryWebClearCommand: _handle_history_webclear,

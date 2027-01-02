@@ -92,6 +92,9 @@ def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
         return None
     index, _ = prefix
     cleaned = [*args[:index], "go"]
+    if args[index : index + 3] == ["session", "journal", "import"]:
+        # An import can hand off to go. Replay the journal, not the import.
+        return cleaned
     if index < len(args) and args[index] in {"go", "local"}:
         index += 1
 
@@ -117,7 +120,12 @@ def _replay_args(raw_args: Sequence[str]) -> list[str] | None:
             if "," not in value:
                 continue
         # A v2 bundle is exclusive to one run; a resumed process needs fresh paths.
-        if name in {"--atif2", "--atif2-output", "--atif2-exclude-tool-errors"}:
+        if name in {
+            "--atif2",
+            "--atif2-output",
+            "--atif2-exclude-tool-errors",
+            "--atif2-with-session",
+        }:
             continue
         cleaned.extend(words)
     return cleaned
@@ -135,8 +143,7 @@ def build_cli_resume_command(
         not session_id
         or request.mode != "interactive"
         or not request.is_repl
-        or request.no_home
-        or request.isolated
+        or not request.allow_sessions
         or request.model_base_url is not None
     ):
         return None

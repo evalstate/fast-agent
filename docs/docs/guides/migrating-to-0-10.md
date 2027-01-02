@@ -164,8 +164,9 @@ picker initialization. Picker history no longer implicitly satisfies
 `$system.default`; configure `model_references.system.default` when using that
 reference as an unattended default.
 
-`--resume` does not open the picker. It uses the model saved in the session
-snapshot and restores each persisted agent model during hydration.
+`--resume` normally uses the model saved in the session. If a
+[journal import](sessions.md#resume-or-import-an-older-session) has no saved
+model or configured default, interactive resume opens the model picker.
 
 Unattended runs cannot use the picker. CI, one-shot, `--no-home`, server,
 batch, and programmatic harness runs must configure or pass a model:

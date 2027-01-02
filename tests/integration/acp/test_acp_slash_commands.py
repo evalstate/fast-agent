@@ -563,6 +563,7 @@ async def test_slash_command_session_resume_switches_current_mode(tmp_path: Path
         handler = _handler(
             instance,
             agent_name="beta",
+            session_id=session.session_id,
             set_current_mode_callback=_set_current_mode,
         )
         response = await handler.execute_command(
@@ -1143,9 +1144,9 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
         assert "Pinned session" in response
         assert "Research notes" in response
 
-        metadata = json.loads((manager.base_dir / session.session_id / "session.json").read_text())
-        assert metadata["metadata"].get("pinned") is True
-        assert metadata["metadata"].get("title") == "Research notes"
+        stored = manager.read_session(session.session_id)
+        assert stored is not None and stored.snapshot.metadata.pinned
+        assert stored.snapshot.metadata.title == "Research notes"
 
         list_response = await handler.execute_command("session", "list")
         assert "pin" in list_response.lower()
@@ -1153,8 +1154,8 @@ async def test_slash_command_session_pin_sets_metadata(tmp_path: Path) -> None:
 
         response = await handler.execute_command("session", "unpin")
         assert "Unpinned session" in response
-        metadata = json.loads((manager.base_dir / session.session_id / "session.json").read_text())
-        assert metadata["metadata"].get("pinned") is not True
+        stored = manager.read_session(session.session_id)
+        assert stored is not None and not stored.snapshot.metadata.pinned
     finally:
         update_global_settings(old_settings)
         reset_session_manager()
@@ -1214,7 +1215,7 @@ async def test_slash_command_session_export_writes_trace_for_current_session(
         )
 
         output_path = tmp_path / "slash-trace.jsonl"
-        manager = SessionManager(home_override=home)
+        manager = SessionManager(home_override=home, session_format=8)
         set_session_manager(manager)
         stub_agent = StubAgent(message_history=[])
         stub_agent.context = SimpleNamespace(session_manager=manager)

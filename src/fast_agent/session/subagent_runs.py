@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import unicodedata
@@ -14,15 +15,23 @@ from pydantic import BaseModel, ValidationError
 import fast_agent.trace as trace
 from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
 from fast_agent.llm.pricing import aggregate_priced_attempts
-from fast_agent.llm.usage_tracking import TurnUsage, UsageLedger, UsageReport, UserTurnUsage
+from fast_agent.llm.usage_tracking import (
+    TurnUsage,
+    UsageAccumulator,
+    UsageLedger,
+    UsageReport,
+    UserTurnUsage,
+)
+from fast_agent.session.format import is_journal
 from fast_agent.session.locking import SessionLockStore
 from fast_agent.session.snapshot import StoredSession
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Mapping
     from datetime import datetime
     from pathlib import Path
 
+    from fast_agent.interfaces import AgentProtocol
     from fast_agent.session.session_manager import Session, SessionManager
     from fast_agent.session.snapshot import (
         SessionChildLinkSnapshot,
@@ -406,10 +415,40 @@ def _parse_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]
     return tuple(attempts)
 
 
+def _journal_child_attempts(path: Path) -> tuple[TurnUsage, ...]:
+    from fast_agent.mcp.prompts.prompt_load import usage_reports_from_message
+    from fast_agent.session.journal import application, retention
+    from fast_agent.session.journal.catalog import Pinned
+    from fast_agent.session.journal.conversation import read_spend
+
+    with retention.reading(path):
+        snapshot = application.read_snapshot(path)
+        if snapshot.view.attempts:
+            # Incurred spend includes displaced branches and supersedes the
+            # visible history, even when some receipts have unknown usage.
+            return tuple(read_spend(snapshot).turns)
+        # A direct save may have only the reports on its selected messages.
+        return tuple(
+            attempt
+            for name in snapshot.view.agents
+            for message in Pinned(snapshot, name).messages()
+            if message.role == "assistant"
+            and FAST_AGENT_SYNTHETIC_FINAL_CHANNEL not in (message.channels or {})
+            for report in usage_reports_from_message(message)
+            for attempt in report.provider_attempts
+        )
+
+
 def _child_attempts(
     child: SessionLike, snapshot: "SessionSnapshot | None" = None
 ) -> tuple[TurnUsage, ...]:
-    """Provider attempts across every agent history file of one child session."""
+    """Provider attempts across all agents of one child session."""
+    if is_journal(child.directory):
+        try:
+            return _journal_child_attempts(child.directory)
+        except (OSError, ValueError):
+            # Usage display is best-effort; never fall back to legacy files.
+            return ()
     if snapshot is None:
         snapshot = _snapshot_of(child)
     try:
@@ -442,8 +481,18 @@ def collect_subagent_attempts(
     HC workers have independent ledgers. The returned attempts share the history
     cache and must be copied before adding them to an agent's usage.
     """
+    # Mirrored attempts were installed with the parent ledger. Only exclude
+    # those children; other built-in runs still have independent receipts.
+    mirrored: set[str] = set()
+    journal = parent.journal
+    if journal is not None and (view := journal.view).children:
+        mirrored.update(
+            item.child.session_id for item in view.attempts.values() if item.child is not None
+        )
     by_agent: dict[str, list[TurnUsage]] = {}
     for child in parent.manager.list_child_sessions(parent):
+        if child.session_id in mirrored:
+            continue
         link = child.snapshot.execution.child_link
         if (
             link is not None
@@ -453,6 +502,27 @@ def collect_subagent_attempts(
         ):
             by_agent.setdefault(link.parent_agent_name, []).extend(_child_attempts(child))
     return by_agent
+
+
+async def restore_subagent_usage(session: Session, agents: Mapping[str, AgentProtocol]) -> None:
+    """Merge independent built-in child receipts after replacing the parent ledger."""
+    ledgers: dict[str, tuple[UsageAccumulator, UsageAccumulator]] = {}
+    for name, agent in agents.items():
+        total = agent.usage_accumulator
+        subtotal = getattr(agent, "subagent_usage_accumulator", None)
+        if isinstance(total, UsageAccumulator) and isinstance(subtotal, UsageAccumulator):
+            # Journal install already reset the subtotal and loaded mirrored receipts.
+            if session.journal is None:
+                subtotal.reset()
+            ledgers[name] = (total, subtotal)
+    if not ledgers:
+        return
+
+    attempts = await asyncio.to_thread(collect_subagent_attempts, session, ledgers.keys())
+    for name, turns in attempts.items():
+        total, subtotal = ledgers[name]
+        for turn in turns:
+            total.add_subagent_turn(turn, subtotal)
 
 
 def _hc_child_usage_ledger(child: SessionLike) -> UsageLedger | None:

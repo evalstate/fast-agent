@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -10,6 +11,8 @@ import httpx
 import pytest
 from typer.testing import CliRunner
 
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.cli.commands import go
 from fast_agent.cli.main import app
 from fast_agent.cli.runtime import agent_setup, hc_recovery
@@ -20,9 +23,9 @@ from fast_agent.llm.model_overlays import (
     clear_ephemeral_model_overlays,
     load_model_overlay_registry,
 )
+from fast_agent.mcp.prompt import Prompt
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.snapshot import (
-    SessionAgentSnapshot,
     SessionModelOverlayRef,
     SessionSnapshot,
     _capture_model_overlay_refs,
@@ -40,22 +43,26 @@ SESSION = "session-endpoint"
 
 
 def seed(home: Path, ref: SessionModelOverlayRef) -> None:
-    manager = SessionManager(home_override=home)
-    session = manager.create_session_with_id(SESSION)
-    (session.directory / "history_agent.json").write_text("[]")
-
     def patch(snapshot: SessionSnapshot) -> None:
-        snapshot.continuation.active_agent = "agent"
-        snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
-            history_file="history_agent.json",
-            model=MODEL,
-            model_spec=SPEC,
-            provider="openresponses",
-            model_overlay_refs=[ref],
-        )
+        saved = snapshot.continuation.agents["agent"]
+        saved.model = MODEL
+        saved.model_spec = SPEC
+        saved.provider = "openresponses"
+        saved.model_overlay_refs = [ref]
 
-    session.patch_snapshot(patch)
-    manager.close()
+    async def save() -> None:
+        manager = SessionManager(home_override=home)
+        agent = ToolAgent(AgentConfig("agent"))
+        try:
+            session = manager.create_session_with_id(SESSION)
+            agent.load_message_history([Prompt.user("old question")])
+            await session.save_history(agent, checkpoint=True)
+            session.patch_snapshot(patch)
+        finally:
+            manager.close()
+            await agent.shutdown()
+
+    asyncio.run(save())
 
 
 @pytest.fixture
@@ -94,6 +101,28 @@ def probes(monkeypatch: pytest.MonkeyPatch):
 
 def resume(home: Path, *args: str, command: str = "go"):
     return CliRunner().invoke(app, ["--home", str(home), command, "--resume", SESSION, *args])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
+@pytest.mark.parametrize("options", [(), ("--base-url", "https://new.test")])
+def test_missing_journal_resume_explains_legacy_store_without_fallback(
+    tmp_path, probes, monkeypatch, options
+):
+    legacy = SessionManager(home_override=tmp_path, session_format=8)
+    session = legacy.create_session_with_id(SESSION, metadata={"title": "Legacy"})
+    manifest = session.directory / "session.json"
+    legacy.close()
+    before = manifest.read_bytes()
+
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    result = resume(tmp_path, *options)
+
+    assert result.exit_code == 1
+    assert f"Session not found: {SESSION!r}" in result.output
+    assert "session migrate" in " ".join(result.output.split())
+    assert not probes
+    assert manifest.read_bytes() == before
+    assert not list((tmp_path / "sessions-v9").glob("*/session.json"))
 
 
 @pytest.mark.parametrize("command", ["local", "go"])
@@ -239,9 +268,7 @@ def test_hc_recovery_uses_relaunch_options_not_auto_selected_model(
 def test_explicit_replacement_restores_history_without_old_endpoint(
     tmp_path, probes, monkeypatch, marker
 ):
-    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-    from fast_agent.mcp.prompt_serialization import save_messages
-
+    monkeypatch.chdir(tmp_path)
     seed(
         tmp_path,
         SessionModelOverlayRef(
@@ -250,10 +277,6 @@ def test_explicit_replacement_restores_history_without_old_endpoint(
             requires_auth=marker == "<model-url>",
         ),
     )
-    save_messages(
-        [PromptMessageExtended(role="user", content=[{"type": "text", "text": "old question"}])],
-        str(tmp_path / "sessions" / SESSION / "history_agent.json"),
-    )
     seen = []
 
     async def inspect_flow(agent_app, request, **kwargs):
@@ -261,7 +284,6 @@ def test_explicit_replacement_restores_history_without_old_endpoint(
         seen.append((agent.llm.model_name, [m.all_text() for m in agent.message_history]))
         assert not agent_app.latest_session_restore_result().warnings
 
-    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(agent_setup, "_run_cli_flow", inspect_flow)
     monkeypatch.setattr(
         go, "run_request", lambda request: asyncio.run(agent_setup.run_agent_request(request))
@@ -297,7 +319,13 @@ def test_implicit_endpoint_credentials_withdraw_terminal_resume(
     published = []
     monkeypatch.setattr(herdr_session, "program_resume_configured", lambda: True)
     monkeypatch.setattr(herdr_session, "session_reporting_enabled", lambda: False)
-    monkeypatch.setattr(herdr_session, "report_program_resume_session", published.append)
+    monkeypatch.setattr(
+        herdr_session,
+        "report_program_resume_session",
+        lambda session_id, *, session_format=None, session_instance=None: published.append(
+            session_id
+        ),
+    )
     seed(tmp_path, SessionModelOverlayRef(ref="<local>"))
     manager = SessionManager(home_override=tmp_path)
     session = manager.load_session(SESSION)

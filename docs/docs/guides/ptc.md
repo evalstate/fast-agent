@@ -226,6 +226,11 @@ source. It doesn't infer functions from computed values, tool output or a
 restored data store. After resuming, supply the literal definition again.
 If checking fails, **nothing in that cell ran**, including the `store`.
 
+In the sandbox, `await forget("rows")` removes just that key and frees its
+space immediately. It returns `True` if the key existed, `False` otherwise.
+Like `store()`, it takes effect even if the cell later fails. It leaves a
+same-named `@persist` helper alone; use `await forget_helper("rows")` for that.
+
 ### Inspecting session helpers
 
 Open **F4 → 5 · MCP & PTC** in either Live view. Below `stored()`, **Helpers**

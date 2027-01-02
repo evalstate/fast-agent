@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.format import SessionVersion
 
 
 # ---------------------------------------------------------------------------
@@ -119,11 +120,13 @@ def _make_manager(
     *,
     env_name: str = ".fast-agent",
     retain_multiple: bool = False,
+    session_format: SessionVersion | None = None,
 ) -> SessionManager:
     return SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / env_name,
         retain_multiple=retain_multiple,
+        session_format=session_format,
     )
 
 
@@ -319,7 +322,7 @@ def test_inv1_legacy_naive_session_json_normalizes_to_aware_utc(
 
 @pytest.mark.asyncio
 async def test_inv1_find_interrupted_terminal_session_mixed_timestamps(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     agent = _SimpleHistoryAgent()
 
     s1 = manager.create_session()
@@ -378,7 +381,7 @@ async def test_inv1_format_session_entries_renders_local_wall_clock_time(
     monkeypatch.setenv("TZ", "America/New_York")
     time.tzset()
     try:
-        manager = _make_manager(tmp_path)
+        manager = _make_manager(tmp_path, session_format=8)
         session = manager.create_session()
         await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent()))
         sid = _session_id(session)
@@ -416,7 +419,7 @@ async def test_inv1_format_session_entries_renders_local_wall_clock_time(
 
 @pytest.mark.asyncio
 async def test_p1_3_ordinal_index_parity_with_empty_startup_session(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
 
     # Session A: persisted history.
     session_a = manager.create_session()
@@ -467,7 +470,7 @@ async def test_p1_3_ordinal_index_parity_with_empty_startup_session(tmp_path: Pa
 async def test_p1_5_hydrator_preserves_resolved_prompt_and_syncs_system_prompt(
     tmp_path: Path,
 ) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     seeded = manager.create_session()
     sid = _session_id(seeded)
     session_dir = seeded.directory
@@ -894,7 +897,7 @@ async def test_p0_4_session_runtime_replace_existing_replaces_owned_session(
     tmp_path: Path,
 ) -> None:
     acp_id = "acp-replace-owned"
-    manager = _make_manager(tmp_path, retain_multiple=True)
+    manager = _make_manager(tmp_path, retain_multiple=True, session_format=8)
     try:
         original = manager.create_session_with_id(acp_id)
         original.set_title("Old Title")
@@ -1282,7 +1285,7 @@ async def test_inv10_live_session_mutations_emit_report_current_session(
 
 
 def test_p1_7_trace_exporter_refuses_history_file_outside_session_dir(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     session = manager.create_session()
     sid = _session_id(session)
     _abort_or_release(manager, session)
@@ -1330,7 +1333,7 @@ def test_p1_7_trace_exporter_refuses_history_file_outside_session_dir(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_p1_7_trace_exporter_tolerates_corrupt_trajectory_json(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     session = manager.create_session()
     await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent("main")))
     sid = _session_id(session)
@@ -1455,7 +1458,8 @@ def test_p0_1_delete_session_refuses_store_infra_symlinks_and_non_sessions(
 
 @pytest.mark.asyncio
 async def test_p0_2_acp_scoped_resume_and_non_activating_load(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path, retain_multiple=True)
+    # Only v8 supports importing another session's history into a running ACP tab.
+    manager = _make_manager(tmp_path, retain_multiple=True, session_format=8)
     try:
         # Seed an unowned persisted session s-saved on disk.
         saved = manager.create_session_with_id("s-saved")
@@ -1740,7 +1744,7 @@ def test_p1_7_cross_loop_close_cleanly_waits_for_metadata_and_pointer_cleanup(
 
 
 def test_p1_8_fork_session_rejects_escaping_and_symlinked_files(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         outside_file = tmp_path / "outside.json"
         outside_file.write_text('{"secret": true}', encoding="utf-8")
@@ -1803,7 +1807,7 @@ def test_p1_8_fork_session_rejects_escaping_and_symlinked_files(tmp_path: Path) 
 async def test_p1_9_p1_10_atif_export_skips_symlinks_and_malformed_trajectories(
     tmp_path: Path,
 ) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         session = manager.create_session()
         await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent("main")))

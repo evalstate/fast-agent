@@ -1,5 +1,4 @@
 import math
-import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields
 from importlib import import_module
@@ -14,7 +13,7 @@ from fast_agent.constants import (
 )
 from fast_agent.core.exceptions import ModelConfigError
 from fast_agent.interfaces import AgentProtocol, FastAgentLLMProtocol, LLMFactoryProtocol
-from fast_agent.llm.compaction_support import CompactAt, CompactionMode
+from fast_agent.llm.compaction_support import CompactAt, CompactionMode, parse_context_window
 from fast_agent.llm.model_aliases import BUILTIN_MODEL_ALIASES, RETIRED_HF_PICKER_NAMES
 from fast_agent.llm.model_database import GPT_63_ASTRA_MODEL, ModelDatabase
 from fast_agent.llm.model_overlays import (
@@ -1065,26 +1064,12 @@ def _parse_compact_at_query(query_params: ModelQueryPairs, model_spec: str) -> C
         raise ModelConfigError(f"{exc} in '{model_spec}'.") from exc
 
 
-_CONTEXT_WINDOW_QUERY_RE = re.compile(r"(\d+)(ki|mi|k|m)?")
-_CONTEXT_WINDOW_MULTIPLIERS = {
-    None: 1,
-    "k": 1_000,
-    "m": 1_000_000,
-    "ki": 1_024,
-    "mi": 1_048_576,
-}
-
-
 def _parse_context_window_query(query_params: ModelQueryPairs, model_spec: str) -> int | None:
     if not _has_query_key(query_params, "context_window"):
         return None
     raw_value = _collect_query_values(query_params, ("context_window",))[-1]
-    cleaned = raw_value.strip().lower().replace("_", "")
-    match = _CONTEXT_WINDOW_QUERY_RE.fullmatch(cleaned)
-    if match:
-        tokens = int(match.group(1)) * _CONTEXT_WINDOW_MULTIPLIERS[match.group(2)]
-        if tokens >= 1_000:
-            return tokens
+    if (tokens := parse_context_window(raw_value)) is not None:
+        return tokens
     raise ModelConfigError(
         f"Invalid context_window value '{raw_value}' in '{model_spec}'. "
         "Use a token count of at least 1,000 (e.g. 128k, 256ki, 1m, 262144)."

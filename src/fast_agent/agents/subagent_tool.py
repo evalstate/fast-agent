@@ -840,6 +840,9 @@ def _create_child_session(
 ) -> Session | None:
     """Create a child persistence target when this invocation has an active parent."""
     parent_context = agent.context
+    config = parent_context.config if parent_context is not None else None
+    if config is not None and (config._fast_agent_no_home or not config.session_history):
+        return None
     manager: SessionManager | None = (
         parent_context.session_manager if parent_context is not None else None
     )

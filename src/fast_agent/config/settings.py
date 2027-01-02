@@ -290,7 +290,7 @@ class Settings(BaseSettings):
     """Persist session history in the environment sessions folder (default: True)."""
 
     session_history_window: int = DEFAULT_SESSION_HISTORY_WINDOW
-    """Maximum number of sessions to keep in the rolling window (0 disables pruning)."""
+    """Resume window size, also the v8 retention limit (0 means unlimited)."""
 
     git_aware: bool = False
     """Persist git repository provenance in session snapshots and trace exports."""

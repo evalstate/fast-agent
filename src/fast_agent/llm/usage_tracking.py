@@ -14,14 +14,16 @@ from uuid import uuid4
 from pydantic import (
     BaseModel,
     Field,
+    JsonValue,
     PrivateAttr,
+    ValidationInfo,
     computed_field,
     field_validator,
     model_validator,
 )
 
 import fast_agent.trace as trace
-from fast_agent.core.logging.json_serializer import JsonValue, snapshot_json_value
+from fast_agent.core.logging.json_serializer import snapshot_json_value
 from fast_agent.llm.model_database import ModelDatabase
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.response_telemetry import RequestTimingCapture
@@ -153,7 +155,11 @@ class TurnUsage(BaseModel):
 
     @field_validator("raw_usage", mode="before")
     @classmethod
-    def snapshot_raw_usage(cls, value: object | None) -> JsonValue:
+    def snapshot_raw_usage(cls, value: object | None, info: ValidationInfo) -> object:
+        # The JSON parser already detached the entire tree. Still validate it
+        # as JsonValue, but don't walk it again looking for live SDK objects.
+        if info.mode == "json":
+            return value
         return snapshot_json_value(value)
 
     @model_validator(mode="after")
@@ -177,6 +183,11 @@ class TurnUsage(BaseModel):
         if self.prompt.total is None or self.completion.total is None:
             return None
         return self.prompt.total + self.completion.total
+
+    @property
+    def effective_context_tokens(self) -> int | None:
+        """Use the provider's context measurement, including an explicit zero."""
+        return self.context_tokens if self.context_tokens is not None else self.total
 
 
 @dataclass(frozen=True, slots=True)
@@ -725,7 +736,7 @@ class UsageAccumulator(BaseModel):
             return self._context_estimate
         for turn in reversed(self.turns):
             if not turn.discarded and not turn.merged_subagent:
-                return turn.context_tokens if turn.context_tokens is not None else turn.total
+                return turn.effective_context_tokens
         return None
 
     @computed_field

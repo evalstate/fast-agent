@@ -416,17 +416,18 @@ def activate_model_picker_provider(action: ProviderActivation) -> bool:
     return True
 
 
-def _startup_session_choice(stored: StoredSession) -> StartupSession:
-    from fast_agent.session.session_manager import display_session_name
+def _startup_session_choice(stored: StoredSession, *, label: str) -> StartupSession:
     from fast_agent.ui.model_picker_state import StartupSession
 
     from .harness_startup import snapshot_model_spec
 
     return StartupSession(
         session_id=stored.session_id,
-        title=stored.snapshot.display_title or display_session_name(stored.session_id),
+        title=stored.snapshot.display_title or label,
         last_activity=stored.snapshot.last_activity,
         model_spec=snapshot_model_spec(stored.snapshot),
+        instance=stored.instance,
+        display_id=label,
     )
 
 
@@ -435,23 +436,29 @@ def _startup_model_is_available(stored: StoredSession) -> bool:
 
 
 def _startup_session(home: Path | None) -> StartupSession | None:
-    from fast_agent.session.session_manager import SessionManager
+    from fast_agent.session.session_manager import SessionManager, display_session_name
 
     from .harness_startup import latest_resumable_session
 
     # Discovery is optional. An unreadable session store must not block new chats.
     try:
-        stored = latest_resumable_session(
-            SessionManager(home_override=home), eligible=_startup_model_is_available
-        )
+        manager = SessionManager(home_override=home)
+        stored = latest_resumable_session(manager, eligible=_startup_model_is_available)
+        if stored is None:
+            return None
+        sid = stored.session_id
+        label = display_session_name(sid, session_format=stored.snapshot.schema_version)
+        if label != sid and manager.resolve_session_name(label) != sid:
+            label = sid
+        return _startup_session_choice(stored, label=label)
     except (OSError, ValueError):
         logger.debug("Could not read the latest session for the startup picker", exc_info=True)
         return None
-    return _startup_session_choice(stored) if stored is not None else None
 
 
 def _startup_sessions(home: Path | None) -> tuple[StartupSession, ...]:
     from fast_agent.core.harness import HARNESS_SESSION_ID_PATTERN
+    from fast_agent.session.formatting import session_display_names
     from fast_agent.session.session_manager import SessionManager
 
     from .harness_startup import _stored_session_has_persisted_content
@@ -459,9 +466,11 @@ def _startup_sessions(home: Path | None) -> tuple[StartupSession, ...]:
     # Match the explicit harness resume target rules without acquiring any leases.
     try:
         manager = SessionManager(home_override=home)
+        sessions = manager.list_sessions()
+        labels = session_display_names(sessions)
         return tuple(
-            _startup_session_choice(stored)
-            for stored in manager.list_sessions()
+            _startup_session_choice(stored, label=labels[stored.session_id])
+            for stored in sessions
             if stored.snapshot.execution.resumable
             and HARNESS_SESSION_ID_PATTERN.fullmatch(stored.session_id)
             and not manager.owned_elsewhere(stored.session_id)
@@ -524,7 +533,12 @@ async def _select_model_from_picker(
     mode = request.repl_live_mode(tui)
     if mode:
         request.live_mode = mode
-    can_resume = request.allow_sessions and request.model_base_url is None
+    can_resume = (
+        request.allow_sessions
+        and (request.atif2_with_session or config_payload.get("session_history", True))
+        and request.model_base_url is None
+        and request.resume is None
+    )
     home = resolve_fast_agent_home(
         cli_override=request.home or config_payload.get("home"), no_home=request.no_home
     )

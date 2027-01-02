@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -349,7 +350,11 @@ async def test_pending_image_compaction_uses_fixed_estimate(
 ) -> None:
     from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, ImageContent
 
-    from fast_agent.history.compaction import estimate_tokens, is_compaction_message
+    from fast_agent.history.compaction import (
+        estimate_restored_context,
+        estimate_tokens,
+        is_compaction_message,
+    )
 
     class SummaryAgent(_Agent):
         def __init__(self) -> None:
@@ -405,7 +410,8 @@ async def test_pending_image_compaction_uses_fixed_estimate(
     assert any(is_compaction_message(msg) for msg in agent.message_history) == compacted
     if compacted:
         assert agent.usage_accumulator.current_context_tokens == (
-            estimate_tokens(agent.message_history) + estimate_tokens(runner.delta_messages)
+            estimate_restored_context(agent.message_history)
+            + estimate_tokens(runner.delta_messages)
         )
     else:
         assert agent.message_history == history
@@ -445,3 +451,92 @@ async def test_compaction_is_announced_only_once_it_starts(
 
     announcements = [line for line in shown if "compacting history" in line]
     assert announcements == (["context at 90% — compacting history mid-turn"] if proceeds else [])
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_disk_pressure_warns_once_per_turn_and_does_not_mask_other_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent = _Agent("source")
+    messages: list[tuple[str, str | None]] = []
+    failures: list[Exception | None] = []
+    attempts = 0
+    outcome: list[Exception | CompactionResult] = [OSError(errno.EDQUOT, "Disk quota exceeded")]
+    active_turn = [SimpleNamespace(compaction_deferred=False)]
+
+    async def fake_compact(_agent: object, **_kwargs: object) -> CompactionResult:
+        nonlocal attempts
+        attempts += 1
+        current = outcome[0]
+        if isinstance(current, Exception):
+            raise current
+        return current
+
+    def record_message(
+        _ctx: object, message: object, *, style: str | None = None, **_kw: object
+    ) -> None:
+        messages.append((str(message), style))
+
+    def record_failure(_ctx: object, *, error: Exception | None = None, **_kw: object) -> None:
+        failures.append(error)
+
+    monkeypatch.setattr("fast_agent.hooks.compaction.managed_turn", lambda _agent: active_turn[0])
+    monkeypatch.setattr("fast_agent.hooks.compaction.compact_conversation", fake_compact)
+    monkeypatch.setattr("fast_agent.hooks.compaction.show_hook_message", record_message)
+    monkeypatch.setattr("fast_agent.hooks.compaction.show_hook_failure", record_failure)
+
+    # Turn 1: repeated disk pressure across mid-turn iterations and turn completion warns once.
+    turn1 = _Runner(agent)
+    for turn1.iteration in range(3):
+        await auto_compact_history_mid_turn(
+            HookContext(
+                runner=turn1,
+                agent=agent,
+                message=_tool_use_message(),
+                hook_type="before_followup_llm_call",
+            )
+        )
+    assert attempts == 1 and len(messages) == 1
+    await auto_compact_history(
+        HookContext(
+            runner=turn1,
+            agent=agent,
+            message=_complete_message(),
+            hook_type="after_turn_complete",
+        )
+    )
+
+    assert attempts == 1
+    assert failures == []
+    assert len(messages) == 1
+    assert messages[0][0].startswith("Could not save journal compaction")
+
+    # Turn 2: compaction works normally on a subsequent managed turn.
+    messages.clear()
+    active_turn[0] = SimpleNamespace(compaction_deferred=False)
+    outcome[0] = _result("source")
+    await auto_compact_history(
+        HookContext(
+            runner=_Runner(agent),
+            agent=agent,
+            message=_complete_message(),
+            hook_type="after_turn_complete",
+        )
+    )
+    assert attempts == 2
+    assert failures == []
+    assert len(messages) == 1
+
+    # Turn 3: other errors are still surfaced through show_hook_failure (not masked).
+    active_turn[0] = SimpleNamespace(compaction_deferred=False)
+    boom = RuntimeError("provider unavailable")
+    outcome[0] = boom
+    await auto_compact_history_mid_turn(
+        HookContext(
+            runner=_Runner(agent),
+            agent=agent,
+            message=_tool_use_message(),
+            hook_type="before_followup_llm_call",
+        )
+    )
+    assert failures == [boom]

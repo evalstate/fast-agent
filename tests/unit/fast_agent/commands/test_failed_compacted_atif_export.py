@@ -152,7 +152,10 @@ async def test_harness_exports_compacted_tool_turn(
     media: str,
 ) -> None:
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+        session_format=8,
     )
     session = manager.create_session()
     manager.set_current_session(session)

@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="description" content="Explore fast-agent session journal v9: rewind a turn, inspect the files, interrupt a save and compare the Windows and POSIX defaults.">
+<title>What survives a restart? · fast-agent session journal v9</title>
+<style>
+:root {
+  --ink:#12283b; --navy:#102a40; --muted:#496074; --sea:#006c60; --mint:#91edd1;
+  --wash:#e0f4eb; --line:#d6dfe3; --bg:#f3f5f5; --gold:#f2bd57; --warn:#89430c;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,monospace;
+}
+* {box-sizing:border-box}
+body {margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main, header>div, footer {width:min(1050px,92%);margin:auto}
+h1,h2,h3,p,dl,dd,figure,pre {margin:0}
+h1,h2,h3 {line-height:1.13;letter-spacing:-.035em;text-wrap:balance}
+h1 {margin:38px 0 16px;letter-spacing:-.052em;font-size:clamp(2.45rem,6vw,4.4rem)}
+h2 {font-size:clamp(1.65rem,3.6vw,2.3rem)}
+h3 {font-size:1.25rem;line-height:1.25}
+p {max-width:76ch}
+p+p,h2+p,h3+p {margin-top:10px}
+code,pre,.tag,.kicker {font-family:var(--mono)}
+code,pre {overflow-wrap:anywhere;font-size:.93em}
+pre {white-space:pre-wrap;line-height:1.75}
+button,select {color:var(--ink);font:inherit;min-height:46px;cursor:pointer}
+button {font-weight:650;background:white;border:1px solid #aec1c9;border-radius:9px;padding:10px}
+button:hover,select:hover {border-color:var(--sea);background:#f3fbf9}
+button[aria-pressed="true"] {background:var(--wash);border-color:var(--sea);box-shadow:inset 0 0 0 1px var(--sea);color:var(--sea)}
+:focus-visible {outline:3px solid #d27c00;outline-offset:4px}
+a {color:var(--sea);text-underline-offset:4px}
+.small,footer {color:var(--muted);font-size:.9rem}
+.bar,.brand,nav {display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.bar {justify-content:space-between}
+.brand {gap:10px}
+.tag,.kicker {font-weight:700;font-size:.79rem;letter-spacing:.06em;text-transform:uppercase}
+.kicker {color:var(--sea);margin:0 0 10px}
+header {background:var(--navy);color:white;border-top:5px solid #59d5bb;padding:20px 0 14px}
+header a,header .tag {color:#d8e8f0}
+header p {font-size:1.1rem;color:#e1eff4;max-width:63ch}
+header .tag a {text-transform:none;letter-spacing:0;font-size:.88rem}
+nav {gap:0 28px;margin-top:28px;border-top:1px solid #476176}
+nav a {padding:13px 0;font-weight:600;text-decoration:none;font-size:.94rem}
+nav a:hover {text-decoration:underline}
+nav span,h1 em {color:var(--mint);font-style:normal}
+nav span {margin-right:6px;font:600 .82rem var(--mono)}
+section {scroll-margin-top:18px;margin:44px 0}
+.card,.note {margin-top:20px;border-radius:18px;background:white;border:1px solid var(--line);padding:clamp(16px,3vw,29px)}
+.card + p.small,.result + p.small {margin-top:14px}
+#selected,#defaults .tag {text-transform:none}
+.note {max-width:none;border:0;border-radius:0 10px 10px 0;border-left:4px solid var(--sea);background:var(--wash);padding:16px 20px}
+.grid,.steps,.stats,.rows,.setting {display:grid;gap:20px;align-items:start}
+.grid {grid-template-columns:1fr 1fr;gap:clamp(18px,3vw,32px)}
+.grid>*,.steps>*,.stats>*,.setting>* {min-width:0}
+.steps {grid-template-columns:repeat(4,1fr);gap:8px}
+.steps button {font-size:.94rem}
+.steps b {margin-right:6px;font:600 .83rem var(--mono)}
+.scene {align-items:center;margin-top:20px}
+.dark {background:var(--navy);color:white;border-radius:13px;padding:clamp(14px,2.5vw,24px)}
+.dark .tag,.dark h3 {color:var(--mint)}
+.dark .small {color:#d0e2eb}
+.diagram {display:block;width:100%;height:auto;font:bold 18px system-ui;overflow:visible}
+.diagram .edge {fill:none;stroke:#9cb6c7;stroke-width:4;stroke-linecap:round}
+.diagram .label {fill:white;font:600 17px var(--mono)}
+.diagram .node {fill:var(--navy);text-anchor:middle}
+.diagram .ring {stroke:white;stroke-width:2.5;fill:none}
+#branch[data-frame="0"] .alternate,#branch[data-frame="1"] .alternate,
+#branch:not([data-frame="1"]) .splitpoint {display:none}
+#branch[data-frame="0"] .placeholder {display:block}
+.placeholder {display:none;fill:#d0e2eb;font:16px system-ui}
+#action {display:inline-block;font:600 .94rem/1.5 var(--mono);color:var(--sea);margin-bottom:10px;overflow-wrap:anywhere}
+#story {min-height:4.65em}
+.stats {margin-top:18px;grid-template-columns:repeat(3,1fr);gap:10px}
+.stats div,.rows div {border-top:1px solid var(--line);padding-top:10px}
+dt {color:var(--muted);font-size:.85rem}
+dd {font-weight:700;margin-top:2px}
+.command {background:#edf2f5;border-radius:8px;padding:12px 14px;margin-top:16px}
+.rows {gap:10px}
+.rows button {display:flex;align-items:center;justify-content:space-between;text-align:left;gap:8px;padding:12px 14px}
+.rows small {font-size:.8rem;font-weight:500}
+.rows span {display:block}
+#files .path {margin:0 0 10px;font:600 .9rem/1.55 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+#files .rows {padding-left:12px;border-left:2px solid var(--line)}
+#files .rows code {font-size:.91rem}
+#files .dark {align-self:stretch}
+#files .dark p {margin-top:12px}
+#fileHint {border-top:1px solid #476176;padding-top:14px}
+#files h3 {margin-top:14px}
+.timeline {position:relative}
+.timeline button {justify-content:start;gap:14px}
+.timeline b {font:700 .95rem var(--mono);padding:6px 9px;background:#edf2f5;border-radius:50%}
+.timeline [aria-pressed="true"] b {background:var(--sea);color:white}
+.timeline small {display:block;color:var(--muted);line-height:1.45;margin-top:3px}
+.recovery {align-self:stretch;background:#f4f7f8;border-radius:13px;padding:clamp(16px,2.5vw,25px)}
+.recovery h3 {margin:10px 0}
+.outcome {display:grid;gap:12px;grid-template-columns:1fr 1fr;margin:18px 0 12px}
+.outcome div {padding-top:10px;border-top:2px solid var(--sea)}
+.outcome dd {font-size:1.32rem;letter-spacing:-.04em;line-height:1.23;color:var(--sea)}
+#lab[data-frame="2"] .power {border-color:#bc762b}
+#lab[data-frame="2"] .power dd {color:var(--warn)}
+#lab .tag {color:var(--muted)}
+aside h3 {font-size:1.12rem}
+.setting {grid-template-columns:1fr 1fr;gap:12px}
+label {display:block;font-size:.9rem;font-weight:650}
+select {display:block;margin-top:6px;width:100%;border-radius:8px;padding:8px;border:1px solid #98b0bc;font-size:1rem;background:white}
+.result {margin-top:16px;padding:16px;background:var(--wash);border-radius:12px}
+.result[data-error="true"] {background:#fff1da;color:#793803}
+.result code {display:block;font-size:.95rem;margin:6px 0 10px}
+#defaults .dark pre {margin:12px 0}
+#defaults .dark p {margin-top:12px}
+#defaults .dark {align-self:stretch}
+details {border-top:1px solid var(--line);margin-top:20px;padding-top:14px}
+summary {cursor:pointer;font-weight:700;padding:6px 0}
+details p {margin-top:10px}
+footer {border-top:1px solid var(--line);padding:22px 0 32px}
+.print {display:none}
+@media(max-width:780px) {
+  .grid {grid-template-columns:1fr}
+  .card {border-radius:14px}
+  .diagram {max-width:440px;margin:auto}
+  #story {min-height:0}
+  section {margin:34px 0}
+  header p {font-size:1rem}
+  .steps button {font-size:.88rem;padding:10px 4px}
+  .brand {font-size:.75rem}
+  nav {column-gap:18px}
+}
+@media(max-width:550px) {
+  nav {display:grid;grid-template-columns:1fr 1fr;gap:0 8px;margin-top:22px;padding-top:6px}
+  nav a {padding:9px 0}
+  .steps {grid-template-columns:1fr 1fr}
+  .stats {gap:7px}
+  .stats dt {font-size:.76rem}
+  .stats dd {font-size:.93rem}
+  .setting {grid-template-columns:1fr}
+  .outcome dd {font-size:1.18rem}
+  #files .rows button {padding:11px}
+  #files .rows small {display:none}
+  .card {padding:14px}
+  .dark {padding:14px}
+  h1 {margin-top:26px}
+  .diagram .label {font-size:18px}
+  .tag {font-size:.74rem}
+  #files .path {font-size:.82rem}
+}
+@media print {
+  @page {margin:14mm}
+  * {print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  body {font-size:10pt;background:white}
+  main,header>div,footer {width:100%}
+  nav,.steps,.setting,header a,footer a {display:none}
+  .print {display:block}
+  .grid {grid-template-columns:1fr 1fr;gap:16px}
+  section {margin:22px 0}
+  h1 {font-size:28pt;margin:14px 0}
+  h2 {font-size:19pt}
+  h2,h2+p {break-after:avoid}
+  .card,aside,footer {break-inside:avoid}
+  .card {padding:15px}
+  .rows button {padding:5px 10px;min-height:34px}
+  .rows small {display:none}
+}
+</style>
+</head>
+<body>
+<header><div>
+  <div class="bar tag">
+    <span class="brand"><svg width="34" height="24" viewBox="0 0 34 24" fill="none" stroke="#91edd1" stroke-width="2.5" aria-hidden="true"><path d="M4 5H30M9 5C19 5 13 19 23 19H30"/><circle cx="4" cy="5" r="3" fill="#91edd1"/><circle cx="30" cy="5" r="3"/><circle cx="30" cy="19" r="3" fill="#91edd1"/></svg>fast-agent / session journal v9</span>
+    <a href="session-journal-v9-j6.html">J6 performance report →</a>
+  </div>
+  <h1>What survives <em>a restart?</em></h1>
+  <p>On supported local storage, an acknowledged v9 save survives a crash. You can recover messages and sandbox values, but rewinding won’t undo a file you wrote.</p>
+  <nav aria-label="Guide sections">
+    <a href="#branches"><span>01</span> Rewind</a><a href="#files"><span>02</span> On disk</a>
+    <a href="#crash"><span>03</span> Crash test</a><a href="#defaults"><span>04</span> Defaults</a>
+  </nav>
+</div></header>
+<main>
+<noscript><p class="note">These diagrams show one example each. Enable JavaScript to try the alternatives. The examples never touch a real session.</p></noscript>
+<section id="branches">
+  <div class="kicker">01 / Conversation state</div>
+  <h2>Rewind without losing the original</h2>
+  <p>Imagine making a chart. In turn A you choose teal. In B you change it to gold and save <code>chart.svg</code>. Now you want to try blue without overwriting the file.</p>
+  <div class="card" id="branch" data-frame="0">
+    <div class="steps" role="group" aria-label="Choose a point in the example">
+      <button aria-pressed="true"><b>1</b> Save gold</button>
+      <button aria-pressed="false"><b>2</b> Rewind</button>
+      <button aria-pressed="false"><b>3</b> Draft blue</button>
+      <button aria-pressed="false"><b>4</b> Switch back</button>
+    </div>
+    <div class="grid scene">
+      <figure class="dark">
+        <div class="bar"><span class="tag" id="selected">Selected · b1</span><span class="small" id="calls">2 turns run</span></div>
+        <svg class="diagram" viewBox="0 0 360 164" aria-hidden="true">
+          <path class="edge" d="M5 46H218"/>
+          <g class="alternate">
+            <path class="edge" d="M65 46C130 46 118 123 166 123H218"/>
+            <circle cx="218" cy="123" r="21" fill="#8dbcfb"/>
+            <text class="node" x="218" y="129">C</text>
+            <text class="label" x="254" y="129">b2</text>
+          </g>
+          <g class="splitpoint">
+            <path class="edge" d="M65 80V98Q65 119 86 119H98"/>
+            <text class="label" x="111" y="125">b2 starts at A</text>
+          </g>
+          <text class="placeholder" x="44" y="122">One branch · two typed inputs</text>
+          <circle cx="65" cy="46" r="21" fill="#91edd1"/>
+          <circle cx="218" cy="46" r="21" fill="#f2bd57"/>
+          <text class="node" x="65" y="52">A</text><text class="node" x="218" y="52">B</text>
+          <text class="label" x="254" y="52">b1</text>
+          <circle class="ring" id="tip" cx="218" cy="46" r="28"/>
+        </svg>
+        <figcaption class="small">The white ring marks where you’ll continue.</figcaption>
+      </figure>
+      <div aria-live="polite" aria-atomic="true">
+        <code id="action">B · “Save the gold chart.”</code>
+        <h3 id="storyTitle">The file matches the conversation.</h3>
+        <p id="story">Both the sandbox’s colour value and the file are gold. Choose Rewind to go back to the point just before B.</p>
+        <dl class="stats">
+          <div><dt>Visible turns</dt><dd id="visible">A → B</dd></div>
+          <div><dt>Sandbox</dt><dd id="value">Gold</dd></div>
+          <div><dt>chart.svg</dt><dd>Gold</dd></div>
+        </dl>
+      </div>
+    </div>
+  </div>
+  <p class="note"><b>Even if you exit immediately after rewind, the new selection is saved.</b> Rewind creates a branch before a typed input. Switching selects an existing branch. Neither calls a model, reruns a tool or reverses spending. Other agents keep their own positions.</p>
+  <p class="print">Rewind before B → b2 shows A, teal. Draft C → b2 shows A and C, blue. Switch to b1 → A and B, gold. The file stays gold throughout.</p>
+</section>
+
+<section id="files">
+  <div class="kicker">02 / Files and references</div>
+  <h2>One starting point for recovery</h2>
+  <p>Each agent can have several branches, but the session has one writer and one ordered journal. A new commit can select an old conversation without copying everything that came before it.</p>
+  <div class="card grid">
+    <div>
+      <p class="path">.fast-agent/sessions-v9/SESSION_ID/</p>
+      <div class="rows" role="group" aria-label="Explore a simplified session directory">
+        <button aria-pressed="true"><code>session.json</code><small>Manifest</small></button>
+        <button aria-pressed="false"><code>journal/&lt;id&gt;.jsonl</code><small>Commit</small></button>
+        <button aria-pressed="false"><code>objects/&lt;sha256&gt;</code><small>Content</small></button>
+        <button aria-pressed="false"><code>journal/&lt;id&gt;.index</code><small>Optional</small></button>
+      </div>
+    </div>
+    <div class="dark" aria-live="polite" aria-atomic="true">
+      <div class="tag" id="fileTag">Manifest · the published tip</div>
+      <h3 id="fileTitle">Which commit counts?</h3>
+      <p id="fileBody">The writer replaces this small file to point at the new commit. Recovery starts at that pointer, not at the newest file it finds.</p>
+      <p class="small" id="fileHint">If the manifest still says 42, stray files from an unfinished commit 43 don’t become part of the conversation.</p>
+    </div>
+  </div>
+  <p class="small">Simplified layout. Recovery checks the chain of commits and the content it references. If required data is missing or corrupt, it stops rather than silently combining different versions. Keep a separate backup.</p>
+  <p class="print">Journal segments link to previous commits. Objects store immutable content. Optional indexes speed discovery every 64 commits; they do not determine what is durable.</p>
+</section>
+
+<section id="crash">
+  <div class="kicker">03 / Durability</div>
+  <h2>Interrupt a save</h2>
+  <p>Commit 42 is safe. The writer wants to publish 43. Choose where it stops and compare a killed process with a machine losing power. These examples assume a healthy local filesystem that honours syncs.</p>
+  <div class="card grid" id="lab" data-frame="2">
+    <div class="rows timeline" role="group" aria-label="Stop immediately after this step">
+      <button aria-pressed="false"><b>1</b><span>Stage the files<small>Write and sync the new content, journal entry and proposed manifest.</small></span></button>
+      <button aria-pressed="false"><b>2</b><span>Link the data<small>Install the objects and journal entry. Sync their directories.</small></span></button>
+      <button aria-pressed="true"><b>3</b><span>Replace the manifest<small>Atomically change session.json to point to 43.</small></span></button>
+      <button aria-pressed="false"><b>4</b><span>Sync and acknowledge<small>Sync the session directory, then confirm success.</small></span></button>
+    </div>
+    <div class="recovery" aria-live="polite" aria-atomic="true">
+      <div class="tag" id="ack">After 3 · not yet acknowledged</div>
+      <h3 id="restartTitle">Visible isn’t the same as durable.</h3>
+      <dl class="outcome">
+        <div><dt>Process killed</dt><dd id="killed">Commit 43</dd></div>
+        <div class="power"><dt>Power lost</dt><dd id="power">43 uncertain</dd></div>
+      </dl>
+      <p id="restart">The running OS can see the replacement. After a power cut, the directory change might not have reached storage. Commit 42 was the last confirmed save.</p>
+      <p class="small" id="follow">On restart, verify the published state. Don’t assume either that 43 failed or that it survived.</p>
+    </div>
+  </div>
+  <p class="print">Before replacement both failures leave 42. After replacement a process kill leaves 43 visible, but a power cut may lose the replacement. After the final directory sync, 43 is durable.</p>
+  <aside class="note">
+    <h3>What if a tool already did something?</h3>
+    <p>Suppose the journal recorded a request to send an email. The tool sent it, but the process died before recording the result. The journal can’t tell “sent” from “never ran”. Check the mailbox before retrying.</p>
+    <p><code>/history fix</code> closes the interrupted turn and marks missing results <strong>unknown</strong>. It doesn’t send the email. The journal protects saved state, not exactly-once execution of external actions.</p>
+  </aside>
+  <details>
+    <summary>What happens if the disk fills up?</summary>
+    <p>For a required write, the live writer keeps the original bytes and pauses. After space is freed, it can retry that write. If the manifest may have changed, it checks the proposed commit before continuing. It never calls a model or tool to reproduce the bytes.</p>
+    <p>This queue lives in memory. Killing the process can lose pending writes. A streamed response on screen isn’t a save acknowledgement either.</p>
+  </details>
+</section>
+
+<section id="defaults">
+  <div class="kicker">04 / Configuration</div>
+  <h2>Which store will fast-agent use?</h2>
+  <p>History is on by default. The operating system running <strong>Python</strong> determines the default format. Windows Terminal can run either native Windows Python or Linux Python in WSL.</p>
+  <div class="card grid">
+    <div>
+      <div class="setting">
+        <label>Python runtime
+          <select id="platform">
+            <option value="posix">Linux / macOS</option>
+            <option value="wsl">Linux in WSL</option>
+            <option value="win">Native Windows</option>
+          </select>
+        </label>
+        <label>Format override
+          <select id="format">
+            <option value="auto">Unset (default)</option>
+            <option value="8">Pin v8</option>
+            <option value="9">Pin v9</option>
+          </select>
+        </label>
+      </div>
+      <div class="result" id="result" aria-live="polite" aria-atomic="true">
+        <h3 id="store">v9 · session journal</h3>
+        <code id="root">.fast-agent/sessions-v9/</code>
+        <p id="reason">Use a private local filesystem with POSIX locks, hard links, atomic rename and directory sync. Only one writer may hold a session.</p>
+      </div>
+      <p class="small">Example only. The override is <code>FAST_AGENT_SESSION_FORMAT</code>. Pinning either format disables automatic import; it doesn’t convert an existing store.</p>
+    </div>
+    <div class="dark">
+      <div class="tag">.fast-agent/fast-agent.yaml</div>
+      <pre>session_history: true
+session_history_window: 30
+
+compaction:
+  auto: true
+
+ptc:
+  function_persistence: "off"</pre>
+      <p class="small">These are defaults, not required configuration. Set <code>session_history: false</code> to disable persistence, or use <code>--no-home</code> for a run without a fast-agent home.</p>
+    </div>
+  </div>
+  <p class="print">Local POSIX and Linux in WSL default to v9. Native Windows defaults to v8 under .fast-agent/sessions/ and rejects v9.</p>
+  <aside class="note">
+    <h3>The 30-session picker is not a v9 retention limit.</h3>
+    <p>In v9, the window limits resume suggestions and numbered choices, not retention. Automatic context compaction shortens what the model sees, not your rewind history. v8 can prune older sessions as new ones are created.</p>
+  </aside>
+  <details>
+    <summary>How do I resume an older session?</summary>
+    <p>Close the old session, stay in the same workspace and home, then use the original ID. With no format override on POSIX, the ordinary CLI tries v9 first. If only a matching v8 checkpoint exists, it can copy it to v9 under the same ID. The old store is unchanged; the two copies don’t sync.</p>
+    <pre class="command">fast-agent export --list
+fast-agent --resume SESSION_ID</pre>
+    <p>Imported messages form the starting point. Only new typed turns become rewind targets. An explicitly selected format, an ACP client or a pinned terminal won’t automatically switch stores.</p>
+  </details>
+  <details>
+    <summary>What is kept, and how do I check space?</summary>
+    <p>Rewind restores messages and saved sandbox values. Executable sandbox helpers are separate: <code>ptc.function_persistence: session</code> opts in to verified <code>@persist</code> definitions when compatible PTC settings are enabled.</p>
+    <p>J6.1 sets no total byte or commit cap. Individual files and records still have bounds; the sandbox store has a separate 64 MiB limit. Physical disk space and quotas matter. Inspect an exact session ID with:</p>
+    <pre class="command">fast-agent session journal stats SESSION_ID --json</pre>
+    <p>Storage cleanup is explicit. Garbage collection preserves rewind points; purging can remove them. Close the writer and review a dry run before any maintenance. Don’t edit the files by hand.</p>
+  </details>
+</section>
+
+<section id="evidence" class="card">
+  <div class="kicker">Review notes / J6.1 · 2 Jan 2027</div>
+  <h2>What was tested?</h2>
+  <p>35 checks passed on Linux in WSL across journal crash, interruption and history command tests. They include killing a writer during publication and switching branches across compaction. The power-loss cases above explain the filesystem contract, not a physical power-cut test.</p>
+  <p>The same format selector ran under Linux Python 3.15.1 and native Windows Python 3.15.2. Windows selected v8 and rejected a forced v9. That’s a selector check, not a Windows journal test.</p>
+  <p class="small">Repository references: <code>docs/design/session-journal-v9.md</code>, <code>docs/docs/guides/sessions.md</code> and <code>src/fast_agent/session/</code> (<code>format.py</code>, <code>journal/storage.py</code>, <code>journal/local.py</code>).</p>
+</section>
+</main>
+<footer class="bar"><span>fast-agent · Illustrative examples only · No access to your sessions</span><a href="session-journal-v9-j6.html">Performance and storage measurements →</a></footer>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+function show(values) {
+  for (const [id, text] of Object.entries(values)) byId(id).textContent = text;
+}
+function chooser(id, render) {
+  const panel = byId(id);
+  const buttons = [...panel.querySelectorAll("button")];
+  buttons.forEach((button, index) => {
+    button.addEventListener("click", () => {
+      buttons.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+      panel.dataset.frame = String(index);
+      render(index);
+    });
+  });
+}
+
+// Keep the initial frame readable offline with JavaScript disabled, too.
+const initial = (...ids) => Object.fromEntries(ids.map(id => [id, byId(id).textContent]));
+const branches = [
+  initial("action","storyTitle","story","visible","value"),
+  {
+    action:"/history rewind 2", storyTitle:"A new branch starts before B.",
+    story:"The original b1 still ends at B. The selected branch b2 sees A and its teal value. B’s prompt is offered for editing, not sent again. The file stays gold.",
+    visible:"A", value:"Teal"
+  },
+  {
+    action:"C · “Try blue. Don’t save the file.”", storyTitle:"Two continuations now share A.",
+    story:"The new prompt runs once on b2. It changes the sandbox value to blue. The original branch still holds B and its gold setting.",
+    visible:"A → C", value:"Blue"
+  },
+  {
+    action:"/history branch switch b1", storyTitle:"The old conversation is back.",
+    story:"You see A and B again. Nothing ran a second time. The blue draft is still on b2; use /history branch switch b2 to continue it.",
+    visible:"A → B", value:"Gold"
+  }
+];
+chooser("branch", i => {
+  show({...branches[i], selected:"Selected · " + (i===1 || i===2 ? "b2" : "b1"),
+    calls:(i<2 ? "2" : "3") + " turns run"});
+  byId("tip").setAttribute("cx", i===1 ? "65" : "218");
+  byId("tip").setAttribute("cy", i===2 ? "123" : "46");
+});
+const files = [
+  initial("fileTag","fileTitle","fileBody","fileHint"),
+  {
+    fileTag:"Journal · ordered decisions", fileTitle:"What changed?",
+    fileBody:"Each commit has a sequence number and links back to the previous commit. Its records can describe a typed input, a tool request, a result or a branch selection. One turn can take several commits.",
+    fileHint:"The link includes a digest so recovery can check the chain. Some layouts group segments in a .pack file."
+  },
+  {
+    fileTag:"Objects · immutable content", fileTitle:"Where are the messages?",
+    fileBody:"A revision refers to its saved state. Message data, sandbox values and settings can live in separate objects named by the SHA-256 digest of their bytes.",
+    fileHint:"Branches can share unchanged objects. Recovery checks each referenced object’s size and digest. A digest checks integrity; it doesn’t encrypt your data."
+  },
+  {
+    fileTag:"Index · disposable shortcut", fileTitle:"Does it only save every 64 commits?",
+    fileBody:"No. Every 64 acknowledged commits, the writer can add an index page to help locate that group. The page doesn’t decide what was saved or remove rewind points.",
+    fileHint:"If the index is missing or damaged, recovery uses the journal itself. The underlying records and objects still have to pass verification."
+  }
+];
+chooser("files", i => show(files[i]));
+const stops = [
+  {
+    ack:"After 1 · not yet acknowledged", restartTitle:"Only the staging area changed.",
+    killed:"Commit 42", power:"Commit 42",
+    restart:"The proposed files exist in a private staging area. The published manifest still points to 42.",
+    follow:"A restart ignores staged files. The write request waiting in memory is not a durable record."
+  },
+  {
+    ack:"After 2 · not yet acknowledged", restartTitle:"The data exists, but isn’t selected.",
+    killed:"Commit 42", power:"Commit 42",
+    restart:"The files for 43 have reached their final locations. The old manifest still points to 42, so the new files are unreachable from the saved session.",
+    follow:"Recovery never chooses a commit just because its files exist. Leftovers can be collected during maintenance."
+  },
+  initial("ack","restartTitle","killed","power","restart","follow"),
+  {
+    ack:"After 4 · acknowledged", restartTitle:"Commit 43 is durable.",
+    killed:"Commit 43", power:"Commit 43",
+    restart:"The writer has synced the directory containing the new manifest. Both the pointer and the content it names are now on stable storage.",
+    follow:"Recovery checks the published state. It doesn’t need to run the original model or tools to restore it."
+  }
+];
+chooser("lab", i => show(stops[i]));
+
+function resolveStore() {
+  const runtime = byId("platform").value, pin = byId("format").value;
+  const windows = runtime === "win";
+  const unsupported = windows && pin === "9";
+  byId("result").dataset.error = String(unsupported);
+  if (unsupported) {
+    show({store:"v9 is unavailable", root:"No store opened",
+      reason:"Native Windows Python rejects v9. Remove the override to use v8, or run Linux Python in WSL with a private Linux filesystem."});
+  } else if (windows || pin === "8") {
+    show({store:"v8 · legacy checkpoints", root:windows ? ".fast-agent\\sessions\\" : ".fast-agent/sessions/",
+      reason:(windows ? "Native Windows defaults to v8. " : "The override selects the older store. ") +
+        "The v9 branch and durability examples above don’t apply here."});
+  } else {
+    show({store:"v9 · session journal", root:".fast-agent/sessions-v9/",
+      reason:runtime === "wsl" ?
+        "Use the Linux filesystem inside WSL, such as a project under ~/src. Don’t assume a mounted Windows drive provides the same storage guarantees." :
+        "Use a private local filesystem with POSIX locks, hard links, atomic rename and directory sync. Only one writer may hold a session."});
+  }
+}
+byId("platform").addEventListener("change", resolveStore);
+byId("format").addEventListener("change", resolveStore);
+resolveStore();
+</script>
+</body>
+</html>

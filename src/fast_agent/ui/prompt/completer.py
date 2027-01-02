@@ -723,12 +723,8 @@ class CompletionEngine:
         if self.no_home_mode:
             return
 
-        from fast_agent.session import (
-            apply_session_window,
-            display_session_name,
-            get_session_manager,
-        )
-        from fast_agent.session.formatting import extract_session_title
+        from fast_agent.session import apply_session_window, get_session_manager
+        from fast_agent.session.formatting import extract_session_title, session_display_names
 
         try:
             manager = self.session_manager or get_session_manager()
@@ -738,11 +734,13 @@ class CompletionEngine:
         current_session = manager.current_session
         current_session_id = current_session.session_id if current_session is not None else None
         sessions = apply_session_window(manager.list_sessions(include_empty=False))
+        labels = session_display_names(sessions)
+        prefixes = Counter(stored.session_id[:8] for stored in sessions)
         for stored in sessions:
             session_id = stored.session_id
             if not include_current and session_id == current_session_id:
                 continue
-            display_name = display_session_name(session_id)
+            display_name = labels[session_id]
             if partial and not (
                 starts_with_casefold(session_id, partial)
                 or starts_with_casefold(display_name, partial)
@@ -762,6 +760,13 @@ class CompletionEngine:
                 start_position=-len(partial) if start_position is None else start_position,
                 display=display_name,
                 display_meta=display_meta,
+                compact_display=(
+                    f"{session_id[:8]}…"
+                    if manager.format_version == 9
+                    and len(display_name) > 9
+                    and prefixes[session_id[:8]] == 1
+                    else ""
+                ),
             )
 
     def _complete_agent_card_files(self, partial: str):

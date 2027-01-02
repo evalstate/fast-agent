@@ -226,8 +226,8 @@ def test_main_converts_keyboard_interrupt_to_clean_exit(monkeypatch: pytest.Monk
     [
         (["--atif2-exclude-tool-errors", "--model"], True),
         (["--model", "--atif2-exclude-tool-errors"], True),
-        (["--atif2-exclude-tool-errors", "--resume"], False),
-        (["--resume", "--atif2-exclude-tool-errors"], False),
+        (["--atif2-exclude-tool-errors", "--atif2-with-session", "--resume"], False),
+        (["--resume", "--atif2-with-session", "--atif2-exclude-tool-errors"], False),
     ],
 )
 def test_cli_main_preserves_bare_model_and_resume_with_atif2_flag_across_orders(
@@ -258,6 +258,31 @@ def test_cli_main_preserves_bare_model_and_resume_with_atif2_flag_across_orders(
     assert request.force_model_picker is expect_picker
     if expect_picker:
         assert request.resume is None
+        assert not request.allow_sessions
     else:
+        assert request.allow_sessions
         assert request.resume is not None
         assert resume_session_id(request) is None
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--atif2-with-session"], "--atif2-output"),
+        (["--atif2", "run.atif.jsonl", "--resume"], "--atif2-with-session"),
+        (["--resume", "latest", "--atif2-output", "run.atif.jsonl"], "--atif2-with-session"),
+        (["--atif2", "run.atif.jsonl", "--atif2-with-session", "--no-home"], "--no-home"),
+        (
+            ["--atif2", "run.atif.jsonl", "--atif2-with-session", "--isolated", "-m", "hi"],
+            "--isolated",
+        ),
+    ],
+)
+def test_invalid_atif_session_options(
+    args: list[str], expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli_main.app, ["go", *args])
+    assert result.exit_code == 2, result.output
+    assert expected in strip_ansi(result.output)
+    assert not list(tmp_path.glob("*.jsonl"))

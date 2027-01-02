@@ -25,6 +25,7 @@ from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import BackgroundWakeCapable
 from fast_agent.mcp.background_wake import is_mcp_wake_message
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.trace import current_capture
 from fast_agent.ui.live.background_monitor import IdleCacheWarming
 from fast_agent.ui.live.background_monitor import (
     idle_cache_and_wake_status_pump as idle_cache_and_wake_status_pump,
@@ -120,11 +121,8 @@ def _current_session_meta(
     if session_manager is not None:
         cur = getattr(session_manager, "current_session", None)
         if cur is not None:
-            info = getattr(cur, "info", None)
-            sid = getattr(info, "name", None)
-            meta = getattr(info, "metadata", None) or {}
-            title = meta.get("title") if isinstance(meta, dict) else None
-            return (str(sid) if sid else None, str(title) if title else None)
+            snapshot = getattr(cur, "snapshot", None)
+            return cur.session_id, snapshot.metadata.title if snapshot is not None else None
     if harness_session is not None:
         hm = getattr(harness_session, "session_manager", None)
         if hm is not None:
@@ -508,6 +506,9 @@ class LiveSessionController:
         self.idle_cache_warming = IdleCacheWarming()
         self.session_manager = session_manager
         self.harness_session = harness_session
+        # Snapshot the run handle in the interactive owner, not in a frontend callback
+        # whose task may not inherit the capture context.
+        self._trace_capture = current_capture()
         self.current_agent: str = current_agent
         self.available_agents: list[str] = (
             list(available_agents) if available_agents else [current_agent]
@@ -730,9 +731,12 @@ class LiveSessionController:
                     await command_io.emit(message)
                 return outcome.messages[0].plain_text()
 
+        manager = self.session_manager or getattr(self.harness_session, "session_manager", None)
         sheet = HarnessSheet(
             name,
             agent,
+            session=getattr(manager, "current_session", None),
+            capture=self._trace_capture,
             is_turn_active=is_turn_active,
             is_current=is_current,
             on_change=self.sync_world,
@@ -947,6 +951,9 @@ class LiveSessionController:
             view.set_image_paste_enabled(
                 supports_live_image_paste(self.prompt_provider, self.current_agent)
             )
+        if outcome.history_navigated:
+            self.last_response = ""
+            self.last_response_turn_id = None
         prev_session_id = self.store.world.session_id
         self.sync_world()
         if outcome.clear_review_rules or (
@@ -984,7 +991,10 @@ class LiveSessionController:
             view.set_buffer(strip_local_attachment_tokens(view.get_buffer()))
         if outcome.buffer_prefill is not None and view is not None:
             prefill = str(outcome.buffer_prefill)
-            if outcome.append_prefill:
+            if outcome.history_navigated and view.get_buffer():
+                # The editor stays live while the branch checkout is in progress.
+                view.set_toast("Kept your newer draft.")
+            elif outcome.append_prefill:
                 view.set_buffer(append_attachment_tokens(view.get_buffer(), [prefill]))
             else:
                 view.set_buffer(prefill)
@@ -1014,7 +1024,11 @@ class LiveSessionController:
         # Immediate mid-turn controls must not wait on their own turn's lease.
         scope = nullcontext() if is_turn_active else self.idle_cache_warming.foreground()
         async with scope:
-            return await dispatch_live_slash_command(
+            session = getattr(self.session_manager, "current_session", None)
+            journal = getattr(session, "journal", None)
+            agent = self.current_agent
+            before = journal.view.agents.get(agent) if journal is not None else None
+            command = dispatch_live_slash_command(
                 raw_cmd,
                 prompt_provider=self.prompt_provider,
                 current_agent=self.current_agent,
@@ -1029,6 +1043,25 @@ class LiveSessionController:
                 review_rules=self.review_rules,
                 plugin_keymap=self.plugin_keymap,
             )
+            try:
+                return await command
+            except asyncio.CancelledError:
+                # Session.navigate defers cancellation across publication and install.
+                # Only a committed move needs repainting; cancelling a sheet is inert.
+                if (
+                    journal is not None
+                    and before is not None
+                    and getattr(self.session_manager, "current_session", None) is session
+                    and self.current_agent == agent
+                    and journal.view.agents[agent].selected != before.selected
+                ):
+                    self.reducer.rehydrate_from_agent(self.prompt_provider, agent)
+                    self.apply_slash_outcome(
+                        LiveSlashOutcome(history_navigated=True, clear_review_rules=True),
+                        command_io=command_io,
+                        from_mid_turn=False,
+                    )
+                raise
 
     async def dispatch_slash(
         self,

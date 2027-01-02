@@ -1046,10 +1046,14 @@ async def _pick_startup_model(request: AgentRunRequest, settings: Settings) -> s
         initial_model_spec=initial.model_spec,
     )
     if isinstance(choice, StartupSession):
-        # Resume exactly what was shown, even if a newer session has appeared.
+        # Pin the displayed journal so a reused ID cannot redirect resume.
         request.force_model_picker = False
         request.resume = choice.session_id
+        request.resume_instance = choice.instance
         request.model = await _resume_bootstrap_model(request)
+        if request.model is None and request.resume_instance is not None:
+            # Older imports had no route. The pinned picker offers models only.
+            return await _pick_startup_model(request, settings)
         return "session resumption"
 
     request.model = choice
@@ -1078,16 +1082,10 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | _St
         request.model = await _resume_bootstrap_model(request)
         if request.resume_model_override:
             return None  # The CLI supplied the replacement, not the snapshot.
-        # Resuming a session: the persisted session snapshot owns the model
-        # (restored by session hydration during run). Showing the startup
-        # picker here is both misleading and ineffective -- its selection is
-        # set on ``request.model`` before the agents are initialized, yet
-        # hydration overrides it with the snapshot model afterward, so the
-        # "Model selected via model picker" notice would fire while the
-        # resumed model stays active. Surface a distinctive source instead so
-        # the startup status notice names session resumption as the source,
-        # mirroring the notices shown for other model sources.
-        return "session resumption"
+        # A saved model wins at hydration. Older imports without one still
+        # need the normal configured default or an interactive picker.
+        if request.model is not None or request.resume_instance is None:
+            return "session resumption"
 
     from fast_agent.integrations.hc_children import is_hc_child_terminal
 
@@ -1131,6 +1129,12 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | _St
 
     if can_prompt_for_model:
         return await _pick_startup_model(request, settings)
+
+    if request.resume_instance is not None:
+        raise AgentConfigError(
+            "This session has no saved model. Resume in a terminal to choose one, "
+            "or add --model <model>."
+        )
 
     # Only an absent model starts setup. An unresolved reference or a broken
     # card must still go through normal validation, not look like a clean start.
@@ -1255,6 +1259,13 @@ def _build_fast_agent(request: AgentRunRequest):
         no_home=request.no_home,
         isolated=request.isolated,
     )
+    if request.atif2_output is not None:
+        # Set this before Core.initialize can create a manager or install history hooks.
+        fast._settings.session_history = request.atif2_with_session
+    if request.resume is not None and request.allow_sessions and not fast._settings.session_history:
+        raise AgentConfigError(
+            "Cannot resume with session history disabled. Set session_history: true to resume."
+        )
     if request.mode == "serve" or request.isolated:
         fast._settings._herdr_override = False
     else:
@@ -1863,7 +1874,7 @@ async def run_agent_request(request: AgentRunRequest) -> None:
     if request.mode == "interactive" and request.is_repl and not request.herdr_worker_parent:
         top_level_repl = await _apply_herdr_template_role(request)
 
-    if request.mode == "interactive" and request.is_repl and not request.no_home:
+    if request.mode == "interactive" and request.is_repl and request.allow_sessions:
         configure_program_resume(lambda session_id: build_cli_resume_command(request, session_id))
     else:
         configure_program_resume(None)

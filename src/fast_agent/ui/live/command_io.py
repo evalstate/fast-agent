@@ -40,6 +40,8 @@ from fast_agent.ui.command_payloads import (
     ForkSessionCommand,
     HashAgentCommand,
     HelpersCommand,
+    HistoryBranchCommand,
+    HistoryRewindCommand,
     ImageGenCommand,
     ListSkillsCommand,
     ListToolsCommand,
@@ -357,6 +359,33 @@ class LiveCommandIO:
             return await self._prompt_selection_callback(prompt, options, allow_cancel, default)
         return None
 
+    async def confirm_history_move(self, action: str, preview: str) -> bool:
+        if self.store is not None and self.store.queued_inputs:
+            raise ValueError("Finish or clear queued input before changing branches.")
+        if (
+            self.live_mode is None
+            and not self.has_sheet_host
+            and self._prompt_selection_callback is None
+        ):
+            return True  # Explicit, line-oriented command; never consume the next input.
+        agent = self.agent_name
+        await self.emit(CommandMessage(text=preview, channel="info"))
+        prompt = f"{action}? Context and sandbox change; workspace and costs do not."
+        options = ("Cancel", action)
+        if self.has_sheet_host and self._prompt_selection_callback is None:
+            from fast_agent.ui.live.sheet_host import make_selection_sheet
+
+            selected = await self.run_sheet(make_selection_sheet(prompt, options, default="Cancel"))
+        else:
+            selected = await self.prompt_selection(
+                prompt, options=options, allow_cancel=True, default="Cancel"
+            )
+        if selected != action:
+            return False
+        if self.agent_name != agent or (self.store is not None and self.store.queued_inputs):
+            raise ValueError("Agent or queue changed. Check /history before trying again.")
+        return True
+
     async def prompt_selection_sheet(
         self,
         title: str,
@@ -671,6 +700,10 @@ class LiveCommandIO:
         if self._suppress_history_overview:
             return
         body = format_history_overview_markdown(agent_name, history, usage)
+        if getattr(self._session_manager, "format_version", None) == 9:
+            body += (
+                "\n\nVisible rows can differ from typed turns. See `/history` for rewind numbers."
+            )
         await self.emit(
             CommandMessage(
                 text=body,
@@ -794,6 +827,7 @@ def _live_help_markdown(
     plugin_keymap: Any | None = None,
 ) -> str:
     commands = (
+        "- `/history` (v9) · `/history rewind <n>` · `/history branches` · `/history branch show|switch <id>`\n"
         "- MCP: `/mcp` servers · `/connect <name|target>` · `/mcp attach` saved only · `/mcp connect` ad hoc only · `/mcp cache` · `/mcp disconnect|reconnect <server>` · `/a2a` remote agents\n"
         "- Standard commands: `/model` / `/model switch`, `/image-gen`, `/tools`, `/helpers`, `/a2a`, `/tasks`, `/events`, `/process`, `/skills`, `/session`, `/compact`, `/warm`, `/prompts`, `/system`, `/usage`, `/subagents`, `/card`, `/agent`, `/plugins` (`/plugins review`), `/reload`, `!cmd`\n"
     )
@@ -870,6 +904,7 @@ class LiveSlashOutcome:
     followup_command: str | None = None
     refresh_plugin_keymap: bool = False
     clear_review_rules: bool = False
+    history_navigated: bool = False
 
 
 _DEFER_ACTIVE_TURN_WARNING = (
@@ -1721,11 +1756,12 @@ async def dispatch_live_slash_command(
                 if w.mcp_servers
                 else "none"
             )
+            session_label = w.session_label
             status_md = (
                 f"- **Agent**: `{w.agent_name}` · **Model**: `{w.model or 'default'}`"
                 + (f" (`{w.reasoning_effort}`)" if w.reasoning_effort else "")
                 + f"\n- **MCP servers**: {mcp_summary}"
-                + (f"\n- **Session**: `{w.session_id}`" if w.session_id else "")
+                + (f"\n- **Session**: `{session_label}`" if session_label else "")
                 + f"\n- **Workspace**: `{w.cwd}`"
             )
             await io.emit(CommandMessage(text=status_md, title="Status", render_markdown=True))
@@ -3702,6 +3738,12 @@ async def _execute_payload(
         ),
     )
     if outcome is not None:
+        if (
+            isinstance(payload, (HistoryRewindCommand, HistoryBranchCommand))
+            and outcome.requires_refresh
+        ):
+            args.actions.history_navigated = True
+            args.actions.clear_review_rules = True
         return outcome
     fallback = CommandOutcome()
     fallback.add_message(

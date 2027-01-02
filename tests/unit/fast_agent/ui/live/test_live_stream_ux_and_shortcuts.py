@@ -237,24 +237,27 @@ async def test_f11_toggles_persistent_across_live_views_and_ctrl_x_l() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("session_format", [8, None], ids=["v8", "default"])
 @pytest.mark.parametrize("during_save", [False, True])
 @pytest.mark.parametrize("shortcut", ["on_cycle_reasoning", "on_toggle_persistent"])
 async def test_reasoning_shortcut_updates_resume_without_another_turn(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    session_format: Literal[8] | None,
     during_save: bool,
     shortcut: Literal["on_cycle_reasoning", "on_toggle_persistent"],
 ) -> None:
     from fast_agent.agents.agent_types import AgentConfig
     from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.context import Context
-    from fast_agent.history.history_exporter import HistoryExporter
     from fast_agent.llm.model_factory import ModelFactory
     from fast_agent.mcp.prompt import Prompt
     from fast_agent.session import SessionManager
 
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+        session_format=session_format,
     )
     session = manager.create_session()
     agent = LlmAgent(AgentConfig("worker"), context=Context())
@@ -269,13 +272,9 @@ async def test_reasoning_shortcut_updates_resume_without_another_turn(
         )
         cycle = callbacks[shortcut]
         if during_save:
-            save = HistoryExporter.save
-
-            async def change_during_export(*args: Any, **kwargs: Any) -> str:
-                cycle()
-                return await save(*args, **kwargs)
-
-            monkeypatch.setattr(HistoryExporter, "save", change_during_export)
+            # The save captures the agent synchronously, then yields for staging.
+            # Change the selection on that first yield, before either format commits.
+            asyncio.get_running_loop().call_soon(cycle)
         await session.save_history(agent)
         if not during_save:
             cycle()

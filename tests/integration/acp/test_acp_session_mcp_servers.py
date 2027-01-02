@@ -51,13 +51,14 @@ async def _wait_for_agent_message(
 
 @pytest.mark.integration
 async def test_acp_session_new_attaches_client_supplied_mcp_servers(
-    acp_permissions_no_perms: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_session_mcp_isolation: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    tmp_path: Path,
 ) -> None:
-    connection, client, _init_response = acp_permissions_no_perms
+    connection, client, _init_response = acp_session_mcp_isolation
 
     server_name = "session_progress"
     session_response = await connection.new_session(
-        cwd=str(TEST_DIR),
+        cwd=str(tmp_path),
         mcp_servers=[
             McpServerStdio(
                 name=server_name,
@@ -96,13 +97,14 @@ async def test_acp_session_new_attaches_client_supplied_mcp_servers(
 
 @pytest.mark.integration
 async def test_detached_session_server_remains_available_to_mcp_commands(
-    acp_permissions_no_perms: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    acp_session_mcp_isolation: tuple[ClientSideConnection, TestClient, InitializeResponse],
+    tmp_path: Path,
 ) -> None:
-    connection, client, _ = acp_permissions_no_perms
+    connection, client, _ = acp_session_mcp_isolation
     server = McpServerStdio(
         name="sessiononly", command=sys.executable, args=[str(PROGRESS_SERVER_PATH)], env=[]
     )
-    session = await connection.new_session(cwd=str(TEST_DIR), mcp_servers=[server])
+    session = await connection.new_session(cwd=str(tmp_path), mcp_servers=[server])
 
     async def command(text: str, *, session_id: str = session.session_id) -> str:
         client.notifications.clear()
@@ -116,12 +118,17 @@ async def test_detached_session_server_remains_available_to_mcp_commands(
             and _get_session_update_type(note["update"]) == "agent_message_chunk"
         )
 
-    other = await connection.new_session(cwd=str(TEST_DIR), mcp_servers=[])
+    other = await connection.new_session(cwd=str(tmp_path), mcp_servers=[])
     assert "sessiononly" not in await command("/mcp list", session_id=other.session_id)
     await command("/mcp attach sessiononly", session_id=other.session_id)
     assert "sessiononly" not in await command("/mcp list", session_id=other.session_id)
     assert "Disconnected MCP server" in await command("/mcp disconnect sessiononly")
-    assert "Configured but detached: sessiononly" in await command("/mcp list")
+    detached = next(
+        line.removeprefix("Configured but detached: ")
+        for line in (await command("/mcp list")).splitlines()
+        if line.startswith("Configured but detached: ")
+    )
+    assert "sessiononly" in detached.split(", ")
     assert "/mcp attach sessiononly" in await command("/mcp reconnect sessiononly")
     assert "sessiononly attached" in await command("/mcp attach sessiononly")
     listed = await command("/mcp list")

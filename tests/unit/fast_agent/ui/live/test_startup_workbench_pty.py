@@ -353,17 +353,19 @@ main()
 
 def _seed_resume_history(tmp_path: Path) -> None:
     """Seed the isolated CLI home without launching a second agent."""
+    import asyncio
+
+    from fast_agent.agents.agent_types import AgentConfig
+    from fast_agent.agents.llm_agent import LlmAgent
     from fast_agent.mcp.prompt import Prompt
-    from fast_agent.mcp.prompt_serialization import save_json
     from fast_agent.session.session_manager import SessionManager
 
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     with closing(manager):
         session = manager.create_session()
-        save_json(
-            [Prompt.user("earlier-seed"), Prompt.assistant("earlier-reply")],
-            str(session.directory / "history_agent.json"),
-        )
+        agent = LlmAgent(AgentConfig("agent", model="passthrough"))
+        agent.load_message_history([Prompt.user("earlier-seed"), Prompt.assistant("earlier-reply")])
+        asyncio.run(session.save_history(agent))
 
 
 @pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])

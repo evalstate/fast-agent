@@ -50,6 +50,7 @@ nav = [
     { "Agent Traces" = "guides/agent-traces.md" },
     { "ATIF v2" = "guides/atif.md" },
     { "Privacy Filter" = "guides/privacy_filter.md" },
+    { "Sessions" = "guides/sessions.md" },
     { "Compaction" = "guides/compaction.md" },
     { "Prompt-cache warming" = "guides/cache_warming.md" },
     { "Responses prompt caching" = "guides/responses-caching.md" },

@@ -276,7 +276,9 @@ def test_scrollback_completions_do_not_load_prompt_toolkit() -> None:
         tty = io.StringIO()
         tty.isatty = lambda: True
         session = SimpleNamespace(
-            session_id="test-session", has_persisted_content=lambda: True
+            session_id="test-session",
+            snapshot=SimpleNamespace(schema_version=9, metadata=SimpleNamespace(title=None)),
+            has_persisted_content=lambda: True,
         )
         with (
             patch.object(sys, "stdout", tty),
@@ -1087,6 +1089,30 @@ async def test_ctrl_o_mid_turn_handoff_preserves_inflight_turn_both_ways(
     await drv
     assert final == "done:inflight-job"
     assert "done:inflight-job" in tty_out.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_live_status_displays_a_short_session_id() -> None:
+    from fast_agent.ui.live.command_io import LiveCommandIO, dispatch_live_slash_command
+
+    store = SessionActivityStore()
+    session_id = "fb12ac5f000000000000000000000000"
+    store.world.session_id = session_id
+    emitted = []
+    io = LiveCommandIO(emit_callback=emitted.append, store=store)
+
+    result = await dispatch_live_slash_command(
+        "/status",
+        prompt_provider=None,
+        current_agent="coder",
+        available_agents=["coder"],
+        io=io,
+        store=store,
+    )
+    assert result.handled
+    assert "**Session**: `jfb12ac`" in emitted[-1].text
+    assert session_id not in emitted[-1].text
+    assert store.world.session_id == session_id
 
 
 @pytest.mark.asyncio

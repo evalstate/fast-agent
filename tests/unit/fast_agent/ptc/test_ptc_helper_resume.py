@@ -55,8 +55,13 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return project
 
 
-def _manager(root: Path) -> SessionManager:
-    return SessionManager(cwd=root, home_override=root / ".fast-agent", respect_env_override=False)
+def _manager(root: Path, *, legacy: bool = False) -> SessionManager:
+    return SessionManager(
+        cwd=root,
+        home_override=root / ".fast-agent",
+        respect_env_override=False,
+        session_format=8 if legacy else None,
+    )
 
 
 @asynccontextmanager
@@ -175,6 +180,48 @@ async def test_resume_preserves_stale_pins_and_data_in_separate_namespaces(works
     manager.close()
 
 
+async def test_forget_persists_without_removing_same_named_helper(workspace: Path) -> None:
+    manager = _manager(workspace)
+    session = manager.create_session()
+    async with _agent() as first:
+        await _run(first, _TWICE + '\nawait store("twice", 99)')
+        await _run(first, "@persist\nasync def drop(key: str): return await forget(key)")
+        await session.save_history(first)
+        assert "Result:\ntrue" in await _run(first, 'await forget("twice")')
+        await session.save_history(first)
+    async with _agent() as resumed:
+        assert await _hydrate(session, resumed) == []
+        assert "Result:\n{}" in await _run(resumed, "await stored()")
+        assert "Result:\n8" in await _run(resumed, "twice(4)")
+        assert "Result:\nfalse" in await _run(resumed, 'await drop("twice")')
+    manager.close()
+
+
+async def test_forget_last_output_keeps_only_the_counter_on_restart(workspace: Path) -> None:
+    manager = _manager(workspace)
+    session = manager.create_session()
+    async with _agent() as first:
+        assert first.ptc_store is not None
+        key = first.ptc_store.retain_output("old")
+        assert key == "truncated_output_1"
+        await session.save_history(first)
+        await _run(first, f"await forget({key!r})")
+        await session.save_history(first)
+    manager.close()
+
+    manager = _manager(workspace)
+    resumed = manager.load_session(session.session_id)
+    assert resumed is not None
+    async with _agent() as second:
+        assert await _hydrate(resumed, second) == []
+        assert second.ptc_store is not None
+        assert second.ptc_store.keys() == ()
+        assert second.ptc_store.retain_output("different") == "truncated_output_2"
+        second.ptc_store.clear()
+        assert second.ptc_store.retain_output("new session") == key
+    manager.close()
+
+
 async def test_switch_to_session_without_this_agent_drops_registry(workspace: Path) -> None:
     manager = _manager(workspace)
     empty = manager.create_session()
@@ -189,7 +236,7 @@ async def test_switch_to_session_without_this_agent_drops_registry(workspace: Pa
 async def test_unavailable_local_key_does_not_break_data_or_poison_save_cache(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manager = _manager(workspace)
+    manager = _manager(workspace, legacy=True)
     session = manager.create_session()
     blocked = workspace.parent / "not-a-directory"
     blocked.write_text("test")
@@ -236,7 +283,7 @@ async def test_resumed_tool_cannot_inherit_an_inactive_helper_name(
         seen.append(command)
         return "tool"
 
-    manager = _manager(workspace)
+    manager = _manager(workspace, legacy=mode != "forgotten")
     session = manager.create_session()
     async with _agent() as first:
         await _run(first, '@persist\nasync def run(command: str): return "helper"')
@@ -330,7 +377,7 @@ async def test_checked_tool_bindings_on_resume_and_current_permissions(
 async def test_runtime_only_switch_never_leaks_a_previous_registry(
     workspace: Path, mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manager = _manager(workspace)
+    manager = _manager(workspace, legacy=mode != "empty")
     session = manager.create_session()
     async with _agent() as first:
         if mode != "empty":
@@ -376,7 +423,7 @@ async def test_runtime_only_switch_never_leaks_a_previous_registry(
 async def test_raw_store_import_restores_only_data_even_from_a_valid_checkpoint(
     workspace: Path,
 ) -> None:
-    manager = _manager(workspace)
+    manager = _manager(workspace, legacy=True)
     session = manager.create_session()
     async with _agent() as first:
         await _run(first, _TWICE + '\nawait store("rows", 8)')
@@ -423,7 +470,7 @@ async def test_registry_validation_is_atomic_even_after_host_verification(
 
 @pytest.mark.parametrize("mode", ["modified", "copied", "read-only", "history-only", "off"])
 async def test_restore_cannot_grant_itself_execution(workspace: Path, mode: str) -> None:
-    manager = _manager(workspace)
+    manager = _manager(workspace, legacy=True)
     session = manager.create_session()
     async with _agent() as first:
         await _run(first, _TWICE + '\nawait store("data", 9)')

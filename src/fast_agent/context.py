@@ -262,14 +262,12 @@ async def initialize_context(
     context.config = config
     context.server_registry = ServerRegistry(config=config)
     if config.session_history and not config._fast_agent_no_home:
-        from fast_agent.session.session_manager import SessionManager, set_session_manager
+        from fast_agent.session.session_manager import SessionManager
 
         context.session_manager = SessionManager(
             home_override=config.home,
             surface="runtime",
         )
-        if store_globally:
-            set_session_manager(context.session_manager)
 
     override_directories = None
     if config.skills.directories:
@@ -292,6 +290,12 @@ async def initialize_context(
 
     if store_globally:
         global _global_context
+        from fast_agent.session.session_manager import reset_session_manager, set_session_manager
+
+        if context.session_manager is None:
+            reset_session_manager()
+        else:
+            set_session_manager(context.session_manager)
         _global_context = context
 
     return context
@@ -303,10 +307,11 @@ async def cleanup_context() -> None:
     """
 
     global _global_context
-    if _global_context is not None and _global_context.session_manager is not None:
-        _global_context.session_manager.close()
+    if _global_context is not None:
         from fast_agent.session.session_manager import reset_session_manager
 
+        if _global_context.session_manager is not None:
+            _global_context.session_manager.close()
         reset_session_manager()
 
     # Shutdown logging and telemetry

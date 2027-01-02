@@ -62,7 +62,7 @@ def render_cost(
     if world.agent_name:
         agent = sanitize_display_text(world.agent_name, preserve_newlines=False)
         title.append(f" · {agent}")
-    if world.unpriced_calls and world.total_cost_status == "partial":
+    if world.unpriced_calls:
         title.append(f" · {world.unpriced_calls} unpriced", style=muted)
     lines = [_join_left_right(title, Text(total, style=strong), cols=cols)]
 

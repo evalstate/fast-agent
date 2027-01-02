@@ -499,7 +499,7 @@ class HarnessSessions:
             manager = persistence_handle.manager
             persistence_handle.delete_if_empty()
             if manager is not None:
-                manager.release_session(persistence_handle.session_id)
+                manager.release_session(persistence_handle)
 
     @staticmethod
     def _raise_if_active(record: _HarnessSessionRecord) -> None:

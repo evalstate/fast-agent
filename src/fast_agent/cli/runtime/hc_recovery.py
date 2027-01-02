@@ -75,7 +75,7 @@ def should_check_hc_recovery(
     stdout_is_tty: bool | None = None,
 ) -> bool:
     """Return True when an interactive CLI launch should check for hc terminal recovery."""
-    if request.mode != "interactive" or not request.is_repl or request.no_home:
+    if request.mode != "interactive" or not request.is_repl or not request.allow_sessions:
         return False
     in_tty = sys.stdin.isatty() if stdin_is_tty is None else stdin_is_tty
     out_tty = sys.stdout.isatty() if stdout_is_tty is None else stdout_is_tty
@@ -111,12 +111,19 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
 
         manager = SessionManager(cwd=request.workspace, home_override=request.home)
         interrupted = manager.find_interrupted_terminal_session(env.terminal_id, core_id=core_id)
-        if request.resume in ("", "latest"):
-            sessions = manager.list_sessions()
-            target_id = sessions[0].session_id if sessions else None
-        else:
-            target_id = manager.resolve_session_name(request.resume)
-        if interrupted is not None and target_id == interrupted.session_id:
+        from fast_agent.cli.runtime.harness_startup import _resolve_harness_resume_session
+
+        target = _resolve_harness_resume_session(request, manager)
+        if request.resume_instance is not None and target is None:
+            # Let startup reject a stale pin before offering to clear notices.
+            return None
+        target_id = target.session_id if target is not None else None
+        if (
+            interrupted is not None
+            and target is not None
+            and target.session_id == interrupted.session_id
+            and target.instance == interrupted.instance
+        ):
             return HcRecoveryPlan(
                 terminal_id=env.terminal_id,
                 core_id=core_id,
@@ -124,7 +131,9 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
                 children=None,
             )
         explicit_resume_target = (
-            display_session_name(target_id) if target_id else request.resume or "latest"
+            display_session_name(target_id, session_format=manager.format_version)
+            if target_id
+            else request.resume or "latest"
         )
         return HcRecoveryPlan(
             terminal_id=env.terminal_id,
@@ -207,7 +216,9 @@ def _render_recovery_summary(plan: HcRecoveryPlan) -> None:
 
     if plan.interrupted_session is not None:
         stored = plan.interrupted_session
-        short_id = display_session_name(stored.session_id)
+        short_id = display_session_name(
+            stored.session_id, session_format=stored.snapshot.schema_version
+        )
         title = stored.snapshot.display_title
         preview = f' — "{title[:72]}"' if title else ""
         age = _format_age(stored.snapshot.last_activity)
@@ -237,7 +248,10 @@ def _prompt_recovery_choice(plan: HcRecoveryPlan) -> HcRecoveryAction:
     _render_recovery_summary(plan)
     console.print()
     if plan.interrupted_session is not None:
-        short_id = display_session_name(plan.interrupted_session.session_id)
+        stored = plan.interrupted_session
+        short_id = display_session_name(
+            stored.session_id, session_format=stored.snapshot.schema_version
+        )
         suffix = " [dim](default)[/dim]" if default_key == "r" else ""
         console.print(
             rf"  [bold]\[r][/bold] Resume [cyan]{escape(short_id)}[/cyan] "
@@ -294,17 +308,17 @@ async def resolve_hc_startup_recovery(
 
     if action == "resume" and plan.interrupted_session is not None:
         request.resume = plan.interrupted_session.session_id
+        request.resume_instance = plan.interrupted_session.instance
         return HcRecoveryOutcome(
             action="resume",
             resumed_session_id=plan.interrupted_session.session_id,
         )
 
     if plan.interrupted_session is not None:
-        session_id = plan.interrupted_session.session_id
         await asyncio.to_thread(
             _retire_declined_session,
             request,
-            session_id,
+            plan.interrupted_session,
             plan.terminal_id,
             plan.core_id,
             plan.interrupted_updated_at,
@@ -332,7 +346,7 @@ async def resolve_hc_startup_recovery(
 
 def _retire_declined_session(
     request: AgentRunRequest,
-    session_id: str,
+    interrupted: StoredSession,
     terminal_id: str,
     core_id: str | None,
     expected_updated_at: datetime | None = None,
@@ -342,12 +356,14 @@ def _retire_declined_session(
     manager = SessionManager(
         cwd=request.workspace,
         home_override=request.home,
+        session_format=interrupted.snapshot.schema_version,
     )
     manager.retire_terminal_binding(
-        session_id,
+        interrupted.session_id,
         terminal_id,
         core_id=core_id,
         expected_updated_at=expected_updated_at,
+        expected_instance=interrupted.instance,
     )
 
 
@@ -363,7 +379,7 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
         request.mode != "interactive"
         or not request.is_repl
         or request.resume is not None
-        or request.no_home
+        or not request.allow_sessions
     ):
         return None
 
@@ -375,22 +391,45 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
     if not core_id:
         return None
 
-    from fast_agent.paths import resolve_home_paths
+    from fast_agent.paths import resolve_home_dir
     from fast_agent.session.locking import SessionLockStore
-    from fast_agent.session.snapshot import load_session_snapshot
-    from fast_agent.session.terminal_pointers import HcParentSessionTarget, read_terminal_pointer
+    from fast_agent.session.terminal_pointers import (
+        HcParentSessionTarget,
+        owner_matches,
+        read_terminal_pointer,
+    )
 
     pointer = read_terminal_pointer(core_id, self_info.parent)
     if pointer is None:
         return None
 
-    metadata_file = pointer.session_dir / "session.json"
-    if not metadata_file.is_file():
-        return None
-
     try:
-        snapshot = load_session_snapshot(json.loads(metadata_file.read_text(encoding="utf-8")))
-    except Exception:
+        home = resolve_home_dir(cwd=request.workspace, override=request.home)
+        root = pointer.store_root(home)
+        locks = SessionLockStore(root)
+        if not locks.is_owned(pointer.session_dir):
+            return None
+        if pointer.owner_digest is not None and not owner_matches(
+            locks, pointer.session_dir, pointer.owner_digest
+        ):
+            return None
+        if pointer.format_version == 9:
+            from fast_agent.session.journal.application import inspect_profile
+
+            # hc workers can start in another cwd. This is parent metadata,
+            # never a request to hydrate a conversation into the child.
+            stored = inspect_profile(pointer.session_dir)
+            if stored.instance != pointer.instance:
+                return None
+            snapshot = stored.snapshot
+        else:
+            from fast_agent.session.snapshot import load_session_snapshot
+
+            metadata_file = pointer.session_dir / "session.json"
+            if metadata_file.is_symlink() or not metadata_file.is_file():
+                return None
+            snapshot = load_session_snapshot(json.loads(metadata_file.read_text(encoding="utf-8")))
+    except (OSError, ValueError, RuntimeError):
         return None
 
     if snapshot.session_id != pointer.session_id:
@@ -405,8 +444,7 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
     ):
         return None
 
-    sessions_dir = resolve_home_paths(override=pointer.home_dir).sessions
-    if not SessionLockStore(sessions_dir).is_owned(pointer.session_dir):
+    if read_terminal_pointer(core_id, self_info.parent) != pointer:
         return None
 
     from fast_agent.cli.runtime.harness_startup import snapshot_model_spec
@@ -423,4 +461,7 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
         core_id=core_id,
         parent_model=snapshot_model_spec(snapshot),
         trace_context=pointer.trace_context,
+        format_version=pointer.format_version,
+        instance=pointer.instance,
+        owner_digest=pointer.owner_digest,
     )

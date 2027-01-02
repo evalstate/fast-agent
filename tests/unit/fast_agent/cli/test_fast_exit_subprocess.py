@@ -94,6 +94,7 @@ Path("mcp.closed").touch()
             shlex.join([sys.executable, "probe.py"]),
             "--results",
             "result.json",
+            "--atif2-with-session",
             "--atif2",
             "run.atif.jsonl",
         ],
@@ -114,9 +115,11 @@ Path("mcp.closed").touch()
     records = [json.loads(line) for line in (tmp_path / "run.atif.jsonl").read_text().splitlines()]
     (trajectory,) = [r for r in records if r["type"] == "trajectory"]
     assert trajectory["trajectory"]["status"] == "completed"
-    session = tmp_path / ".fast-agent" / "sessions" / trajectory["session_id"]
-    for path in [session / "history_agent.json", tmp_path / "result.json"]:
-        reply = json.loads(path.read_text())["messages"][-1]
+    from fast_agent.session.journal.application import read_messages
+
+    session = tmp_path / ".fast-agent" / "sessions-v9" / trajectory["session_id"]
+    saved = read_messages(session, "agent")[-1].model_dump(mode="json")
+    for reply in (saved, json.loads((tmp_path / "result.json").read_text())["messages"][-1]):
         assert reply["role"] == "assistant"
         assert reply["content"][0]["text"] == "shutdown-test"
     _assert_fast_exit(tmp_path)

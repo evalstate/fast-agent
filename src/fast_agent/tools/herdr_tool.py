@@ -67,6 +67,7 @@ def build_herdr_tools(agent: McpAgent) -> tuple[FunctionTool, ...]:
             config_path=settings._config_file if settings else None,
             home=settings._fast_agent_home if settings else None,
             no_home=settings._fast_agent_no_home if settings else False,
+            session_history=settings.session_history if settings else False,
         )
 
     async def herdr_send(target: str, message: str) -> HerdrSendResult:

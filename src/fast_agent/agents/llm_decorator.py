@@ -63,6 +63,7 @@ from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.model_resolution import get_context_model_references, resolve_model_reference
 from fast_agent.core.queued_input import capture_steering
+from fast_agent.core.turn_scope import invocation, is_isolated_turn
 from fast_agent.history.turns import merged_tool_result_channels
 from fast_agent.hooks.hook_messages import show_hook_failure
 from fast_agent.interfaces import (
@@ -847,13 +848,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with (
-            self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"),
-            run_trace.invocation(self.name, multipart_messages),
-        ):
-            result = await self.generate_impl(multipart_messages, final_request_params, tools)
-            _trace_outcome(result)
-            return result
+        with self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"):
+            async with invocation(self, multipart_messages, final_request_params):
+                result = await self.generate_impl(multipart_messages, final_request_params, tools)
+                _trace_outcome(result)
+                return result
 
     async def generate_impl(
         self,
@@ -929,7 +928,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
                 return await self.apply_prompt_template(prompt, namespaced_name)
 
             messages = PromptMessageExtended.from_get_prompt_result(prompt)
-            with run_trace.invocation(self.name, messages):
+            async with invocation(self, messages, None):
                 response = await self.generate_impl(messages, None)
                 _trace_outcome(response)
                 return response.first_text()
@@ -981,13 +980,11 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with (
-            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"),
-            run_trace.invocation(self.name, multipart_messages),
-        ):
-            result = await self.structured_impl(multipart_messages, model, final_request_params)
-            _trace_outcome(result[1])
-            return result
+        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured"):
+            async with invocation(self, multipart_messages, final_request_params, direct=True):
+                result = await self.structured_impl(multipart_messages, model, final_request_params)
+                _trace_outcome(result[1])
+                return result
 
     async def structured_schema(
         self,
@@ -1003,17 +1000,15 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
-        with (
-            self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"),
-            run_trace.invocation(self.name, multipart_messages),
-        ):
-            result = await self.structured_schema_impl(
-                multipart_messages,
-                schema,
-                final_request_params,
-            )
-            _trace_outcome(result[1])
-            return result
+        with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"):
+            async with invocation(self, multipart_messages, final_request_params):
+                result = await self.structured_schema_impl(
+                    multipart_messages,
+                    schema,
+                    final_request_params,
+                )
+                _trace_outcome(result[1])
+                return result
 
     async def structured_impl(
         self,
@@ -1073,6 +1068,8 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         try:
             return await op()
         except Exception as exc:
+            if is_isolated_turn(self):
+                raise
             pending = [*messages, *steered]
             if not await self._try_reactive_compaction(exc, pending, request_params):
                 raise
@@ -1342,19 +1339,19 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         base = (
             self._message_history if call_ctx.persist_history else self._template_prefix_messages()
         )
-        history = [copy_for_inference(msg) for msg in base]
-        history.extend(call_ctx.sanitized_messages)
-        return self._merge_trailing_tool_result_turn(history)
+        return self._merge_trailing_tool_result_turn([*base, *call_ctx.sanitized_messages])
 
     @staticmethod
     def _merge_trailing_tool_result_turn(
         messages: list[PromptMessageExtended],
     ) -> list[PromptMessageExtended]:
-        """Fold a resumed tool-result turn into the next user prompt for provider calls."""
-        if len(messages) < 2:
-            return messages
-
+        """Copy once per attempt, then fold a resumed tool result into the next user prompt."""
+        # Providers must not mutate either committed history or the pending
+        # input needed for persistence and reactive compaction retries.
         merged_messages = [copy_for_inference(msg) for msg in messages]
+        if len(merged_messages) < 2:
+            return merged_messages
+
         previous = merged_messages[-2]
         current = merged_messages[-1]
         if (

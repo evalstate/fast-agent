@@ -303,6 +303,7 @@ class HerdrClient:
         *,
         command: list[str],
         template: str | None = None,
+        atif2_with_session: bool = False,
     ) -> dict[str, Any]:
         if not _NAME.fullmatch(name) or _ADDRESS.fullmatch(name):
             raise ValueError("Use a non-address name (1–32 lowercase letters, digits, _ or -).")
@@ -322,6 +323,8 @@ class HerdrClient:
         output = trace.worker_output() if template is None else None
         if output is not None:
             command.extend(("--atif2", str(output)))
+            if atif2_with_session:
+                command.append("--atif2-with-session")
 
         # Finish collecting the stable ID even if cancelled during launch.
         launch = asyncio.create_task(
@@ -401,6 +404,7 @@ class HerdrClient:
         config_path: str | None,
         home: str | None,
         no_home: bool,
+        session_history: bool = False,
     ) -> HerdrDelegateResult:
         command = [
             *_entrypoint(),
@@ -423,7 +427,14 @@ class HerdrClient:
             command.append("--no-home")
         elif home:
             command.extend(("--home", home))
-        child = await self._launch(name, brief, base, cwd, command=command)
+        child = await self._launch(
+            name,
+            brief,
+            base,
+            cwd,
+            command=command,
+            atif2_with_session=session_history and not no_home,
+        )
         address = child["address"]
         message = (
             f'{brief}\n\nReport when done or stuck via herdr_send(target="{self.caller}", '

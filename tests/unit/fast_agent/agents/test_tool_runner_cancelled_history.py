@@ -30,10 +30,10 @@ async def ok_tool() -> str:
     return "ok"
 
 
-def _register_session_manager(home) -> SessionManager:
+def _register_session_manager(home, *, session_format=None) -> SessionManager:
     os.environ["FAST_AGENT_HOME"] = str(home)
     os.environ[FAST_AGENT_RUNTIME_HOME] = str(home)
-    manager = SessionManager(home_override=home)
+    manager = SessionManager(home_override=home, session_format=session_format)
     set_session_manager(manager)
     return manager
 
@@ -410,7 +410,7 @@ async def test_cancelled_turn_is_persisted_to_session_history(tmp_path) -> None:
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env")
+        manager = _register_session_manager(tmp_path / "env", session_format=8)
         llm = ToolUseThenReplyLlm("cancel_call", "cancel_tool")
         agent = ToolAgent(AgentConfig("cancelled-persist"), [cancel_tool])
         agent._llm = llm
@@ -460,7 +460,7 @@ async def test_externally_cancelled_turn_is_persisted_to_session_history(tmp_pat
         return "ok"
 
     try:
-        manager = _register_session_manager(tmp_path / "env")
+        manager = _register_session_manager(tmp_path / "env", session_format=8)
         llm = ToolUseThenReplyLlm("slow_call", "slow_tool")
         agent = ToolAgent(AgentConfig("cancelled-persist-external"), [slow_tool])
         agent._llm = llm
@@ -515,7 +515,7 @@ async def test_unhandled_after_llm_hook_error_persists_tool_loop_history(
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env")
+        manager = _register_session_manager(tmp_path / "env", session_format=8)
         manager.create_session(metadata={"agent_name": "after-llm-hook-persist"})
         llm = _cancelled_reply_llm()
         responses = [
@@ -580,7 +580,7 @@ async def test_second_llm_error_after_tool_use_persists_resumable_checkpoint(tmp
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env")
+        manager = _register_session_manager(tmp_path / "env", session_format=8)
         manager.create_session(metadata={"agent_name": "checkpointed-mid-loop"})
         llm = ExplodingSecondTurnLlm()
         agent = ToolAgent(AgentConfig("checkpointed-mid-loop"), [ok_tool])
@@ -672,7 +672,7 @@ async def test_failed_continuation_preserves_consumed_input_in_live_and_saved_hi
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env")
+        manager = _register_session_manager(tmp_path / "env", session_format=8)
         manager.create_session(metadata={"agent_name": "queued-failure"})
         agent = ToolAgent(AgentConfig("queued-failure"), [ok_tool])
         agent._llm = ExplodingSecondTurnLlm()

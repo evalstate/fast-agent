@@ -26,6 +26,7 @@ from fast_agent.core.harness_tools import (
 )
 from fast_agent.mcp.server_config import McpConnectionDisplay, McpServerConfig
 from fast_agent.mcp.server_lifecycle import server_inventory_for
+from fast_agent.session import display_session_name
 from fast_agent.skills import SKILLS_DEFAULT
 from fast_agent.skills.scope import get_manager_directory
 from fast_agent.ui.live.markdown import _wrap_cell_text
@@ -45,9 +46,13 @@ from fast_agent.ui.live.sheet_host import (
 from fast_agent.ui.sheet_hints import PRIO_ANCHOR, action_hint, esc_hint, list_hints
 from fast_agent.ui.sheet_primitives import SheetDetail, SheetFrame, SheetRow, SheetTab
 from fast_agent.ui.skill_capabilities import format_compact_skill_path
+from fast_agent.utils.text import sanitize_display_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+    from fast_agent.session.session_manager import Session
+    from fast_agent.trace import Capture
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,11 +164,68 @@ def _capabilities(agent: object) -> list[_Item]:
             locked=locked,
         )
     )
-    items.extend(_runtime(agent, role))
     return items
 
 
-def _runtime(agent: McpAgent, role: str) -> list[_Item]:
+def _session_runtime(session: Session | None, capture: Capture | None) -> list[_Item]:
+    if session is None:
+        history_state = "Not saved"
+        history_lines = (
+            "No saved session is attached. This history won't be available to resume.",
+            "To save history next time, enable session_history and omit --no-home.",
+            "With --atif2, also pass --atif2-with-session.",
+        )
+    else:
+        history_state = "Journal v9" if session.journal is not None else "Legacy v8"
+        label = display_session_name(
+            session.session_id, session_format=session.snapshot.schema_version
+        )
+        history_lines = (
+            "Conversation history is saved for this session.",
+            f"Session: {sanitize_display_text(label, preserve_newlines=False)}",
+            f"Storage: {sanitize_display_text(str(session.directory), preserve_newlines=False)}",
+            "To start without saved history next time, pass --no-home.",
+        )
+
+    recording = capture is not None and capture.active
+    if capture is None or (not recording and capture.error is None):
+        atif_state = "Off"
+        atif_lines = (
+            "No live ATIF v2 capture is active for this run.",
+            "To record next time, launch with --atif2 PATH.",
+            "Add --atif2-with-session to also save resumable history.",
+        )
+    else:
+        atif_state = "Recording" if recording else "Failed"
+        description = (
+            "Recording this run as it happens, independently of saved session history."
+            if recording
+            else "ATIF v2 capture stopped after an error."
+        )
+        atif_lines = (
+            description,
+            f"Output: {sanitize_display_text(str(capture.context.output), preserve_newlines=False)}",
+            "Tool error output: omitted (error codes kept)"
+            if capture.exclude_tool_errors
+            else "Tool error output: included",
+        )
+    return [
+        _Item(
+            SheetRow(
+                "session_history",
+                "Session history",
+                trail=history_state,
+                trail_slot="text",
+                section="Runtime",
+            ),
+            history_lines,
+        ),
+        _Item(SheetRow("atif2", "ATIF v2", trail=atif_state, trail_slot="text"), atif_lines),
+    ]
+
+
+def _agent_runtime(agent: McpAgent) -> list[_Item]:
+    role = agent.herdr_role
     settings = agent.context.config if agent.context else None
     herdr = {
         "coordinator": "Use herdr_delegate for ongoing work in another terminal. "
@@ -189,7 +251,7 @@ def _runtime(agent: McpAgent, role: str) -> list[_Item]:
     )
     return [
         _Item(
-            SheetRow("herdr", "Herdr", trail=role, trail_slot="text", section="Runtime"),
+            SheetRow("herdr", "Herdr", trail=role, trail_slot="text"),
             tuple(herdr_settings),
         ),
         _Item(
@@ -328,6 +390,8 @@ class HarnessSheet:
         name: str,
         agent: object,
         *,
+        session: Session | None,
+        capture: Capture | None,
         is_turn_active: Callable[[], bool],
         is_current: Callable[[], bool],
         on_change: Callable[[], None],
@@ -336,6 +400,8 @@ class HarnessSheet:
     ) -> None:
         self._name = name
         self._agent = agent
+        self._session = session
+        self._capture = capture
         self._is_turn_active = is_turn_active
         self._is_current = is_current
         self._on_change = on_change
@@ -351,8 +417,15 @@ class HarnessSheet:
         self._show_detail = True
         self._compact = False
         self._status = ""
-        self._groups = [_capabilities(agent), _servers(agent)]
+        self._groups = [self._capability_items(), _servers(agent)]
         self._editor: McpEntryEditor | None = None
+
+    def _capability_items(self) -> list[_Item]:
+        items = _capabilities(self._agent)
+        items.extend(_session_runtime(self._session, self._capture))
+        if isinstance(self._agent, McpAgent):
+            items.extend(_agent_runtime(self._agent))
+        return items
 
     def focus_mcp(self, key: str | None = None, *, in_subview: bool = False) -> None:
         """Jump directly to MCP Config without changing the normal F5 default."""
@@ -378,7 +451,7 @@ class HarnessSheet:
         if staged and self._finish:
             self._finish(None)
         elif self._is_current():
-            self._groups[0] = _capabilities(self._agent)
+            self._groups[0] = self._capability_items()
         else:
             self._status = "Agent changed. Reopen the harness."
 
@@ -509,7 +582,7 @@ class HarnessSheet:
         except AgentConfigError as exc:
             self._status = exc.message
             return
-        self._groups[0] = _capabilities(self._agent)
+        self._groups[0] = self._capability_items()
         if self._groups[0][self._cursor].row.marked != enabled:
             self._status = f"{item.row.label} unavailable. Check for a conflicting tool name."
             return

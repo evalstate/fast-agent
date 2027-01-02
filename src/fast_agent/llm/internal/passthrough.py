@@ -37,6 +37,13 @@ class PassthroughLLM(FastAgentLLM):
         self._correlation_id: int = 0
         self._synthetic_turn_count = 0
 
+    def clear(self, *, clear_prompts: bool = False) -> None:
+        super().clear(clear_prompts=clear_prompts)
+        if clear_prompts:
+            # A fixed reply belongs to the conversation that set it. A full
+            # history replacement must not leak it into the next selection.
+            self._fixed_response = None
+
     async def initialize(self) -> None:
         pass
 

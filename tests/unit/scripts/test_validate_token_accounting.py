@@ -86,6 +86,7 @@ def _write_session(tmp_path: Path) -> tuple[SessionManager, Path]:
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
+        session_format=8,
     )
     session_id = "2607151200-accounting"
     session_dir = manager.base_dir / session_id

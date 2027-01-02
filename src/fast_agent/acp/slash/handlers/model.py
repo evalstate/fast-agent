@@ -25,6 +25,11 @@ async def handle_model(handler: "SlashCommandHandler", arguments: str | None = N
     if intent.action == "unknown":
         return handler._model_usage_text()
 
+    if intent.action == "switch" and handler.is_journal_session:
+        return (
+            "Switching models replaces the session. Start a new ACP session with the desired model."
+        )
+
     ctx = handler._build_command_context()
     if intent.action == "doctor":
         return models_manager_handlers.render_models_doctor_markdown(ctx)

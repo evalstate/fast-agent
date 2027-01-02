@@ -29,6 +29,7 @@ from fast_agent.session.snapshot import (
     _capture_mcp_tasks,
     clone_session_snapshot_for_fork,
 )
+from fast_agent.skills.mcp_runtime import McpSkillRuntimeManager
 
 if TYPE_CHECKING:
     from mcp_types import InputRequests, InputResponses
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 class _FakeResumeAggregator:
     def __init__(self) -> None:
         self._tasks = McpTaskManager(self)
+        self.mcp_skills = McpSkillRuntimeManager(cast("Any", self))
         self.background_wake = BackgroundWake()
         self.get_calls = 0
         self.identity_override: dict[str, str] = {}

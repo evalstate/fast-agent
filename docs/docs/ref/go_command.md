@@ -100,7 +100,8 @@ writes only JSON to stdout. See
 - `--results <path>`: Write the resulting history to a file, or per-model suffixed files in comparison mode
 - `--trajectory-output <path>`: Write a self-contained ATIF v1.8 JSON trajectory for a one-shot run
 - `--trajectory-format atif`: Select the direct trajectory format (currently ATIF)
-- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory. Both paths must be new. Retained media uses a [sibling `blobs/` directory](../guides/atif.md#record-a-new-run).
+- `--atif2-output`, `--atif2 <path.atif.jsonl>`: Capture a native ATIF v2 event journal and consolidated trajectory without saving a resumable session by default. Both paths must be new. Retained media uses a [sibling `blobs/` directory](../guides/atif.md#record-a-new-run).
+- `--atif2-with-session`: With `--atif2`, save a resumable session too. Required to combine `--resume` with ATIF v2 capture. Incompatible with `--no-home` and `--isolated`.
 - `--atif2-exclude-tool-errors`: With `--atif2`, omit pre-dispatch rejection messages and returned error output, including nested calls, from the journal and consolidated file. Error status and code remain. By default both files include [these diagnostics](../guides/atif.md#diagnose-a-failed-tool), which can contain sensitive data. This does not change what the model receives or redact a separate v1.8 export.
 
 For Harbor-style one-shot execution, keep the Fast-Agent result artifact and
@@ -124,7 +125,7 @@ not need to inspect Fast-Agent session files or private message channels.
 - `--home <path>`: Use `<path>` as the `.fast-agent` home itself (cards load from `<path>/agent-cards/`); relative paths resolve under the selected workspace
 - `--no-home`: Run in ephemeral mode (disable implicit home card loading, session persistence/resume, and permission-store side effects)
 - `--isolated`: Embedded one-shot mode. Config, secrets, credentials and model references are still read from the home, but nothing is written there (no sessions, no log file, no telemetry), and shell/filesystem tools, subagents, skills, AgentCards, plugins and hooks are disabled regardless of config. Only MCP servers named with `--servers` or passed via `--url`/`--stdio`/`--npx`/`--uvx` are attached. Requires `--message` or `--prompt-file`; combining it with options that would re-enable any of the above (`--shell`, `--card`, `--skills-dir`, `--resume`, `--no-home`, ...) is an error
-- `--resume [id|latest]`: Resume the latest session (or a specific session id) and restore its saved model, web-search/web-fetch state, Delegate/Orchestrate/Harness capability mode, and per-agent shell availability without opening the startup picker. Saved shell access is restored only in the same local workspace; `--no-shell` disables it and `--shell` explicitly enables it. ACP-originated sessions do not inherit shell access. Older sessions without saved shell state require `--shell`. A session already active in another process is rejected; use `fast-agent session fork <id>` to branch its latest committed checkpoint.
+- `--resume [id|latest]`: Resume the latest session (or a specific session id) and restore its saved model, web-search/web-fetch state, Delegate/Orchestrate/Harness capability mode, and per-agent shell availability without opening the startup picker. Saved shell access is restored only in the same local workspace; `--no-shell` disables it and `--shell` explicitly enables it. ACP-originated sessions do not inherit shell access. Older sessions without saved shell state require `--shell`. Use `fast-agent session migrate` for older sessions. A session already active in another process is rejected; use `fast-agent session fork <id>` to branch its latest committed checkpoint.
 - `--subagents` / `--no-subagents`: Enable or disable the built-in `subagent` tool for the selected or generated agent
 - `--subagent-model <model_string>`: Enable built-in subagents and force every one to use this model
 - `--herdr` / `--no-herdr`: Enable or disable [Herdr coordination tools](../guides/herdr.md).
@@ -263,6 +264,11 @@ fast-agent go --message "$INSTRUCTION" --shell \
 
 See [Agent Traces](../guides/agent-traces.md) for format selection and
 [ATIF v2](../guides/atif.md) for inspection, recovery and Python capture.
+
+`--atif2` disables session persistence for this invocation even when
+`session_history: true`. Add `--atif2-with-session` to force persistence on
+instead, even when `session_history: false`. Neither option changes your
+configuration file or suppresses `--results` or `--trajectory-output`.
 
 Capture starts with this execution, not the full history of a resumed agent.
 Use a new destination on every run. Runtime hooks record new inputs, model

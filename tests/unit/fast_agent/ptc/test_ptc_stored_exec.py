@@ -323,6 +323,21 @@ async def test_observation_tracks_real_checked_loads_not_failed_checks(runtime, 
     assert runtime.store.revision == 1
 
 
+async def test_forget_removes_checked_source_and_previous_revisions(runtime, run) -> None:
+    await run(_save())
+    await run(_save(_SOURCE.replace("day=day", "day=5")))
+    history = runtime.store.helpers
+    assert history.previous("helper") is not None
+    assert runtime.store.literal_source("helper") is not None
+
+    await run('await forget("helper")\n1 / 0', error=True)
+    assert runtime.store.literal_source("helper") is None
+    assert history.previous("helper") is None
+    assert not history.current()
+    assert history.events[-1].action == "forgotten"
+    assert "'helper' was not stored" in await run(_LOAD, error=True)
+
+
 async def test_invalid_or_missing_inspector_hints_do_not_change_plain_data(runtime, run) -> None:
     await run(_save())
     original = json.loads(runtime.store.to_state())

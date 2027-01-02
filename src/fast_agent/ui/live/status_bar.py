@@ -1631,6 +1631,12 @@ def render_shortcuts_card(
 
     # Ambient environment footer wrapped cleanly.
     env_pieces: list[Text] = []
+    # Keep the terminal and session together whenever they fit on one line.
+    for label, value in (("herdr", world.herdr_terminal_id), ("session", world.session_label)):
+        identifier = sanitize_display_text(value or "", preserve_newlines=False).strip()
+        if identifier:
+            env_pieces.append(Text(f"{label}: {identifier}", style=muted))
+
     if world.mcp_servers:
         mcp_piece = Text()
         unhealthy = [
@@ -1668,10 +1674,6 @@ def render_shortcuts_card(
     short_cwd = _shorten_home_path(world.cwd)
     if short_cwd:
         env_pieces.append(Text(f"cwd: {short_cwd}", style=muted))
-
-    terminal = sanitize_display_text(world.herdr_terminal_id or "", preserve_newlines=False).strip()
-    if terminal:
-        env_pieces.append(Text(f"herdr: {terminal}", style=muted))
 
     if world.version:
         env_pieces.append(Text(f"fast-agent {world.version}", style=muted))

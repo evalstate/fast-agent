@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -76,7 +77,15 @@ def _run(command: list[str], *, cwd: Path, log_prefix: Path) -> None:
         log_prefix.with_suffix(".stdout.log").open("w", encoding="utf-8") as stdout,
         log_prefix.with_suffix(".stderr.log").open("w", encoding="utf-8") as stderr,
     ):
-        result = subprocess.run(command, cwd=cwd, stdout=stdout, stderr=stderr, check=False)
+        # The validator reads v8 snapshots and history files directly.
+        result = subprocess.run(
+            command,
+            cwd=cwd,
+            env={**os.environ, "FAST_AGENT_SESSION_FORMAT": "8"},
+            stdout=stdout,
+            stderr=stderr,
+            check=False,
+        )
     if result.returncode:
         raise RuntimeError(
             f"command failed with exit code {result.returncode}; "

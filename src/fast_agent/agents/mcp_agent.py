@@ -73,6 +73,7 @@ from fast_agent.constants import (
 )
 from fast_agent.core.exceptions import AgentConfigError, PromptExitError
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.turn_scope import record_tool_completion
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.aggregator_status import visible_server_status
@@ -2258,6 +2259,7 @@ class McpAgent(ABC, ToolAgent):
             display_tool_name=call.display_tool_name,
             tool_args=call.tool_args,
         )
+        record_tool_completion(self, call.correlation_id, result)
         return result, tool_result_display_metadata(result)
 
     @staticmethod

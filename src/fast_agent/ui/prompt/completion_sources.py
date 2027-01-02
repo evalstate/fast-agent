@@ -45,6 +45,7 @@ class Completion:
     start_position: int = 0
     display: str | None = None
     display_meta: str | None = None
+    compact_display: str = ""
 
     @property
     def display_text(self) -> str:
@@ -523,16 +524,44 @@ def _history_command_completions(
     text: str,
     text_lower: str,
 ) -> list[Completion] | None:
+    if not text_lower.startswith("/history "):
+        return None
+
+    subcommands = dict(HISTORY_COMMAND_COMPLETION_DESCRIPTIONS)
+    manager = completer.session_manager
+    if manager is not None and manager.format_version == 9:
+        # The visible rows can include wakes or omit compacted turns. Only the
+        # pinned in-memory projection supplies rewind indices; never read disk on Tab.
+        session = manager.current_session
+        journal = session.journal if session is not None else None
+        agent = journal.view.agents.get(completer.current_agent or "") if journal else None
+        if text_lower.startswith("/history rewind "):
+            count = len(agent.turns()) if agent else 0
+            return _value_completions(
+                text[len("/history rewind ") :],
+                (str(n) for n in range(count, 0, -1)),
+                display_meta="Typed turn · /history to preview",
+            )
+        for prefix in ("/history branch show ", "/history branch switch "):
+            if text_lower.startswith(prefix):
+                return _value_completions(
+                    text[len(prefix) :], agent.tips if agent else (), display_meta="Saved branch"
+                )
+        if text_lower.startswith("/history branch "):
+            return _subcommand_completions(
+                text[len("/history branch ") :],
+                {"show": "Preview a branch", "switch": "Select a branch"},
+            )
+    else:
+        subcommands.pop("branch")
+        subcommands.pop("branches")
+
     for prefix, handler in _HISTORY_PREFIX_COMPLETION_HANDLERS:
         if text_lower.startswith(prefix):
             partial = text[len(prefix) :]
             return handler(completer, partial)
 
-    if not text_lower.startswith("/history "):
-        return None
-
     partial = text[len("/history ") :]
-    subcommands = dict(HISTORY_COMMAND_COMPLETION_DESCRIPTIONS)
     if not completer._current_agent_has_web_tools_enabled():
         subcommands.pop("webclear", None)
     return _subcommand_completions(partial, subcommands)

@@ -54,6 +54,7 @@ class FileHarnessSessionPersistence:
         instance: AgentInstance,
         default_agent_name: str | None,
     ) -> object | None:
+        from fast_agent.core.exceptions import AgentConfigError
         from fast_agent.core.logging.logger import get_logger
         from fast_agent.session import SessionHydrator
         from fast_agent.session.session_manager import SessionManager
@@ -63,9 +64,15 @@ class FileHarnessSessionPersistence:
         manager: SessionManager | None = None
         persisted_session: Session | None = None
         created_hc_child = False
+        expected_instance = (
+            self.hydration_policy.expected_instance if self.hydration_policy else None
+        )
         if self.hc_parent is not None:
+            if expected_instance is not None:
+                raise AgentConfigError("Cannot resume an existing session as a new hc child.")
             parent_manager = SessionManager(
                 home_override=self.hc_parent.home_dir,
+                session_format=self.hc_parent.format_version,
                 surface="harness",
             )
             child_link = SessionChildLinkSnapshot(
@@ -85,11 +92,17 @@ class FileHarnessSessionPersistence:
                     label=self.hc_parent.hc_name,
                     expected_parent_terminal_id=self.hc_parent.parent_terminal_id,
                     expected_core_id=self.hc_parent.core_id,
+                    expected_parent_instance=self.hc_parent.instance,
+                    expected_owner_digest=self.hc_parent.owner_digest,
                 )
                 manager = parent_manager
                 created_hc_child = True
             except Exception as exc:
                 parent_manager.close()
+                if self.hc_parent.format_version == 9:
+                    raise AgentConfigError(
+                        "Cannot attach hc worker to the selected parent session."
+                    ) from exc
                 get_logger(__name__).debug(
                     "Falling back to top-level session after hc child creation failure",
                     data={"parent_session_id": self.hc_parent.parent_session_id, "error": str(exc)},
@@ -99,12 +112,30 @@ class FileHarnessSessionPersistence:
             manager = SessionManager(
                 home_override=self.home,
                 surface="harness",
+                session_format=self.hc_parent.format_version if self.hc_parent else None,
             )
-            persisted_session = manager.create_session_with_id(
-                session_id,
-                metadata={"harness_session_id": session_id},
-                metadata_id_key="harness_session_id",
-            )
+            if expected_instance is not None:
+                # Resume is load-only. Check the pin under ownership before attaching any state.
+                from fast_agent.session.journal.projection import Conflict
+
+                try:
+                    persisted_session = manager.load_session(
+                        session_id, expected_instance=expected_instance
+                    )
+                except Conflict as exc:
+                    manager.close()
+                    raise AgentConfigError(f"Cannot resume session {session_id!r}: {exc}.") from exc
+                if persisted_session is None:
+                    manager.close()
+                    raise AgentConfigError(
+                        f"Cannot resume session {session_id!r}: removed or replaced."
+                    )
+            else:
+                persisted_session = manager.create_session_with_id(
+                    session_id,
+                    metadata={"harness_session_id": session_id},
+                    metadata_id_key="harness_session_id",
+                )
         try:
             attach_session_manager(instance, manager)
             if created_hc_child:

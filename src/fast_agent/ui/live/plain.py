@@ -19,6 +19,7 @@ from fast_agent.ui.live.controller import background_wake_pump
 from fast_agent.ui.live.model import LifecycleNoticeItem
 from fast_agent.ui.prompt.attachment_tokens import append_attachment_tokens
 from fast_agent.ui.terminal_streams import preserve_tty_blocking
+from fast_agent.utils.text import sanitize_display_text
 
 if TYPE_CHECKING:
     from typing import TextIO
@@ -67,6 +68,10 @@ class _PlainCommandIO(LiveCommandIO):
         if outcome.buffer_prefill is not None:
             if args.actions.append_prefill:
                 self.attachments.append(outcome.buffer_prefill)
+            elif args.actions.history_navigated:
+                outcome.add_message(
+                    f"Unsent draft: {sanitize_display_text(outcome.buffer_prefill)}"
+                )
             else:
                 outcome.add_message("Cannot edit a prompt draft in plain mode.", channel="warning")
             outcome.buffer_prefill = None

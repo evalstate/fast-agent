@@ -29,6 +29,7 @@ from acp.schema import (
     Implementation as ACPImplementation,
 )
 
+from fast_agent.acp.session_address import storage_id
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.session.identity import SessionStoreScope, normalize_session_store_scope
 
@@ -189,7 +190,12 @@ class ACPContext:
 
     @property
     def session_id(self) -> str:
-        """Get the ACP session ID."""
+        """Local ID for session persistence, subagents, and shell ownership."""
+        return storage_id(self._session_id)
+
+    @property
+    def wire_session_id(self) -> str:
+        """Opaque address used for all notifications to the ACP client."""
         return self._session_id
 
     @property

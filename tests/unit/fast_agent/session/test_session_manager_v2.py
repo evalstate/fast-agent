@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.format import SessionVersion
     from fast_agent.types import PromptMessageExtended
 
 
@@ -69,12 +70,14 @@ def _make_manager(
     tmp_path: Path,
     *,
     retain_multiple: bool = False,
+    session_format: SessionVersion | None = None,
 ) -> SessionManager:
     return SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
         retain_multiple=retain_multiple,
+        session_format=session_format,
     )
 
 
@@ -349,8 +352,8 @@ async def test_fork_keeps_only_reachable_archives_after_source_deletion(
         _message,
     )
 
-    owner = _make_manager(tmp_path, retain_multiple=True)
-    other = _make_manager(tmp_path, retain_multiple=True)
+    owner = _make_manager(tmp_path, retain_multiple=True, session_format=8)
+    other = _make_manager(tmp_path, retain_multiple=True, session_format=8)
     try:
         source = owner.create_session()
         first = _checkpoint(
@@ -391,7 +394,7 @@ async def test_fork_rejects_broken_nested_archive_before_publication(
 ) -> None:
     from tests.unit.fast_agent.history.test_atif_reconstruction import _checkpoint, _message
 
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         source = manager.create_session()
         first = _checkpoint(
@@ -432,7 +435,7 @@ async def test_fork_unarchived_checkpoint_preserves_resume_not_full_export(
     from fast_agent.session.trace_export_errors import SessionExportReadError
     from tests.unit.fast_agent.history.test_atif_reconstruction import _checkpoint, _message
 
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         source = manager.create_session()
         current = _checkpoint(source.directory, [_message(0), _message(1)], linked=False)
@@ -574,7 +577,7 @@ async def test_failed_checkpoint_restores_exportable_history_and_store(
 
     from fast_agent.ptc.store import SandboxStore
 
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         session = manager.create_session()
         agent = _StubAgent()
@@ -641,7 +644,7 @@ async def test_stage2_task_cancellation_leaves_zero_staging_files(
     from fast_agent.session import session_manager as sm_mod
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path)
+    mgr = _make_manager(tmp_path, session_format=8)
     try:
         session = mgr.create_session()
         agent = _StubAgent("dev", [Prompt.user("hello cancel")])
@@ -852,8 +855,8 @@ async def test_close_cleanly_aborted_wait_cancelled_drain_and_manager_close_reta
     from fast_agent.session import atomic_io as atomic_io_mod
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path, retain_multiple=True)
-    probe = _make_manager(tmp_path)
+    mgr = _make_manager(tmp_path, retain_multiple=True, session_format=8)
+    probe = _make_manager(tmp_path, session_format=8)
     real_write = atomic_io_mod.atomic_write_bytes
     try:
         # Part A: close_cleanly() on ABORTED busy handle waits for writer before releasing lease
@@ -962,8 +965,8 @@ async def test_delete_owned_session_holds_lease_during_rmtree_and_only_if_empty_
     from fast_agent.session import atomic_io as atomic_io_mod
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path, retain_multiple=True)
-    probe = _make_manager(tmp_path)
+    mgr = _make_manager(tmp_path, retain_multiple=True, session_format=8)
+    probe = _make_manager(tmp_path, session_format=8)
     real_write = atomic_io_mod.atomic_write_bytes
     try:
         # Non-empty delete_if_empty returns False and keeps handle OPEN
@@ -1018,7 +1021,7 @@ async def test_stage2_concurrent_watermark_reset_and_cwd_patch_survive_commit(
     from fast_agent.session import atomic_io as atomic_io_mod
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path)
+    mgr = _make_manager(tmp_path, session_format=8)
     real_write = atomic_io_mod.atomic_write_bytes
     try:
         session = mgr.create_session(metadata={"cwd": "/old-cwd", "acp_session_id": "acp-old"})
@@ -1097,8 +1100,8 @@ async def test_clean_close_propagates_commit_error_deferred_pointer_handoff_and_
     from fast_agent.session.terminal_pointers import read_terminal_pointer
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path)
-    probe = _make_manager(tmp_path)
+    mgr = _make_manager(tmp_path, session_format=8)
+    probe = _make_manager(tmp_path, session_format=8)
     real_write = atomic_io_mod.atomic_write_bytes
     try:
         # Part A: checkpoint busy propagates from close_cleanly & close_terminal_binding_cleanly without releasing lease
@@ -1252,7 +1255,7 @@ async def test_stored_session_named_agent_legacy_history_parity_identity_and_res
     from fast_agent.session.identity import SessionSaveContext, resolve_session_for_save
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    mgr = _make_manager(tmp_path, retain_multiple=True)
+    mgr = _make_manager(tmp_path, retain_multiple=True, session_format=8)
     try:
         # Part A: StoredSession named-agent legacy history parity
         s = mgr.create_session()
@@ -1392,7 +1395,8 @@ def test_prune_sessions_skips_pinned_and_resolve_ordinal_includes_pinned_overflo
     update_global_settings(override)
     reset_session_manager()
     try:
-        manager = _make_manager(tmp_path)
+        # Only v8 uses the display window to prune stored sessions automatically.
+        manager = _make_manager(tmp_path, session_format=8)
         try:
             first = manager.create_session()
             first.set_pinned(True)
@@ -1428,7 +1432,7 @@ async def test_save_history_previews_checkpoint_rotation_ptc_store_and_extension
     from fast_agent.session.session_manager import ptc_store_filename
 
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         session = manager.create_session()
         store = SandboxStore()
@@ -1526,7 +1530,7 @@ async def test_multi_session_manager_retains_each_acp_owner_and_resume_latest_sk
 async def test_resume_session_agents_multi_agent_skips_empty_and_surfaces_warnings(
     tmp_path: Path,
 ) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         session = manager.create_session()
         saved_foo = _StubAgent("foo", [Prompt.user("hello foo"), Prompt.assistant("done foo")])
@@ -1602,7 +1606,7 @@ async def test_resume_session_agents_multi_agent_skips_empty_and_surfaces_warnin
 def test_child_subagent_aliases_numbered_and_root_list_excludes_child_linked(
     tmp_path: Path,
 ) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         parent = manager.create_session()
         parent.set_title("Parent")
@@ -1656,7 +1660,7 @@ def test_child_subagent_aliases_numbered_and_root_list_excludes_child_linked(
 async def test_fork_current_session_clones_multi_agent_snapshot_and_history_files(
     tmp_path: Path,
 ) -> None:
-    manager = _make_manager(tmp_path)
+    manager = _make_manager(tmp_path, session_format=8)
     try:
         source = manager.create_session(metadata={"acp_session_id": "acp-123"})
         saved_foo = _StubAgent("foo", [Prompt.user("hello foo"), Prompt.assistant("done foo")])

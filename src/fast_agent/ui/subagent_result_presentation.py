@@ -38,6 +38,7 @@ def build_subagent_result_presentation(
     display_label = (
         alias if isinstance(alias, str) else label if isinstance(label, str) else child_name
     )
+    # Keep the full child ID: the live display adapter parses it from this footer.
     bottom_items = [f"session {child_session_id}"] if isinstance(child_session_id, str) else None
     return SubagentResultPresentation(
         message_text=tool_result_text_for_llm(result),

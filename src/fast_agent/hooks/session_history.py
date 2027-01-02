@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 from fast_agent.context import get_current_context
 from fast_agent.core.exit_status import block_fast_exit
 from fast_agent.core.logging.logger import get_logger
+from fast_agent.core.turn_scope import use_history
 from fast_agent.session import extract_session_title, get_session_manager
 from fast_agent.session.history_agent import HistoryAgent
 from fast_agent.session.identity import (
@@ -29,10 +30,7 @@ logger = get_logger(__name__)
 
 
 def _effective_use_history(ctx: "HookContext") -> bool:
-    request_params = ctx.request_params
-    if request_params is not None:
-        return request_params.use_history
-    return ctx.agent.config.use_history
+    return use_history(ctx.request_params, default=ctx.agent.config.use_history)
 
 
 @runtime_checkable
@@ -70,15 +68,15 @@ async def save_session_history(ctx: "HookContext") -> None:
         return
 
     agent_context = ctx.context
-    if agent_context is not None and agent_context.acp is not None:
+    if agent_context is not None:
         # An unbound ACP session must not fall back to the application's store.
-        if agent_context.session_manager is None:
+        if agent_context.acp is not None and agent_context.session_manager is None:
             return
         config = agent_context.config
     else:
         current_context = get_current_context()
         config = current_context.config if current_context else None
-    if config is not None and not config.session_history:
+    if config is not None and (config._fast_agent_no_home or not config.session_history):
         return
 
     agent_config = ctx.agent.config
@@ -97,12 +95,36 @@ async def save_session_history(ctx: "HookContext") -> None:
     )
     session_context = _session_history_context(ctx)
 
+    # A delayed callback must never resolve a *new* current session. The
+    # admission lease, including a retained ACP tab, owns every turn hook.
+    from fast_agent.core.turn_scope import managed_turn
+
+    admitted_session = None
+    if turn := managed_turn(ctx.agent):
+        from fast_agent.session.journal.managed_turn import Managed
+        from fast_agent.session.session_manager import HandleState
+
+        assert isinstance(turn.live, Managed)
+        admitted_session = turn.live.session
+        manager = _session_manager_resolver(session_context)(None)
+        if (
+            turn.live.closed
+            or manager is not admitted_session.manager
+            or admitted_session.state is not HandleState.OPEN
+            or manager.get_owned_session(admitted_session) is not admitted_session
+            or (
+                session_context.acp_session_id is not None
+                and session_context.acp_session_id != admitted_session.session_id
+            )
+        ):
+            return
+
     metadata: dict[str, object] = {"agent_name": ctx.agent_name}
     model_name = agent_config.model
     if model_name:
         metadata["model"] = model_name
     identity = resolve_session_for_save(
-        current_session=None,
+        current_session=admitted_session,
         get_manager=_session_manager_resolver(session_context),
         context=SessionSaveContext(
             acp_session_id=session_context.acp_session_id,

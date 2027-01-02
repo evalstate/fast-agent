@@ -97,6 +97,7 @@ class CompletionCandidate:
     match_spans: tuple[tuple[int, int], ...] = ()
     herdr_address: str = ""
     trail: str = ""
+    compact_display: str = ""
 
     @property
     def is_reference(self) -> bool:
@@ -187,6 +188,8 @@ def derive_ghost_hint(
 
 def _display_label_for_width(cand: CompletionCandidate, *, label_budget: int) -> str:
     label = cand.display
+    if cand.compact_display and cell_len(label) > label_budget:
+        return cand.compact_display
     if cell_len(label) <= label_budget or (cand.kind != "file" and not cand.rel_path):
         return label
     prefix = ""
@@ -919,6 +922,7 @@ class CompletionAdapter:
                 CompletionCandidate(
                     text=final_text,
                     display=disp_clean,
+                    compact_display=comp.compact_display,
                     meta=meta,
                     start=rep_start,
                     end=len(full_before),

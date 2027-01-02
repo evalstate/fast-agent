@@ -15,6 +15,7 @@ import asyncio
 import base64
 import hashlib
 import os
+import shutil
 import signal
 import sys
 import time
@@ -26,6 +27,8 @@ from fast_agent.utils.env import is_truthy_env_value
 
 if TYPE_CHECKING:
     from collections.abc import Callable, MutableMapping, Sequence
+
+    from fast_agent.session.format import SessionVersion
 
 PROGRAM_RESUME_TOKEN_ENV = "OSC7577_TOKEN"
 DISABLE_PROGRAM_RESUME_ENV = "FAST_AGENT_DISABLE_PROGRAM_RESUME"
@@ -275,12 +278,35 @@ def program_resume_configured() -> bool:
     return _captured_token is not None and _command_builder is not None
 
 
-def report_program_resume_session(session_id: str | None) -> None:
+def report_program_resume_session(
+    session_id: str | None,
+    *,
+    session_format: SessionVersion | None = None,
+    session_instance: str | None = None,
+) -> None:
     """Update the OSC 7577 record for ``session_id`` (or clear when ``None``)."""
     try:
         if _reporter is None or _command_builder is None:
             return
+        if session_format == 9:
+            # A reboot can outlive the original journal, even when its ID is reused.
+            session_id = (
+                f"journal-v9/{session_instance}/{session_id}"
+                if session_instance and session_id
+                else None
+            )
         command = _command_builder(session_id)
+        if command is not None and session_format is not None and os.name == "posix":
+            # OSC 7577 carries argv, not env. Pin the owned store even if the
+            # terminal restarts with a different default and an identical ID.
+            env = shutil.which("env", path=os.defpath)
+            if env is None or not _is_reportable_command(command) or "=" in command.argv[0]:
+                command = None
+            else:
+                command = ProgramResumeCommand(
+                    argv=(env, f"FAST_AGENT_SESSION_FORMAT={session_format}", *command.argv),
+                    cwd=command.cwd,
+                )
         _reporter.report(command)
     except Exception:
         pass

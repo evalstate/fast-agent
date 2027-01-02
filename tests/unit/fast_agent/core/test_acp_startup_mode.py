@@ -428,8 +428,12 @@ async def test_runtime_instance_mcp_management_is_isolated_from_primary(
     fast = FastAgent("TestAgent", parse_cli_args=False)
     monkeypatch.setattr(fast.app, "_context", Context(config=config))
     runtime = _run_runtime()
-    primary_agent = McpAgent(AgentConfig("main", servers=["primary-docs"]))
-    session_agent = McpAgent(AgentConfig("main", servers=["session-docs"]))
+    primary_agent = McpAgent(
+        AgentConfig("main", servers=["primary-docs"]), context=Context(config=config)
+    )
+    session_agent = McpAgent(
+        AgentConfig("main", servers=["session-docs"]), context=Context(config=config)
+    )
     agents = iter((primary_agent, session_agent))
 
     async def fake_create_agents(*args: object, **kwargs: object) -> dict[str, AgentProtocol]:
@@ -559,9 +563,14 @@ async def test_acp_instances_and_clones_persist_each_turn_to_their_own_workspace
             session = manager.get_owned_session(label)
             assert session is not None
             assert session.snapshot.continuation.cwd == str(tmp_path / label)
-            history_file = session.snapshot.continuation.agents["main"].history_file
-            assert history_file is not None
-            history = (session.directory / history_file).read_text()
+            if session.journal is not None:
+                from fast_agent.session.journal.application import read_messages
+
+                history = str(read_messages(session.directory, "main"))
+            else:
+                history_file = session.snapshot.continuation.agents["main"].history_file
+                assert history_file is not None
+                history = (session.directory / history_file).read_text()
             assert f"only from {label.upper()}" in history
             assert f"only from {'A' if label == 'b' else 'B'}" not in history
         assert {

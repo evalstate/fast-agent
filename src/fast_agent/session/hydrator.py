@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +13,6 @@ from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.interfaces import AgentBackedToolProvider
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.request_params import RequestParams
-from fast_agent.llm.usage_tracking import UsageAccumulator
 from fast_agent.mcp.prompts.prompt_load import (
     load_prompt,
     load_transcript_into_agent,
@@ -21,6 +21,7 @@ from fast_agent.mcp.prompts.prompt_load import (
 from fast_agent.mcp.server_lifecycle import server_inventory_for
 from fast_agent.ptc.catalog import PtcBindings
 
+from .format import is_journal
 from .ptc_checkpoint import HelperScope, read_store
 from .snapshot import (
     ImageGenSessionAgent,
@@ -37,7 +38,7 @@ from .snapshot import (
     load_session_snapshot,
     set_session_receipt_watermark,
 )
-from .subagent_runs import collect_subagent_attempts
+from .subagent_runs import restore_subagent_usage
 
 if TYPE_CHECKING:
     from fast_agent.config import MCPServerSettings
@@ -45,12 +46,31 @@ if TYPE_CHECKING:
     from fast_agent.session.git_metadata import GitMetadata
     from fast_agent.session.snapshot import SessionGitSnapshot
 
+    from .journal.conversation import Conversation
+    from .journal.wire import Manifest
     from .session_manager import Session
 
 type HydratableSession = Session | StoredSession
 
 
 DEFAULT_RESTORE_EVENT_MAX_AGE_MS = 24 * 60 * 60 * 1000
+
+
+def _report_missing_bindings(
+    agent_name: str, unresolved: frozenset[str], warnings: list[SessionHydrationWarning]
+) -> None:
+    if not unresolved:
+        return
+    examples = ", ".join(sorted(unresolved)[:5])
+    if len(unresolved) > 5:
+        examples += f", and {len(unresolved) - 5} more"
+    warnings.append(
+        SessionHydrationWarning(
+            code="ptc-bindings-unresolved",
+            message=f"Unavailable PTC bindings for {agent_name!r} ({examples}).",
+            agent_name=agent_name,
+        )
+    )
 
 
 @dataclass(slots=True, frozen=True)
@@ -60,6 +80,19 @@ class SessionHydrationPolicy:
     restore_prompt: bool = True
     restore_runtime_state: bool = True
     active_model_override: str | None = None
+    expected_instance: str | None = None
+    restore_journal_sandbox: bool = False
+    reset_missing: bool = False
+
+    @classmethod
+    def for_fork(cls) -> "SessionHydrationPolicy":
+        """Install only the fork's conversations; leave runtime resources alone."""
+        return cls(
+            restore_prompt=False,
+            restore_runtime_state=False,
+            restore_journal_sandbox=True,
+            reset_missing=True,
+        )
 
     @classmethod
     def for_refresh(cls) -> "SessionHydrationPolicy":
@@ -100,7 +133,117 @@ class NonResumableSessionError(RuntimeError):
 
 
 @dataclass(slots=True)
+class _JournalRestore:
+    """One verified selection for every agent, before any live state changes."""
+
+    manifest: Manifest
+    profile: SessionSnapshot
+    conversations: dict[str, Conversation]
+
+    @classmethod
+    def read(cls, session: HydratableSession) -> _JournalRestore:
+        from .journal import local, retention
+        from .journal.application import check_workspace, profile
+        from .journal.conversation import read_revision
+
+        with retention.reading(session.directory):
+            if isinstance(session, StoredSession):
+                workspace = None
+                snapshot = local.recover(session.directory)
+                if session.instance is not None and snapshot.view.instance != session.instance:
+                    raise ValueError("Journal session instance changed")
+            else:
+                # The lease already recovered and verified this prefix. Recheck
+                # its publication before loading the selected objects, not the log.
+                assert session.journal is not None
+                workspace = session.manager.workspace_dir
+                snapshot = session.journal.snapshot
+                with local.directory(session.directory) as folder:
+                    if local.read_manifest(folder, session.session_id) != snapshot.manifest:
+                        raise ValueError("Journal publication changed before hydration")
+                check_workspace(snapshot.manifest, workspace)
+            metadata = profile(snapshot)
+            if metadata.session_id != session.session_id:
+                raise ValueError("Journal session identity changed")
+            conversations: dict[str, Conversation] = {}
+            for name, history in snapshot.view.agents.items():
+                head = history.head()
+                if head.in_progress:
+                    raise ValueError(
+                        f"Interrupted turn for {name!r}; run fast-agent session journal repair "
+                        f"{shlex.quote(session.session_id)} --agent {shlex.quote(name)} "
+                        "before resuming"
+                    )
+                if workspace is None and head.root.registry is not None:
+                    raise ValueError("Restoring journal helpers requires an owned session")
+                # An unowned read has no trusted workspace and cannot load a registry.
+                conversations[name] = read_revision(
+                    snapshot, workspace or session.directory, name, snapshot.view.cursor(name).tip
+                )
+        return cls(snapshot.manifest, metadata, conversations)
+
+    def preflight(
+        self, agents: Mapping[str, AgentProtocol], policy: SessionHydrationPolicy
+    ) -> None:
+        """Reject incompatible peers before resetting any live conversation."""
+        from fast_agent.agents.mcp_agent import McpAgent
+
+        from .journal.sandbox import SandboxPolicyError
+
+        for name, conversation in self.conversations.items():
+            agent = agents.get(name)
+            if agent is None:
+                continue
+            image = conversation.sandbox
+            if not isinstance(agent, McpAgent):
+                if image.store is not None and (
+                    not isinstance(agent, PtcStoreProvider)
+                    or agent.ptc_store is None
+                    or image.store.function_state is not None
+                ):
+                    raise ValueError(f"Cannot restore journal sandbox for {name!r}")
+                if image.bindings not in (None, PtcBindings({}, {})) and not isinstance(
+                    agent, PtcBindingsRestorer
+                ):
+                    raise ValueError(f"Cannot restore journal bindings for {name!r}")
+                continue
+            saved = self.profile.continuation.agents[name]
+            if policy.restore_runtime_state and saved.ptc_enabled:
+                # Resume can enable PTC or attach a different provider. Check immutable
+                # host restrictions now and the selected runtime again at installation.
+                if image.store is not None and image.store.function_state is not None:
+                    context = agent.context
+                    settings = context.config.ptc if context and context.config else None
+                    if (
+                        not settings
+                        or settings.function_persistence != "session"
+                        or not settings.type_check
+                    ):
+                        raise SandboxPolicyError(
+                            "session helpers unavailable under current PTC policy"
+                        )
+                if not agent.ptc_enabled or (
+                    saved.provider
+                    and agent.llm
+                    and saved.provider != agent.llm.provider.config_name
+                ):
+                    continue
+            image.check_policy(agent)
+
+    def check_owner(self, session: HydratableSession) -> None:
+        if isinstance(session, StoredSession):
+            return
+        if (
+            session.manager.get_owned_session(session) is not session
+            or session.journal is None
+            or session.journal.snapshot.manifest != self.manifest
+        ):
+            raise ValueError("Journal ownership or selection changed during hydration")
+
+
+@dataclass(slots=True)
 class _HydrationState:
+    journal: _JournalRestore | None = None
     loaded_agents: dict[str, Path] = field(default_factory=dict)
     restored_prompts: dict[str, str] = field(default_factory=dict)
     skipped_agents: list[str] = field(default_factory=list)
@@ -156,20 +299,73 @@ class SessionHydrator:
         agents: Mapping[str, AgentProtocol],
         fallback_agent_name: str | None,
         policy: SessionHydrationPolicy | None = None,
+        switch_from: Session | None = None,
     ) -> SessionHydrationResult:
         warnings: list[SessionHydrationWarning] = []
-        snapshot = self._load_snapshot(session=session, warnings=warnings)
+        state = _HydrationState(warnings=warnings)
+        journal = (
+            is_journal(session.directory)
+            if isinstance(session, StoredSession)
+            else session.journal is not None
+        )
+        if journal:
+            state.journal = await asyncio.to_thread(_JournalRestore.read, session)
+            snapshot = state.journal.profile
+        else:
+            snapshot = self._load_snapshot(session=session, warnings=warnings)
         if not snapshot.execution.resumable:
             raise NonResumableSessionError(snapshot.session_id)
         warnings.extend(await asyncio.to_thread(self._git_state_warnings, snapshot))
-        agent_snapshots = self._select_agent_snapshots(
-            session=session,
-            snapshot=snapshot,
-            agents=agents,
-            fallback_agent_name=fallback_agent_name,
-        )
+        if state.journal is not None:
+            state.journal.check_owner(session)
+            agent_snapshots = snapshot.continuation.agents
+        else:
+            agent_snapshots = self._select_agent_snapshots(
+                session=session,
+                snapshot=snapshot,
+                agents=agents,
+                fallback_agent_name=fallback_agent_name,
+            )
         effective_policy = policy or SessionHydrationPolicy()
-        state = _HydrationState(warnings=warnings)
+        if state.journal is not None and effective_policy.reset_missing:
+            state.journal.preflight(agents, effective_policy)
+        try:
+            return await self._install_session(
+                session,
+                agents,
+                fallback_agent_name,
+                effective_policy,
+                snapshot,
+                agent_snapshots,
+                state,
+            )
+        except BaseException:
+            # A runtime attachment or binding can still fail after a peer was
+            # replaced. Never let those partially installed agents save to the source.
+            if switch_from is not None:
+                try:
+                    await self.hydrate_session(
+                        session=switch_from,
+                        agents=agents,
+                        fallback_agent_name=fallback_agent_name,
+                        policy=effective_policy,
+                    )
+                except BaseException:
+                    switch_from.abort()
+                    raise
+            raise
+
+    async def _install_session(
+        self,
+        session: HydratableSession,
+        agents: Mapping[str, AgentProtocol],
+        fallback_agent_name: str | None,
+        effective_policy: SessionHydrationPolicy,
+        snapshot: SessionSnapshot,
+        agent_snapshots: Mapping[str, SessionAgentSnapshot],
+        state: _HydrationState,
+    ) -> SessionHydrationResult:
+        warnings = state.warnings
         # hc child usage already attributed to sealed receipts must stay attributed.
         if not isinstance(session, StoredSession):
             set_session_receipt_watermark(session, snapshot.analysis.receipt_watermark)
@@ -244,6 +440,16 @@ class SessionHydrator:
                 state=state,
             )
 
+        if effective_policy.reset_missing:
+            # Metadata-only agents have no conversation either. Do not carry
+            # the source into a new root on the next send.
+            for name, agent in agents.items():
+                if name not in state.loaded_agents:
+                    load_transcript_into_agent(agent, [])
+                    if agent.usage_accumulator is not None:
+                        agent.usage_accumulator.reset()
+                if state.journal is None or name not in state.loaded_agents:
+                    self._clear_last_turn(agent)
         if effective_policy.restore_usage and not isinstance(session, StoredSession):
             await self._restore_subagent_usage(session, agents, state)
 
@@ -322,20 +528,81 @@ class SessionHydrator:
                 warnings=state.warnings,
                 usage_notices=state.usage_notices,
             )
-        if policy.restore_transcript:
-            await self._restore_agent_transcript(
-                session, agent_name, agent, agent_snapshot, policy, state
-            )
-        if policy.restore_runtime_state:
-            # History replacement clears the store. Reserve verified helper names
-            # before reconciling newly connected tools, so they cannot claim one.
-            self._restore_agent_ptc_store(
-                session, agent, agent_name, agent_snapshot, state.warnings
-            )
-        if policy.restore_runtime_state or agent_name in state.loaded_agents:
-            await self._restore_ptc_bindings(agent, agent_name, agent_snapshot, state.warnings)
+        if state.journal is not None:
+            if conversation := state.journal.conversations.get(agent_name):
+                state.journal.check_owner(session)
+                await self._restore_journal_agent(
+                    session, agent_name, agent, conversation, policy, state
+                )
+        else:
+            if policy.restore_transcript:
+                await self._restore_agent_transcript(
+                    session, agent_name, agent, agent_snapshot, policy, state
+                )
+            if policy.restore_runtime_state:
+                # History replacement clears the store. Reserve verified helper names
+                # before reconciling newly connected tools, so they cannot claim one.
+                self._restore_agent_ptc_store(
+                    session, agent, agent_name, agent_snapshot, state.warnings
+                )
+            if policy.restore_runtime_state or agent_name in state.loaded_agents:
+                await self._restore_ptc_bindings(agent, agent_name, agent_snapshot, state.warnings)
         if policy.restore_prompt:
             self._restore_agent_prompt(agent_name, agent, agent_snapshot, state)
+
+    @staticmethod
+    def _clear_last_turn(agent: AgentProtocol) -> None:
+        from fast_agent.agents.llm_agent import LlmAgent
+        from fast_agent.agents.tool_agent import ToolAgent
+
+        if isinstance(agent, LlmAgent):
+            agent.clear_last_turn_cancellation()
+        if isinstance(agent, ToolAgent):
+            agent.last_turn_messages = []
+
+    @staticmethod
+    async def _restore_journal_agent(
+        session: HydratableSession,
+        agent_name: str,
+        agent: AgentProtocol,
+        conversation: Conversation,
+        policy: SessionHydrationPolicy,
+        state: _HydrationState,
+    ) -> None:
+        from fast_agent.agents.mcp_agent import McpAgent
+
+        image = conversation.sandbox
+        restore_sandbox = policy.restore_runtime_state or policy.restore_journal_sandbox
+        if restore_sandbox and isinstance(agent, McpAgent):
+            image.check_policy(agent)
+        if policy.restore_transcript:
+            load_transcript_into_agent(agent, conversation.messages)
+            SessionHydrator._clear_last_turn(agent)
+            # This is the published source, not a standalone transcript file.
+            state.loaded_agents[agent_name] = session.directory / "session.json"
+            if policy.restore_usage:
+                conversation.install_usage(agent)
+
+        # History replacement clears the store. Install only the verified root,
+        # never PTC hints from a profile or neighboring legacy checkpoint.
+        if restore_sandbox:
+            if isinstance(agent, McpAgent):
+                unresolved = await image.install(agent)
+                _report_missing_bindings(agent_name, unresolved, state.warnings)
+                return
+            target = agent.ptc_store if isinstance(agent, PtcStoreProvider) else None
+            if image.store is not None:
+                if target is None or image.store.function_state is not None:
+                    raise ValueError(f"Cannot restore journal sandbox for {agent_name!r}")
+                target.copy_values_from(image.store)
+            elif target is not None:
+                target.clear()
+        if (restore_sandbox or policy.restore_transcript) and image.bindings is not None:
+            if isinstance(agent, PtcBindingsRestorer):
+                unresolved = await agent.restore_ptc_bindings(image.bindings)
+                _report_missing_bindings(agent_name, unresolved, state.warnings)
+            elif image.bindings != PtcBindings({}, {}):
+                raise ValueError(f"Cannot restore journal bindings for {agent_name!r}")
 
     @staticmethod
     def _record_missing_agent(agent_name: str, state: _HydrationState) -> None:
@@ -431,17 +698,7 @@ class SessionHydrator:
                 )
             )
             return
-        if unresolved:
-            examples = ", ".join(sorted(unresolved)[:5])
-            if len(unresolved) > 5:
-                examples += f", and {len(unresolved) - 5} more"
-            warnings.append(
-                SessionHydrationWarning(
-                    code="ptc-bindings-unresolved",
-                    message=f"Unavailable PTC bindings for {agent_name!r} ({examples}).",
-                    agent_name=agent_name,
-                )
-            )
+        _report_missing_bindings(agent_name, unresolved, warnings)
 
     @staticmethod
     def _restore_agent_ptc_store(
@@ -565,21 +822,10 @@ class SessionHydrator:
     async def _restore_subagent_usage(
         session: Session, agents: Mapping[str, AgentProtocol], state: _HydrationState
     ) -> None:
-        # Parent history contains only the agent's own attempts. Restore delegates
-        # only for ledgers that were replaced by this hydration.
-        ledgers: dict[str, tuple[UsageAccumulator, UsageAccumulator]] = {}
-        for name in state.loaded_agents:
-            agent = agents[name]
-            total = agent.usage_accumulator
-            subtotal = getattr(agent, "subagent_usage_accumulator", None)
-            if isinstance(total, UsageAccumulator) and isinstance(subtotal, UsageAccumulator):
-                subtotal.reset()
-                ledgers[name] = (total, subtotal)
-        if not ledgers:
-            return
-
         try:
-            attempts = await asyncio.to_thread(collect_subagent_attempts, session, ledgers.keys())
+            await restore_subagent_usage(
+                session, {name: agents[name] for name in state.loaded_agents}
+            )
         except OSError as exc:
             state.warnings.append(
                 SessionHydrationWarning(
@@ -587,12 +833,6 @@ class SessionHydrator:
                     message=f"Failed to restore subagent usage: {exc}",
                 )
             )
-            return
-
-        for name, turns in attempts.items():
-            total, subtotal = ledgers[name]
-            for turn in turns:
-                total.add_subagent_turn(turn, subtotal)
 
     @staticmethod
     def _restore_agent_prompt(

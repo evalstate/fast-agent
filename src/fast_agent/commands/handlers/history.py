@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -29,13 +30,17 @@ from fast_agent.constants import (
 from fast_agent.history.history_exporter import HistoryExporter
 from fast_agent.types import LlmStopReason, PromptMessageExtended
 from fast_agent.utils.count_display import format_count
+from fast_agent.utils.text import sanitize_display_text
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+    from typing import Literal
 
     from fast_agent.commands.context import CommandContext
     from fast_agent.commands.shared_command_intents import HistoryReviewAction
     from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
+    from fast_agent.session.journal.catalog import Pinned
+    from fast_agent.session.session_manager import Session, SessionManager
 
     type _HistorySaveSendFunc = Callable[[str, str], Awaitable[str]]
 
@@ -194,14 +199,154 @@ def web_tools_enabled_for_llm(llm: FastAgentLLMProtocol | None) -> bool:
     return bool(resolve_web_search_enabled(llm) or resolve_web_fetch_enabled(llm))
 
 
+@runtime_checkable
+class _HistoryNavigationIO(Protocol):
+    async def confirm_history_move(self, action: str, preview: str) -> bool: ...
+
+
+def _rewind_text(prompt: PromptMessageExtended) -> str | None:
+    from fast_agent.mcp.helpers.content_helpers import get_text
+
+    if not prompt.content:
+        return None
+    block = prompt.content[0]
+    original = (block.meta or {}).get("fast_agent_original_text")
+    return original if isinstance(original, str) else optional_string(get_text(block))
+
+
+def _journal_draft(pinned: Pinned, turn: str) -> str:
+    text = _rewind_text(pinned.prompt(turn))
+    if text and text != "<no text>":
+        return text
+    raise ValueError("Selected turn has no text content to rewind.")
+
+
+def _journal_manager(ctx: CommandContext) -> SessionManager | None:
+    if not ctx.sessions_enabled:
+        return None
+    manager = ctx.resolve_session_manager()
+    return manager if manager.format_version == 9 else None
+
+
+def _owned_session(ctx: CommandContext, manager: SessionManager) -> Session | None:
+    # An ACP attachment may share a manager with another foreground session.
+    if ctx.acp_session_id is not None:
+        return manager.get_owned_session(ctx.acp_session_id)
+    return manager.current_session
+
+
+async def handle_journal_history(
+    ctx: CommandContext,
+    *,
+    agent_name: str,
+    action: Literal["overview", "list", "show", "switch", "rewind"],
+    branch: str | None = None,
+    turn_index: int | None = None,
+) -> CommandOutcome:
+    """Use one immutable projection for display, confirmation and checkout."""
+    from pydantic import ValidationError
+
+    from fast_agent.session.journal.catalog import Pinned
+    from fast_agent.session.journal.commands import format_preview
+    from fast_agent.session.journal.conversation import preview
+    from fast_agent.session.journal.storage import Paused, Stopped
+    from fast_agent.session.locking import SessionClosedError
+
+    outcome = CommandOutcome()
+    manager = _journal_manager(ctx)
+    if manager is None:
+        outcome.add_message("History branches require a v9 session.", channel="warning")
+        return outcome
+    session = _owned_session(ctx, manager)
+    if session is None or session.journal is None:
+        outcome.add_message("No active journal session.", channel="error")
+        return outcome
+    snapshot = session.journal.snapshot
+    view = snapshot.view
+    if agent_name not in view.agents:
+        outcome.add_message("No saved history for this agent yet.", channel="warning")
+        return outcome
+
+    pinned = Pinned(snapshot, agent_name)
+    draft = None
+    try:
+        if action == "overview":
+            prompts = await asyncio.to_thread(pinned.prompts)
+            agent_label = sanitize_display_text(agent_name, preserve_newlines=False)
+            lines = [
+                f"{agent_label} · {pinned.cursor.branch} · typed turns for /history rewind <n>"
+            ]
+            for n, prompt in enumerate(prompts, 1):
+                text = sanitize_display_text(prompt, preserve_newlines=False)
+                lines.append(f"{n}. {text[:100]}{'…' if len(text) > 100 else ''}")
+            if not prompts:
+                lines.append("No restorable turns.")
+            lines.append("/history show for visible context · /history branches for saved branches")
+            outcome.add_message("\n".join(lines), verbatim=True, language="text")
+            return outcome
+        if action == "list":
+            branches = await asyncio.to_thread(pinned.branches)
+            outcome.add_message("\n".join(map(format_preview, branches)), verbatim=True)
+            return outcome
+        if action == "rewind":
+            turns = pinned.history.turns()
+            if turn_index is None or not 1 <= turn_index <= len(turns):
+                raise ValueError("Turn outside restorable history. See /history for typed turns.")
+            turn = turns[turn_index - 1]
+            move = view.rewind(agent_name, turn)
+            draft = await asyncio.to_thread(_journal_draft, pinned, turn)
+            label = f"Rewind before turn {turn_index}"
+            root = pinned.history.revisions[move.base].root
+            details = (
+                f"Keep {pinned.cursor.branch} and create {move.branch} · "
+                f"{turn_index - 1} typed turns · {len(root.values)} keys."
+            )
+        else:
+            assert branch is not None
+            target = preview(view, agent_name, branch)
+            details = format_preview(target)
+            if action == "show" or target.selected:
+                outcome.add_message(details)
+                return outcome
+            move = target.selection
+            label = f"Switch to {branch}"
+
+        agent = ctx.agent_provider._agent(agent_name)
+        if isinstance(ctx.io, _HistoryNavigationIO) and not await ctx.io.confirm_history_move(
+            label, details
+        ):
+            outcome.add_message("History selection unchanged.", channel="info")
+            return outcome
+        if (
+            _owned_session(ctx, manager) is not session
+            or ctx.agent_provider._agent(agent_name) is not agent
+        ):
+            raise ValueError("Session or agent changed. Refresh /history and try again.")
+        await session.navigate(agent, move)
+    except (ValidationError, OSError, Paused, Stopped, SessionClosedError):
+        outcome.add_message("Journal unavailable. Reopen the session.", channel="error")
+        return outcome
+    except ValueError as exc:
+        outcome.add_message(f"History: {sanitize_display_text(str(exc))}", channel="error")
+        return outcome
+
+    outcome.requires_refresh = True
+    outcome.buffer_prefill = draft
+    outcome.add_message(f"Selected {move.branch}. No input sent.", channel="info")
+    return outcome
+
+
 async def handle_show_history(
     ctx: CommandContext,
     *,
     agent_name: str,
     target_agent: str | None = None,
+    typed_turns: bool = False,
 ) -> CommandOutcome:
     outcome = CommandOutcome()
     target = _history_target(agent_name, target_agent)
+    if typed_turns and _journal_manager(ctx) is not None:
+        return await handle_journal_history(ctx, agent_name=target, action="overview")
     agent_obj = _history_editable_agent(ctx, target)
     history = agent_obj.message_history
     usage = agent_obj.usage_accumulator
@@ -254,18 +399,7 @@ def _history_rewind_target(
         return None
 
     selected_turn = selected.turn
-    content = selected_turn.prompt.content
-    user_text = None
-    if content:
-        from fast_agent.mcp.helpers.content_helpers import get_text
-
-        first_block = content[0]
-        original_text = (first_block.meta or {}).get("fast_agent_original_text")
-        user_text = (
-            original_text
-            if isinstance(original_text, str)
-            else optional_string(get_text(first_block))
-        )
+    user_text = _rewind_text(selected_turn.prompt)
     if not user_text or user_text == "<no text>":
         outcome.add_message(
             "Selected turn has no text content to rewind.",
@@ -328,6 +462,10 @@ async def handle_history_rewind(
         return outcome
     assert turn_index is not None
 
+    if _journal_manager(ctx) is not None:
+        return await handle_journal_history(
+            ctx, agent_name=agent_name, action="rewind", turn_index=turn_index
+        )
     agent_obj = _history_editable_agent(ctx, agent_name)
     history = agent_obj.message_history
     rewind_target = _history_rewind_target(
@@ -410,6 +548,54 @@ async def handle_history_review(
     return outcome
 
 
+async def _journal_replace(
+    ctx: CommandContext,
+    outcome: CommandOutcome,
+    target: str,
+    messages: list[PromptMessageExtended],
+    *,
+    fresh: bool = False,
+) -> bool | None:
+    """None means there is no live journal; otherwise the outcome is authoritative."""
+    manager = _journal_manager(ctx)
+    if manager is None:
+        return None
+    session = _owned_session(ctx, manager)
+    if session is None or session.journal is None:
+        return None
+
+    from fast_agent.session.journal.managed import Replacement, navigate
+    from fast_agent.session.journal.projection import Conflict
+    from fast_agent.session.journal.runtime import fence
+
+    agent = ctx.agent_provider._agent(target)
+    try:
+        if target not in session.journal.view.agents:
+            if not await session.save_history(agent, checkpoint=True):
+                raise ValueError("could not save initial context")
+        cursor = session.journal.view.cursor(target)
+        await fence(navigate(session, agent, Replacement(cursor, messages, fresh)))
+    except (OSError, RuntimeError, ValueError) as exc:
+        reason = (
+            sanitize_display_text(str(exc)) if isinstance(exc, Conflict) else type(exc).__name__
+        )
+        outcome.add_message(
+            f"Cannot change saved history: {reason}",
+            channel="error",
+            agent_name=target,
+        )
+        return False
+    outcome.requires_refresh = True
+    if fresh:
+        branch = session.journal.view.cursor(target).branch
+        outcome.add_message(
+            f"Selected {branch} with an empty sandbox. Previous history remains on {cursor.branch}.",
+            channel="info",
+            agent_name=target,
+        )
+    return True
+
+
 async def handle_history_fix(
     ctx: CommandContext,
     *,
@@ -418,6 +604,31 @@ async def handle_history_fix(
 ) -> CommandOutcome:
     outcome = CommandOutcome()
     target = _history_target(agent_name, target_agent)
+
+    if manager := _journal_manager(ctx):
+        from fast_agent.session.journal.repair import recover_live
+        from fast_agent.session.journal.runtime import fence
+
+        session = _owned_session(ctx, manager)
+        if session is not None and session.journal is not None:
+            saved = session.journal.view.agents.get(target)
+            if saved and (saved.head().in_progress or saved.head().root.registry == "unavailable"):
+                try:
+                    await fence(recover_live(session, ctx.agent_provider._agent(target)))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    outcome.add_message(
+                        f"Could not repair session: {type(exc).__name__}. Check storage and helper key access.",
+                        channel="error",
+                        agent_name=target,
+                    )
+                else:
+                    outcome.requires_refresh = True
+                    outcome.add_message(
+                        "Recovered the last durable turn. No calls were retried; check external effects.",
+                        channel="info",
+                        agent_name=target,
+                    )
+                return outcome
 
     agent_obj = _history_editable_agent(ctx, target)
     history = list(agent_obj.message_history)
@@ -432,7 +643,11 @@ async def handle_history_fix(
         and last_msg.stop_reason == LlmStopReason.TOOL_USE
     ):
         trimmed = history[:-1]
-        agent_obj.load_message_history(trimmed)
+        result = await _journal_replace(ctx, outcome, target, trimmed)
+        if result is False:
+            return outcome
+        if result is None:
+            agent_obj.load_message_history(trimmed)
         outcome.add_message(
             f"Removed pending tool call from '{target}'.",
             channel="info",
@@ -491,7 +706,11 @@ async def handle_history_webclear(
         )
         return outcome
 
-    agent_obj.load_message_history(cleaned_history)
+    result = await _journal_replace(ctx, outcome, target, cleaned_history)
+    if result is False:
+        return outcome
+    if result is None:
+        agent_obj.load_message_history(cleaned_history)
 
     outcome.add_message(
         (
@@ -514,7 +733,13 @@ async def handle_history_clear_last(
     target = _history_target(agent_name, target_agent)
 
     agent_obj = _history_editable_agent(ctx, target)
-    removed_message = agent_obj.pop_last_message()
+    history = list(agent_obj.message_history)
+    removed_message = None
+    if history:
+        result = await _journal_replace(ctx, outcome, target, history[:-1])
+        if result is False:
+            return outcome
+        removed_message = history[-1] if result else agent_obj.pop_last_message()
 
     if removed_message:
         role_display = str(removed_message.role).capitalize()
@@ -545,7 +770,11 @@ async def handle_history_clear_all(
     agent_obj = ctx.agent_provider._agent(target)
     if isinstance(agent_obj, HistoryEditableAgent):
         try:
-            agent_obj.clear()
+            result = await _journal_replace(ctx, outcome, target, [], fresh=True)
+            if result is False:
+                return outcome
+            if result is None:
+                agent_obj.clear()
             outcome.add_message(
                 f"History cleared for agent '{target}'.",
                 channel="info",
@@ -630,7 +859,11 @@ async def handle_history_load(
     if messages is None:
         return outcome
 
-    replace_agent_history(agent_obj, messages)
+    result = await _journal_replace(ctx, outcome, agent_name, list(messages), fresh=True)
+    if result is False:
+        return outcome
+    if result is None:
+        replace_agent_history(agent_obj, messages)
     outcome.add_message(
         f"Loaded {format_count(len(messages), 'message')} from {filename}",
         channel="info",

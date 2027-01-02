@@ -479,7 +479,7 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
         {
             "name": "history",
             "summary": "Inspect, save, load, or edit chat history",
-            "usage": "/history [turn|list|show|detail <turn>|review [turn]|save|load|clear|rewind|fix|webclear] [args]",
+            "usage": "/history [turn|list|show|detail <turn>|review [turn]|save|load|clear|rewind <turn>|branches|branch show <id>|branch switch <id>|fix|webclear] [args]",
             "actions": [
                 {"name": name, "summary": summary}
                 for name, summary in HISTORY_COMMAND_COMPLETION_DESCRIPTIONS.items()

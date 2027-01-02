@@ -111,6 +111,15 @@ def _fixed_stop_reason_segment(stop_reason: LlmStopReason) -> Text | None:
     return None
 
 
+class QuietDisplay(ConsoleDisplay):
+    # Route provider retries here too. A lease may be used from several ACP
+    # request tasks, so a display suppression ContextVar around yield won't do.
+    manages_terminal_viewport = True
+
+    def show_status_message(self, content: Text) -> None:
+        pass
+
+
 class LlmAgent(LlmDecorator):
     """
     An LLM agent that adds interaction behaviors to the base LlmDecorator.

@@ -1,7 +1,7 @@
 """Session trace export service."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +14,7 @@ from fast_agent.history.atif_reconstruction import reconstruct_history
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages, messages_from_dict
 from fast_agent.privacy.sanitizer import TraceSanitizer
+from fast_agent.session.format import in_journal_store, is_journal
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.snapshot import SessionSnapshot, load_session_snapshot
 from fast_agent.session.trace_export_atif import AtifTraceWriter
@@ -55,6 +56,29 @@ class _ResolvedExportAgent:
 class _LoadedExportHistory:
     messages: list[PromptMessageExtended]
     timestamps: tuple[datetime | None, ...]
+
+
+def _select_agent_name(
+    session_id: str, exportable: Collection[str], requested_agent: str | None
+) -> str:
+    if requested_agent is not None:
+        if requested_agent not in exportable:
+            raise SessionExportAgentNotFoundError(
+                f"Agent '{requested_agent}' has no exportable history in session '{session_id}'."
+            )
+        return requested_agent
+
+    if not exportable:
+        raise SessionExportNoAgentsError(
+            f"Session '{session_id}' has no exportable agent histories."
+        )
+    if len(exportable) > 1:
+        available = ", ".join(sorted(exportable))
+        raise SessionExportAmbiguousAgentError(
+            f"Session '{session_id}' has multiple exportable agents: {available}. "
+            "Please specify --agent."
+        )
+    return next(iter(exportable))
 
 
 def _is_json_history_path(path: Path) -> bool:
@@ -107,6 +131,8 @@ class SessionTraceExporter:
     def export(self, request: ExportRequest) -> ExportResult:
         resolved = self._resolve_request(request)
         output_path = self._resolve_output_path(request, resolved)
+        if in_journal_store(output_path):
+            raise SessionExportWriteError("Export destination must be outside the journal store.")
         self._emit_progress(_export_summary_message(resolved, export_format=request.format))
         writer = self._writer_for_format(request.format, privacy_filter=request.privacy_filter)
         try:
@@ -148,6 +174,10 @@ class SessionTraceExporter:
             target=request.target,
             current_session_id=request.current_session_id,
         )
+        if is_journal(session_dir):
+            return self._resolve_journal(session_dir, request.agent_name)
+        if in_journal_store(session_dir):
+            raise InvalidSessionExportTargetError("Expected a journal session directory.")
         snapshot = self._load_snapshot(session_dir)
         agent = self._resolve_agent(
             snapshot=snapshot,
@@ -177,6 +207,28 @@ class SessionTraceExporter:
             history=loaded_history.messages,
             message_timestamps=loaded_history.timestamps,
         )
+
+    def _resolve_journal(
+        self, session_dir: Path, requested_agent: str | None
+    ) -> ResolvedSessionExport:
+        from fast_agent.session.journal import application, retention
+        from fast_agent.session.journal.catalog import Pinned
+        from fast_agent.session.journal.export import resolve_saved
+
+        try:
+            with retention.reading(session_dir):
+                snapshot = application.read_snapshot(
+                    session_dir, workspace=self._session_manager.workspace_dir
+                )
+                # The projection, not metadata for configured siblings, owns history.
+                name = _select_agent_name(
+                    snapshot.manifest.session_id, snapshot.view.agents, requested_agent
+                )
+                return resolve_saved(Pinned(snapshot, name))
+        except (AgentConfigError, OSError, ValueError) as exc:
+            raise SessionExportReadError(
+                f"Failed to load session journal from {session_dir}: {exc}"
+            ) from exc
 
     def _resolve_session_dir(
         self,
@@ -217,7 +269,14 @@ class SessionTraceExporter:
         return session_dir
 
     def _resolve_session_path_target(self, target_path: Path) -> Path:
-        path = target_path.resolve()
+        # Let the journal reader open each component without following links.
+        # Resolving session.json first could redirect a journal to a v8 tree.
+        path = target_path.absolute()
+        if is_journal(path):
+            return path
+        if path.name == "session.json" and is_journal(path.parent):
+            return path.parent
+        path = path.resolve()
         if path.is_file():
             if path.name != "session.json":
                 raise InvalidSessionExportTargetError(
@@ -268,26 +327,7 @@ class SessionTraceExporter:
             if history_path.exists():
                 exportable[agent_name] = history_path
 
-        if requested_agent is not None:
-            history_path = exportable.get(requested_agent)
-            if history_path is None:
-                raise SessionExportAgentNotFoundError(
-                    f"Agent '{requested_agent}' has no exportable history in session '{snapshot.session_id}'."
-                )
-            return _ResolvedExportAgent(name=requested_agent, history_path=history_path)
-
-        if not exportable:
-            raise SessionExportNoAgentsError(
-                f"Session '{snapshot.session_id}' has no exportable agent histories."
-            )
-        if len(exportable) > 1:
-            available = ", ".join(sorted(exportable))
-            raise SessionExportAmbiguousAgentError(
-                f"Session '{snapshot.session_id}' has multiple exportable agents: {available}. "
-                "Please specify --agent."
-            )
-
-        agent_name = next(iter(exportable))
+        agent_name = _select_agent_name(snapshot.session_id, exportable, requested_agent)
         return _ResolvedExportAgent(name=agent_name, history_path=exportable[agent_name])
 
     def _resolve_output_path(

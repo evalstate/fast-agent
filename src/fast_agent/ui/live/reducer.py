@@ -4241,7 +4241,10 @@ class ActivityReducer:
             for entry in turn.receipt.delegated
         )
         workers = session_worker_totals(children, getattr(subagent_usage, "turns", ()), receipts)
-        price, tokens = session_totals(main, workers)
+        session = getattr(session_manager, "current_session", None)
+        journal = getattr(session, "journal", None)
+        missing = journal.view.missing_usage_count(agent_name) if journal is not None else 0
+        price, tokens = session_totals(main, workers, missing_receipts=missing)
         world = self.store.world
         world.total_input_tokens = tokens.input_tokens
         world.total_cached_tokens = tokens.cached_input_tokens
@@ -4333,6 +4336,12 @@ class ActivityReducer:
         world.agent_name = current_agent_name
         if session_id is not None:
             world.session_id = session_id
+        elif session_manager is not None:
+            world.session_id = getattr(session_manager.current_session, "session_id", None)
+        if session_manager is not None:
+            world.session_format = getattr(session_manager, "format_version", 9)
+        elif session_id is not None:
+            world.session_format = 9
         if session_title is not None:
             world.session_title = session_title
 

@@ -360,8 +360,13 @@ async def test_single_compaction_step_spans_the_inference_without_early_progress
 async def test_compaction_charges_child_even_if_archive_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit: bool
 ) -> None:
+    from fast_agent.context import Context
+    from fast_agent.session import SessionManager
+
     output = tmp_path / "summary.atif.jsonl"
     agent = _FakeAgent(_turn("one", "1") + _turn("two", "2") + _turn("three", "3"))
+    # This fault targets the legacy file archive, not a journal publication.
+    agent.context = Context(session_manager=SessionManager(cwd=tmp_path, session_format=8))
 
     class Summarizer(PassthroughLLM):
         async def _apply_prompt_provider_specific(self, *args: Any, **kwargs: Any):

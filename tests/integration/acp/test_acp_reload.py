@@ -99,7 +99,7 @@ def card_path(tmp_path: Path) -> Path:
 
 @asynccontextmanager
 async def _serve_cards(
-    tmp_path: Path, card_path: Path, *, reload: bool = True
+    tmp_path: Path, card_path: Path, *, reload: bool = True, legacy: bool = False
 ) -> AsyncGenerator[tuple[ClientSideConnection, TestClient]]:
     client = TestClient()
     cmd = [
@@ -124,7 +124,11 @@ async def _serve_cards(
     if reload:
         cmd.append("--reload")
 
-    async with spawn_agent_process(lambda _: client, *cmd, cwd=tmp_path) as (connection, _process):
+    env = {"FAST_AGENT_SESSION_FORMAT": "8"} if legacy else None
+    async with spawn_agent_process(lambda _: client, *cmd, cwd=tmp_path, env=env) as (
+        connection,
+        _process,
+    ):
         await connection.initialize(
             protocol_version=1,
             client_capabilities=ClientCapabilities(
@@ -142,7 +146,7 @@ async def _serve_cards(
 async def test_acp_reload_agent_cards(
     tmp_path: Path, card_path: Path, corrupt_history: bool
 ) -> None:
-    async with _serve_cards(tmp_path, card_path) as (connection, client):
+    async with _serve_cards(tmp_path, card_path, legacy=True) as (connection, client):
         session_id = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
         await _expect_response(
             connection, client, session_id, "/reload", "No AgentCard changes detected."
@@ -221,7 +225,7 @@ async def test_acp_agent_tool_changes_retry_after_failed_replacement(
     (card_path.parent / "tool.yaml").write_text(
         "name: helper\ninstruction: Help the parent agent.\n", encoding="utf-8"
     )
-    async with _serve_cards(tmp_path, card_path, reload=False) as (connection, client):
+    async with _serve_cards(tmp_path, card_path, reload=False, legacy=True) as (connection, client):
         session_id = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
         await connection.prompt(
             session_id=session_id, prompt=[TextContentBlock(text="Save a checkpoint")]

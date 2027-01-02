@@ -172,6 +172,39 @@ def test_shortcuts_card_shows_herdr_address_only_when_present() -> None:
         assert "herdr: t42" in footer
 
 
+def test_shortcuts_card_tracks_the_active_session_with_or_without_herdr(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from fast_agent.session import SessionManager
+    from fast_agent.ui.live.controller import LiveSessionController
+    from fast_agent.ui.live.reducer import ActivityReducer
+
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
+    store = SessionActivityStore()
+    controller = LiveSessionController(
+        store=store,
+        reducer=ActivityReducer(store),
+        prompt_provider=SimpleNamespace(_agent=lambda name: None),
+        session_manager=manager,
+    )
+
+    def card() -> str:
+        controller.sync_world()
+        rows = render_shortcuts_card(store.world, cols=80, max_rows=12)
+        return "\n".join(row.plain for row in rows)
+
+    try:
+        session = manager.create_session_with_id("fb12ac5f000000000000000000000000")
+        assert "session: jfb12ac" in card()
+        assert store.world.session_id == session.session_id
+        store.world.herdr_terminal_id = "t42"
+        assert "herdr: t42 · session: jfb12ac" in card()
+        manager.release_session(session)
+        assert "session:" not in card()
+    finally:
+        manager.close()
+
+
 def test_shortcuts_card_grouped_by_intent_and_macos_hints() -> None:
     """Shortcuts card renders a framed multi-column layout without truncating sections."""
     store = _make_store_with_cards()

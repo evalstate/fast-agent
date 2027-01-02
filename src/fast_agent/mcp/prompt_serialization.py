@@ -106,6 +106,14 @@ def to_json(messages: list[PromptMessageExtended], *, indent: int | None = 2) ->
     return to_json_bytes(messages, indent=indent).decode()
 
 
+def unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A replayable prompt must not silently select the last of two tool arguments."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return result
+
+
 def from_json(json_str: str) -> list[PromptMessageExtended]:
     """
     Parse a JSON string into PromptMessageExtended objects.

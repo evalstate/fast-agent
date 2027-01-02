@@ -23,6 +23,7 @@ from fast_agent.core.agent_app import AgentApp
 from fast_agent.core.agent_instance_factory import CallableAgentInstanceFactory
 from fast_agent.core.exceptions import PromptExitError
 from fast_agent.core.fastagent import AgentInstance, RunRuntime, RunSettings
+from fast_agent.session.format import session_root, session_version
 from fast_agent.tools.execution_environment import (
     ShellExecution,
     ShellExecutionOptions,
@@ -280,7 +281,7 @@ async def test_file_harness_persistence_removes_empty_session_on_startup_error(
     with pytest.raises(ValueError, match="Agent 'missing' not found"):
         await persistence.create_or_load("customer-123", instance, "missing")
 
-    assert not (tmp_path / "sessions" / "customer-123").exists()
+    assert not (session_root(tmp_path, session_version()) / "customer-123").exists()
 
 
 @pytest.mark.asyncio
@@ -416,7 +417,7 @@ async def test_harness_delete_keeps_persisted_session_owned_until_disposal_finis
     allow_disposal.set()
     await deleting
 
-    assert not (tmp_path / "sessions" / session.id).exists()
+    assert not persisted.directory.exists()
     contender.close()
 
 
@@ -870,14 +871,14 @@ async def test_harness_session_validation_failure_removes_new_empty_session(
     with pytest.raises(RuntimeError, match="invalid provider state"):
         await sessions.create("new-session")
 
-    assert not (tmp_path / "sessions" / "new-session").exists()
+    assert not (session_root(tmp_path, session_version()) / "new-session").exists()
 
 
 @pytest.mark.asyncio
 async def test_harness_session_saves_to_current_managed_session_after_session_switch(
     tmp_path: "Path",
 ) -> None:
-    from fast_agent.session.session_manager import SessionManager
+    from fast_agent.session import SessionManager, summarize_session_histories
 
     factory = InstanceFactory()
     manager = SessionManager(home_override=tmp_path)
@@ -903,8 +904,9 @@ async def test_harness_session_saves_to_current_managed_session_after_session_sw
     next_session = manager.create_session_with_id("next")
     await session.send("hello")
 
-    assert not (initial_session.directory / "history_main-0.json").exists()
-    assert (next_session.directory / "history_main-0.json").exists()
+    assert summarize_session_histories(initial_session) == {}
+    assert "main-0" in summarize_session_histories(next_session)
+    await sessions.close_all()
 
 
 @pytest.mark.parametrize(
@@ -940,7 +942,7 @@ async def test_harness_close_empty_persisted_session(
     )
 
     await sessions.create("empty")
-    session_dir = tmp_path / "sessions" / "empty"
+    session_dir = manager.base_dir / "empty"
     assert (session_dir / "session.json").exists()
 
     await sessions.close_all()

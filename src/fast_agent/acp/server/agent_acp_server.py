@@ -79,6 +79,7 @@ from fast_agent.acp.server.session_runtime import ACPServerSessionRuntime, Sessi
 from fast_agent.acp.server.session_store import ACPServerSessionStore, SessionStoreHost
 from fast_agent.acp.server.slash_runtime import ACPServerSlashRuntime, SlashRuntimeHost
 from fast_agent.acp.server.unsupported_methods import UnsupportedACPMethods
+from fast_agent.acp.session_address import storage_id, uses_journal, wire_id
 from fast_agent.acp.terminal_auth import (
     ACP_LOGIN_OPTION,
     CODEX_TERMINAL_AUTH_ID,
@@ -96,6 +97,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.interfaces import AgentProtocol
 from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.paths import resolve_home_paths
+from fast_agent.session.format import session_root, session_version
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.types import RequestParams
 from fast_agent.ui.interactive_diagnostics import write_interactive_trace
@@ -217,6 +219,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             if bootstrap_instance.app.no_home_mode
             else ACPServerSessionStore(cast("SessionStoreHost", self))
         )
+        self._session_format = session_version() if self._session_store is not None else None
         self._slash_runtime = ACPServerSlashRuntime(cast("SlashRuntimeHost", self))
         self._prompt_flow = ACPPromptFlow(cast("PromptFlowHost", self))
 
@@ -539,7 +542,10 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             cwd=resolved_cwd,
             override=home_override,
         )
-        key = (str(expected_paths.sessions.resolve()), str(resolved_cwd))
+        if self._session_format is None:
+            raise RuntimeError("Session persistence is disabled")
+        root = session_root(expected_paths.root, self._session_format)
+        key = (str(root), str(resolved_cwd))
         manager = self._session_managers.get(key)
         if manager is None:
             manager = SessionManager(
@@ -547,6 +553,7 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                 home_override=home_override,
                 surface="acp",
                 retain_multiple=True,
+                session_format=self._session_format,
             )
             self._session_managers[key] = manager
         return manager
@@ -740,7 +747,14 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             if self._session_store is not None
             else None
         )
-        session_id = manager.generate_session_id() if manager is not None else str(uuid4())
+        # A journal address identifies a concrete instance, not a promise to
+        # create a session under that name on a future history save.
+        persisted = None
+        if manager is not None and uses_journal(manager):
+            persisted = manager.create_session()
+            session_id = wire_id(manager, persisted)
+        else:
+            session_id = manager.generate_session_id() if manager is not None else str(uuid4())
 
         logger.info(
             "ACP new session request",
@@ -750,15 +764,21 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             mcp_server_count=len(mcp_servers or []),
         )
 
-        initialization = await self._initialize_session_state(
-            session_id,
-            cwd=request_cwd,
-            mcp_servers=mcp_servers or [],
-            send_available_commands=not self._new_session_commands_after_response,
-        )
+        try:
+            initialization = await self._initialize_session_state(
+                session_id,
+                cwd=request_cwd,
+                mcp_servers=mcp_servers or [],
+                send_available_commands=not self._new_session_commands_after_response,
+            )
+        except BaseException:
+            if persisted is not None and not persisted.delete_if_empty():
+                persisted.abort()
+            raise
         session_state = initialization.session_state
         session_modes = initialization.session_modes
         if manager is not None:
+            session_state.persisted_session = persisted
             session_state.attach_session_manager(manager)
 
         logger.info(
@@ -1084,8 +1104,9 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
             if state.persisted_session is not None:
                 release_ids.append(state.persisted_session.session_id)
                 state.persisted_session = None
-            if session_id not in release_ids and state.session_manager.owns_session(session_id):
-                release_ids.append(session_id)
+            local_id = storage_id(session_id)
+            if local_id not in release_ids and state.session_manager.owns_session(local_id):
+                release_ids.append(local_id)
             for release_id in release_ids:
                 try:
                     await state.session_manager.wait_for_session_saves(release_id)
@@ -1094,8 +1115,18 @@ class AgentACPServer(UnsupportedACPMethods, ACPAgent):
                         f"Error draining saves for session {release_id}: {e}",
                         name="acp_session_cleanup_error",
                     )
-                if state.session_manager.owns_session(release_id):
-                    state.session_manager.release_session(release_id)
+                handle = state.session_manager.get_owned_session(release_id)
+                if handle is not None:
+                    if handle.journal is None:
+                        state.session_manager.release_session(handle)
+                    else:
+                        from fast_agent.session.journal.runtime import fence
+
+                        # A due checkpoint can take time to encode and sync.
+                        # Don't block other tabs or release a replacement by ID.
+                        await fence(
+                            asyncio.to_thread(state.session_manager.release_session, handle)
+                        )
 
     async def _rollback_session_initialization(self, session_id: str) -> None:
         """Dispose state published by a failed session initialization."""

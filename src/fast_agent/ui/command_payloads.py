@@ -312,6 +312,13 @@ class LoadPromptCommand(CommandBase):
 
 
 @dataclass(frozen=True, slots=True)
+class HistoryBranchCommand(CommandBase):
+    action: Literal["list", "show", "switch"]
+    branch: str | None = None
+    kind: Literal["history_branch"] = "history_branch"
+
+
+@dataclass(frozen=True, slots=True)
 class HistoryRewindCommand(CommandBase):
     turn_index: int | None
     error: str | None
@@ -567,6 +574,7 @@ CommandPayload = (
     | SaveHistoryCommand
     | LoadHistoryCommand
     | LoadPromptCommand
+    | HistoryBranchCommand
     | HistoryRewindCommand
     | HistoryReviewCommand
     | HistoryFixCommand

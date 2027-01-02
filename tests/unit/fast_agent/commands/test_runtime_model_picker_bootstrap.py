@@ -11,6 +11,7 @@ Testing notes:
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -32,18 +33,20 @@ from fast_agent.cli.runtime.agent_setup import (
     _should_prompt_for_model_picker,
     run_agent_request,
 )
+from fast_agent.cli.runtime.harness_startup import initial_harness_session_id
 from fast_agent.cli.runtime.output_paths import split_requested_models
 from fast_agent.cli.runtime.run_request import AgentRunRequest
 from fast_agent.config import Settings
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.llm.provider_types import Provider
-from fast_agent.session import SessionCheckpointBusyError
+from fast_agent.session import SessionCheckpointBusyError, SessionManager
 from fast_agent.ui.live.model_picker_sheet import ModelPickerOutcome
 from fast_agent.ui.model_picker_common import ProviderActivation
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fast_agent.session.snapshot import SessionSnapshot
     from fast_agent.ui.model_picker_state import StartupSession
 
 
@@ -124,24 +127,23 @@ def _read_saved_last_used(config_path: Path) -> str | None:
     return saved["model_references"]["system"]["last_used"]
 
 
-def _seed_session_model(home: Path, session_id: str, model_spec: str) -> None:
-    from fast_agent.session.session_manager import SessionManager
-    from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot
-
-    manager = SessionManager(home_override=home)
-    session = manager.create_session_with_id(session_id)
-    history_file = "history_agent.json"
-    (session.directory / history_file).write_text("[]", encoding="utf-8")
+async def _seed_session_model(home: Path, session_id: str, model_spec: str) -> None:
+    from fast_agent.agents.tool_agent import ToolAgent
+    from fast_agent.mcp.prompt import Prompt
 
     def _patch(snapshot: SessionSnapshot) -> None:
-        snapshot.continuation.active_agent = "agent"
-        snapshot.continuation.agents["agent"] = SessionAgentSnapshot(
-            history_file=history_file,
-            model_spec=model_spec,
-        )
+        snapshot.continuation.agents["agent"].model_spec = model_spec
 
-    session.patch_snapshot(_patch)
-    manager.close()
+    manager = SessionManager(home_override=home)
+    agent = ToolAgent(AgentConfig("agent"))
+    try:
+        session = manager.create_session_with_id(session_id)
+        agent.load_message_history([Prompt.user("saved context")])
+        await session.save_history(agent, checkpoint=True)
+        session.patch_snapshot(_patch)
+    finally:
+        manager.close()
+        await agent.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -190,10 +192,103 @@ async def test_startup_model_selection_uses_resumed_session_model(
 
     monkeypatch.setattr("fast_agent.cli.runtime.agent_setup._select_model_from_picker", _fail)
     request = _make_request(resume=resume, home=tmp_path)
-    _seed_session_model(tmp_path, session_id, model_spec)
+    await _seed_session_model(tmp_path, session_id, model_spec)
 
     assert await _select_startup_model_if_needed(request) == "session resumption"
     assert request.model == model_spec
+
+
+@pytest.mark.skipif(os.name != "posix", reason="local journal")
+@pytest.mark.asyncio
+async def test_resume_does_not_probe_busy_or_ambiguous_legacy_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FAST_AGENT_SESSION_FORMAT", raising=False)
+    first, second = "2701011000-abc123", "2701011010-abc123"
+    legacy = SessionManager(home_override=tmp_path, session_format=8)
+    try:
+        legacy.create_session_with_id(first)
+        with pytest.raises(AgentConfigError, match="session migrate"):
+            await _select_startup_model_if_needed(_make_request(home=tmp_path, resume="abc123"))
+        legacy.create_session_with_id(second)
+    finally:
+        legacy.close()
+    with pytest.raises(AgentConfigError, match="session migrate"):
+        await _select_startup_model_if_needed(_make_request(home=tmp_path, resume="abc123"))
+    reserved = tmp_path / "sessions-v9" / first
+    reserved.mkdir()
+    before = reserved.stat()
+    with pytest.raises(AgentConfigError, match="Session not found"):
+        await _select_startup_model_if_needed(_make_request(home=tmp_path, resume=first))
+    assert reserved.stat().st_ino == before.st_ino
+    assert not list(reserved.parent.glob("*/session.json"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
+@pytest.mark.asyncio
+async def test_journal_resume_binds_latest_before_model_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    request = _make_request(resume="latest", home=tmp_path)
+    with pytest.raises(AgentConfigError, match="Session not found"):
+        await _select_startup_model_if_needed(request)
+    with pytest.raises(SystemExit):
+        initial_harness_session_id(request)
+
+    await _seed_session_model(tmp_path, "original", "first-model")
+    await _select_startup_model_if_needed(request)
+    assert request.model == "first-model"
+    await _seed_session_model(tmp_path, "newer", "another-model")
+    assert initial_harness_session_id(_make_request(resume="latest", home=tmp_path)) == "newer"
+    assert initial_harness_session_id(request) == "original"
+
+    manager = SessionManager(home_override=tmp_path)
+    try:
+        assert manager.delete_session("original")
+        await _seed_session_model(tmp_path, "original", "replacement-model")
+        with pytest.raises(SystemExit):
+            initial_harness_session_id(request)
+    finally:
+        manager.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replacement", "alias", "foreign-replacement"])
+async def test_journal_resume_verifies_supplied_pin_before_binding_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    await _seed_session_model(tmp_path, "original", "first-model")
+    manager = SessionManager(home_override=tmp_path)
+    try:
+        original = manager.read_session("original")
+        assert original is not None and original.instance is not None
+        target = "1" if change == "alias" else "original"
+        if change == "alias":
+            assert manager.resolve_session_name(target) == "original"
+        else:
+            assert manager.delete_session("original")
+            with monkeypatch.context() as patch:
+                if change == "foreign-replacement":
+                    other = tmp_path / "other"
+                    other.mkdir()
+                    patch.chdir(other)
+                await _seed_session_model(tmp_path, "original", "replacement-model")
+        request = _make_request(resume=target, home=tmp_path)
+        request.resume_instance = original.instance
+        with pytest.raises(AgentConfigError, match="Cannot resume session"):
+            await _select_startup_model_if_needed(request)
+        with pytest.raises(SystemExit):
+            initial_harness_session_id(request)
+        assert request.model is None
+        assert request.resume_instance == original.instance
+    finally:
+        manager.close()
 
 
 @pytest.mark.asyncio
@@ -498,7 +593,7 @@ async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_u
 ) -> None:
     config = tmp_path / "fast-agent.yaml"
     config.write_text("model_references:\n  system:\n    last_used: playback\n", encoding="utf-8")
-    _seed_session_model(tmp_path, "session-first", "passthrough")
+    await _seed_session_model(tmp_path, "session-first", "passthrough")
     request = _make_request(
         home=tmp_path, config_path=str(config), force_model_picker=True, live=True
     )
@@ -508,7 +603,7 @@ async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_u
     async def choose_resume(**kwargs: Any) -> StartupSession:
         session = kwargs["load_session"]()
         assert session.session_id == "session-first"
-        _seed_session_model(tmp_path, "session-newer", "other-model")
+        await _seed_session_model(tmp_path, "session-newer", "other-model")
         return session
 
     monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose_resume)
@@ -519,17 +614,83 @@ async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_u
     assert _read_saved_last_used(config) == "playback"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
 @pytest.mark.asyncio
+@pytest.mark.parametrize("all_sessions", [False, True], ids=["recent", "all-sessions"])
+async def test_startup_picker_rejects_replacement_of_displayed_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, all_sessions: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    _set_tty(monkeypatch, is_tty=True)
+    await _seed_session_model(tmp_path, "displayed", "first-model")
+    request = _make_request(home=tmp_path, force_model_picker=True)
+
+    async def choose_resume(**kwargs: Any) -> StartupSession:
+        displayed = kwargs["load_sessions"]()[0] if all_sessions else kwargs["load_session"]()
+        assert displayed.session_id == "displayed"
+        manager = SessionManager(home_override=tmp_path)
+        try:
+            assert manager.delete_session(displayed.session_id)
+        finally:
+            manager.close()
+        await _seed_session_model(tmp_path, displayed.session_id, "replacement-model")
+        return displayed
+
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose_resume)
+    with pytest.raises(AgentConfigError, match="removed or replaced"):
+        await _select_startup_model_if_needed(request)
+    assert request.model is None
+
+
+@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("from_menu", [False, True])
+async def test_import_without_a_model_keeps_the_target_while_picking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, from_menu: bool
+) -> None:
+    from fast_agent.session.journal.migrate import import_session
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config_module, "_settings", None)
+    monkeypatch.delenv("FAST_AGENT_MODEL", raising=False)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
+    await _seed_session_model(tmp_path, "old", "passthrough")
+    # Like journals created before saved routes, cross-home imports have no model.
+    home = tmp_path / "new"
+    sid = await import_session(home, "old", workspace=tmp_path, source_home=tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    _set_tty(monkeypatch, is_tty=True)
+    request = _make_request(
+        home=home, resume=None if from_menu else f"j{sid[:8]}", force_model_picker=from_menu
+    )
+
+    async def choose(**kwargs: Any) -> ModelPickerOutcome | StartupSession:
+        if request.resume is None:
+            return kwargs["load_session"]()
+        assert request.resume == sid and request.resume_instance
+        assert kwargs["load_session"] is None and kwargs["load_sessions"] is None
+        return _picker_result(selected_model="passthrough")
+
+    monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose)
+    assert await _select_startup_model_if_needed(request) == "model picker"
+    assert request.model == "passthrough"
+    assert initial_harness_session_id(request) == sid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_home", [True, False])
 async def test_startup_picker_omits_resume_without_sessions(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, no_home: bool
 ) -> None:
     async def choose_model(**kwargs: Any) -> ModelPickerOutcome:
         assert kwargs["load_session"] is None
         return _picker_result()
 
     monkeypatch.setattr("fast_agent.ui.model_picker.run_startup_model_picker", choose_model)
-    request = _make_request(no_home=True, live=True)
-    assert await _select_model_from_picker(request, config_payload={}) == "haikutiny"
+    request = _make_request(no_home=no_home, live=True)
+    payload = {} if no_home else {"session_history": False}
+    assert await _select_model_from_picker(request, config_payload=payload) == "haikutiny"
 
 
 @pytest.mark.asyncio

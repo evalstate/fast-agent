@@ -115,6 +115,16 @@ def _assistant_msg_with_usage(
     )
 
 
+def _legacy_manager(tmp_path: Path) -> SessionManager:
+    """These fixtures write v8 history files and plain session.json snapshots directly."""
+    return SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+        session_format=8,
+    )
+
+
 def _write_hc_child_state(
     child: Session,
     attempts: list[TurnUsage],
@@ -195,11 +205,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
 
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
+    manager = _legacy_manager(tmp_path)
     parent = manager.create_session()
     init_snap = parent.load_snapshot_unlocked()
     (parent.directory / "session.json").write_text(
@@ -390,11 +396,7 @@ async def test_end_to_end_live_turn_r2_receipt_conservation_watermark_and_usage_
         tool_calls=0,
         current_context_tokens=140_000,
     )
-    fresh_manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
+    fresh_manager = _legacy_manager(tmp_path)
     monkeypatch.setattr(fresh_manager, "is_session_owned", lambda _sid: False)
     resumed_parent = fresh_manager.load_session(parent.session_id)
     assert resumed_parent is not None
@@ -453,9 +455,7 @@ async def test_session_accounting_after_clear_and_scope_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
-    manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
-    )
+    manager = _legacy_manager(tmp_path)
     parent = manager.create_session()
     child = manager.create_child_session(
         parent,
@@ -540,11 +540,7 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
     monkeypatch.setenv("HOME", str(tmp_path))
 
     # 1. Persist a completed 1-turn session history + session.json context_state
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
+    manager = _legacy_manager(tmp_path)
     sess = manager.create_session()
     att = _make_turn_usage(
         provider=provider_enum,
@@ -590,11 +586,7 @@ def test_end_to_end_resume_rehydrates_conduit_braille_gauge_and_warmth_rules(
     manager.close()
 
     # 2. Simulate `--resume` into a fresh agent + UsageAccumulator + ActivityReducer BEFORE Turn 1
-    resumed_manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
+    resumed_manager = _legacy_manager(tmp_path)
     resumed_sess = resumed_manager.load_session(sess.session_id)
     assert resumed_sess is not None
 
@@ -672,11 +664,7 @@ def test_live_receipt_keeps_prior_worker_cost_in_session_total(
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
 
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-    )
+    manager = _legacy_manager(tmp_path)
     parent = manager.create_session()
     child = manager.create_child_session(
         parent,

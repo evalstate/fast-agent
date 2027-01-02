@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 import pytest
@@ -144,6 +145,7 @@ def _make_request(
         target_agent_name=None,
         skills_directory=None,
         home=home,
+        workspace=home.parent if home is not None else None,
         no_home=no_home,
         shell_runtime=True,
         no_shell=False,
@@ -314,9 +316,16 @@ def test_locked_interrupted_session_is_skipped(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="simulated hc is a POSIX script")
-def test_should_check_hc_recovery_guards(fake_hc, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_should_check_hc_recovery_guards(
+    fake_hc, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     fake_hc()
     assert should_check_hc_recovery(_make_request(), stdin_is_tty=True, stdout_is_tty=True)
+    recording = replace(_make_request(), atif2_output=tmp_path / "run.atif.jsonl")
+    assert not should_check_hc_recovery(recording, stdin_is_tty=True, stdout_is_tty=True)
+    assert should_check_hc_recovery(
+        replace(recording, atif2_with_session=True), stdin_is_tty=True, stdout_is_tty=True
+    )
     assert should_check_hc_recovery(
         _make_request(resume="latest"), stdin_is_tty=True, stdout_is_tty=True
     )
@@ -389,6 +398,60 @@ async def test_resolve_hc_startup_recovery_resume_and_fresh_clear(
         )
         is None
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="v9 requires POSIX storage")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["resume", "fresh"])
+async def test_hc_stale_recovery_plan_cannot_resume_or_retire_replacement(
+    tmp_path: Path,
+    fake_hc,
+    monkeypatch: pytest.MonkeyPatch,
+    choice: Literal["resume", "fresh"],
+) -> None:
+    from fast_agent.cli.runtime.harness_startup import resume_bootstrap_model
+    from fast_agent.core.exceptions import AgentConfigError
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    fake_hc()
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    home = tmp_path / ".fast-agent"
+    manager = SessionManager(cwd=tmp_path, home_override=home)
+    try:
+        manager.bind_terminal("t120", core_id="core-1")
+        original = manager.create_session_with_id("reused")
+        original.set_title("original")
+    finally:
+        manager.close()
+
+    def replace_during_prompt(plan: HcRecoveryPlan) -> Literal["resume", "fresh"]:
+        interrupted = plan.interrupted_session
+        assert interrupted is not None and interrupted.snapshot.display_title == "original"
+        attachment = interrupted.snapshot.execution.terminal_attachment
+        assert attachment is not None and attachment.active
+        other = SessionManager(cwd=tmp_path, home_override=home)
+        try:
+            assert other.delete_session("reused")
+            replacement = other.create_session_with_id("reused")
+            replacement.set_title("replacement")
+            # Even the same terminal and exact timestamp cannot authorize the old choice.
+            replacement.patch_snapshot(
+                lambda snap: setattr(snap.execution, "terminal_attachment", attachment)
+            )
+        finally:
+            other.close()
+        return choice
+
+    request = _make_request(home=home)
+    outcome = await resolve_hc_startup_recovery(request, prompt_choice=replace_during_prompt)
+    assert outcome.action == choice
+    if choice == "resume":
+        with pytest.raises(AgentConfigError, match="removed or replaced"):
+            await resume_bootstrap_model(request)
+    current = manager.find_interrupted_terminal_session("t120", core_id="core-1")
+    assert current is not None and current.snapshot.display_title == "replacement"
 
 
 def test_resuming_older_session_then_crashing_finds_resumed_session(tmp_path: Path) -> None:

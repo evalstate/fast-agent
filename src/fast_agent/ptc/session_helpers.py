@@ -24,7 +24,7 @@ from fast_agent.ptc.helper_syntax import Declaration, parse_cell
 from fast_agent.ptc.output import SHOW_HELPER, SLICE_FILE_HELPER
 from fast_agent.ptc.prompt import PREIMPORTED_MODULES, PTC_TOOL_NAME
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
-from fast_agent.ptc.stubs import SANDBOX_GLOBALS, SANDBOX_MODULES
+from fast_agent.ptc.stubs import BASE_SANDBOX_GLOBALS, SANDBOX_MODULES
 
 if TYPE_CHECKING:
     from pydantic_monty import AsyncMontySession
@@ -41,7 +41,7 @@ async def forget_helper(name: str) -> bool: ...
 """
 HELPERS_META = "fast_agent_ptc_helpers"
 HELPER_NOTICE_META = "fast_agent_ptc_helper_notice"
-_ALWAYS = SANDBOX_GLOBALS | PREIMPORTED_MODULES | (HELPER_NAMES - {"persist"})
+_ALWAYS = BASE_SANDBOX_GLOBALS | PREIMPORTED_MODULES | (HELPER_NAMES - {"persist"})
 _RESERVED = (
     _ALWAYS
     | SANDBOX_MODULES
@@ -123,6 +123,9 @@ class HelperEnvironment:
     prelude: frozenset[str]
     _tools: dict[str, str] = field(default_factory=dict, init=False)
 
+    def reserved(self, name: str) -> bool:
+        return name in _RESERVED or name in self.prelude or name in self.catalog.functions
+
     def pin(self, name: str) -> str | None:
         if name in self.prelude or name == SEARCH_FUNCTION_NAME and self.catalog.search_active:
             return "sandbox"
@@ -147,7 +150,7 @@ def _bind(
         raise ValueError("Helper dependency cycle: " + " → ".join(exc.args[1])) from None
     for name in order:
         decl = edits[name]
-        if name in _RESERVED or name in env.catalog.functions or name in env.catalog.retired:
+        if env.reserved(name) or name in env.catalog.retired:
             raise ValueError(f"`{name}` is reserved. Choose a different helper name.")
         pins: dict[str, str] = {}
         for dep in sorted(decl.references - _ALWAYS):
@@ -393,11 +396,7 @@ class SessionHelpers:
         for name in sorted(edits.keys() | (references & definitions.keys())):
             select(name)
         strict = bool(selected or references & HELPER_NAMES)
-        if (
-            stored_exec
-            and strict
-            and (stored_exec.name in _RESERVED or stored_exec.name in env.catalog.functions)
-        ):
+        if stored_exec and strict and env.reserved(stored_exec.name):
             # The stored definition is fed before the prefix's real store/load.
             # It may not replace either callback (or another sandbox binding).
             raise ValueError(f"Ambiguous exec: `{stored_exec.name}` is already a sandbox name.")

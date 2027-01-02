@@ -399,6 +399,7 @@ def test_sigkill_crash_loop_releases_lock_and_preserves_valid_snapshots(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
+                session_format=8,
             )
             try:
                 assert _is_session_owned_target(probe_mgr, session_dir, session_id), (
@@ -449,6 +450,7 @@ def test_sigkill_crash_loop_releases_lock_and_preserves_valid_snapshots(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
+                session_format=8,
             )
             try:
                 assert not _is_session_owned_target(fresh_mgr, session_dir, session_id), (
@@ -481,6 +483,7 @@ async def test_sigkill_crash_loop_hc_child_lock_free_reader_never_sees_missing_h
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
     )
     try:
         parent = parent_mgr.create_session()
@@ -496,6 +499,7 @@ async def test_sigkill_crash_loop_hc_child_lock_free_reader_never_sees_missing_h
             cwd=tmp_path,
             home_override=home_dir,
             respect_env_override=False,
+            session_format=8,
         )
         try:
             det_child = det_mgr.create_hc_child_session(
@@ -666,6 +670,7 @@ def test_multiprocess_owner_lock_blocks_load_and_delete_but_allows_fork(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
         surface="process-b",
     )
     try:
@@ -754,6 +759,7 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
     )
     try:
         root_session = root_mgr.create_session_with_id(shared_id)
@@ -775,6 +781,7 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
         retain_multiple=True,
     )
     try:
@@ -787,6 +794,7 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
             cwd=tmp_path,
             home_override=home_dir,
             respect_env_override=False,
+            session_format=8,
         )
         try:
             child_b = child_b_mgr.create_hc_child_session(
@@ -867,6 +875,7 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
+                session_format=8,
             )
             try:
                 with pytest.raises(ValueError, match="no longer owned"):
@@ -905,6 +914,7 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
+                session_format=8,
             )
             try:
                 interrupted = inspector_mgr.find_interrupted_terminal_session(
@@ -1141,11 +1151,13 @@ async def test_clean_close_persists_inactive_and_completed_before_unlink_and_unl
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
     )
     child_mgr = SessionManager(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
     )
     try:
         parent = parent_mgr.create_session_with_id("order-parent")
@@ -1269,6 +1281,7 @@ async def _run_crash_writer(
         cwd=cwd,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
         surface="crash-writer",
     )
     if parent_dir:
@@ -1337,6 +1350,7 @@ async def _run_hold_session(
         cwd=cwd,
         home_override=home_dir,
         respect_env_override=False,
+        session_format=8,
         surface="hold-worker",
     )
     try:

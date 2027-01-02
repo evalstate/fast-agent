@@ -88,6 +88,7 @@ from fast_agent.ptc.session_helpers import (
     SessionHelpers,
 )
 from fast_agent.ptc.store import (
+    BASE_STORE_STUBS,
     PROFILE_STORE_STUBS,
     STORE_FUNCTION_NAMES,
     STORE_STUBS,
@@ -454,8 +455,25 @@ class ProgrammaticToolRuntime:
         self._helper_epoch = secrets.randbits(52)
         self._refresh_helpers()
 
+    @property
+    def _forget_enabled(self) -> bool:
+        # Never reinterpret a call from an older session as a deletion.
+        return (
+            self.vocabulary == 1
+            and not self._ledger.assigned("forget")
+            and "forget" not in self._ledger.helper_names
+        )
+
+    @property
+    def _store_stubs(self) -> str:
+        if self.vocabulary == 0:
+            return PROFILE_STORE_STUBS
+        return STORE_STUBS if self._forget_enabled else BASE_STORE_STUBS
+
     def _helper_environment(self, catalog: PtcCatalog) -> HelperEnvironment:
         names = frozenset[str]().union(*(h.names for h in self._active_helpers()))
+        if self._forget_enabled:
+            names |= {"forget"}
         return HelperEnvironment(catalog, names)
 
     @property
@@ -609,7 +627,8 @@ class ProgrammaticToolRuntime:
             and (self.search_forced or extra_stub_bytes > PTC_SEARCH_EXTRA_BYTE_THRESHOLD)
         )
         deferred = frozenset(extras) if search_active else frozenset()
-        stubs = render_stubs(functions) + "".join(helper.stubs for helper in active_helpers)
+        stubs = render_stubs(functions, store_stubs=self._store_stubs)
+        stubs += "".join(helper.stubs for helper in active_helpers)
         if search_active:
             stubs += SEARCH_STUBS
         if self.session_helpers:
@@ -662,6 +681,7 @@ class ProgrammaticToolRuntime:
         """Freeze ordinary function changes, not the sandbox's operating instructions."""
         return (
             self.vocabulary,
+            self._forget_enabled,
             catalog.search_active,
             self._file_read,
             self._file_write,
@@ -871,7 +891,7 @@ class ProgrammaticToolRuntime:
             [
                 *(function.stub() for function in catalog.upfront),
                 *([SEARCH_STUBS.rstrip()] if catalog.search_active else []),
-                (STORE_STUBS if self.vocabulary == 1 else PROFILE_STORE_STUBS).rstrip(),
+                self._store_stubs.rstrip(),
                 *([HELPER_STUBS.rstrip()] if self.session_helpers else []),
             ]
         )
@@ -1030,7 +1050,9 @@ class ProgrammaticToolRuntime:
             cell = HelperCell(
                 self._executions, model_name.partition("?")[0][:120] if model_name else None
             )
-            lookup.update(self._store.functions(literal=literal, cell=cell))
+            lookup.update(
+                self._store.functions(literal=literal, cell=cell, allow_forget=self._forget_enabled)
+            )
             plan: HelperPlan | None = None
 
             def record_helpers(result: CallToolResult | None) -> None:

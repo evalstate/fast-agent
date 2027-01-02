@@ -237,6 +237,7 @@ class SessionAgentSnapshot(BaseModel):
 
     shell_enabled: bool | None = None
     history_file: str | None = None
+    journal: bool = Field(False, exclude_if=lambda value: not value)
     # Values programmatic tool calling code kept with store(), written beside the history.
     ptc_store_file: str | None = None
     ptc_bindings: PtcBindings | None = None
@@ -386,7 +387,7 @@ class SessionSnapshot(BaseModel):
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
-    schema_version: Literal[8] = SESSION_SNAPSHOT_SCHEMA_VERSION
+    schema_version: Literal[8, 9] = SESSION_SNAPSHOT_SCHEMA_VERSION
     session_id: str
     created_at: UtcDatetime
     last_activity: UtcDatetime
@@ -482,7 +483,12 @@ class SessionSnapshot(BaseModel):
     @property
     def is_empty(self) -> bool:
         """Return True when the session has no pin, title/preview, or history files."""
-        return not self.is_pinned and self.display_title is None and not self.history_files
+        return (
+            not self.is_pinned
+            and self.display_title is None
+            and not self.history_files
+            and not any(agent.journal for agent in self.continuation.agents.values())
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +497,7 @@ class StoredSession:
 
     directory: Path
     snapshot: SessionSnapshot
+    instance: str | None = None
 
     @property
     def session_id(self) -> str:
@@ -1130,7 +1137,7 @@ def _capture_agent_snapshot_in_memory(
         ),
         model_spec=model_spec,
         provider=(llm.provider.config_name if llm is not None else None),
-        capability_mode=_capture_agent_capability_mode(agent),
+        capability_mode=_capture_agent_capability_mode(_unwrap_history_agent(agent)),
         request_settings=request_settings,
         card_provenance=_capture_card_provenance(agent),
         attachment_refs=_capture_attachment_refs(agent),
@@ -1623,6 +1630,12 @@ def _load_existing_session_snapshot(session: Any) -> SessionSnapshot | None:
     session_dir = getattr(session, "directory", None)
     if not isinstance(session_dir, Path):
         return None
+    from .format import is_journal
+
+    if is_journal(session_dir):
+        from .journal.application import read_profile
+
+        return read_profile(session_dir)
     metadata_file = session_dir / "session.json"
     if not metadata_file.exists():
         return None

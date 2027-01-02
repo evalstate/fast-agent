@@ -182,12 +182,19 @@ async def test_interactive_startup_and_literal_brief_no_result_wait(hc, tmp_path
 
 
 @pytest.mark.asyncio
-async def test_delegate_records_each_launch_without_changing_template_argv(hc, tmp_path):
+@pytest.mark.parametrize(
+    ("no_home", "session_history", "dual"),
+    [(True, True, False), (False, False, False), (False, True, True)],
+)
+async def test_delegate_records_each_launch_without_changing_template_argv(
+    hc, tmp_path, no_home, session_history, dual
+):
     from fast_agent.trace.writer import journal_path
     from tests.unit.fast_agent.trace.test_actions import _request
 
     output = tmp_path / "private run.atif.jsonl"
-    hc.agent.context.config._fast_agent_no_home = True
+    hc.agent.context.config._fast_agent_no_home = no_home
+    hc.agent.context.config.session_history = session_history
     async with trace.capture_run(output, exclude_tool_errors=True):
         paths = []
         trace.model_returned(_request(native="herdr_delegate", template="herdr_delegate"))
@@ -199,6 +206,7 @@ async def test_delegate_records_each_launch_without_changing_template_argv(hc, t
             path = Path(run[run.index("--atif2") + 1])
             assert path.parent == tmp_path / "private run.children"
             assert "--atif2-exclude-tool-errors" not in run
+            assert ("--atif2-with-session" in run) is dual
             assert str(path) not in send[-1]
             paths.append(path)
         assert paths[0] != paths[1]

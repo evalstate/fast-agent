@@ -103,6 +103,7 @@ class AgentRunRequest:
     workspace: Path | None = None
     trajectory_output: Path | None = None
     atif2_output: Path | None = None
+    atif2_with_session: bool = False
     atif2_exclude_tool_errors: bool = False
     atif_parent: TraceContext | None = field(default=None, init=False, repr=False, compare=False)
     # Execution-only correlation for dual output, including isolated runs.
@@ -117,6 +118,7 @@ class AgentRunRequest:
     model_base_url: str | None = None
     resume_endpoint: ResumeEndpoint | None = None
     resume_model_override: str | None = None
+    resume_instance: str | None = field(default=None, repr=False, kw_only=True)
     isolated: bool = False
     ptc: bool | None = None
     ptc_search: bool | None = None
@@ -134,7 +136,34 @@ class AgentRunRequest:
         self._validate_live_options()
         if self.atif2_output is not None and self.mode != "interactive":
             raise ValueError("--atif2-output is only supported by go")
+        if self.atif2_with_session and (self.atif2_output is None or self.no_home or self.isolated):
+            raise ValueError("--atif2-with-session requires --atif2-output and a session home")
+        if (
+            self.atif2_output is not None
+            and self.resume is not None
+            and not self.atif2_with_session
+        ):
+            raise ValueError("--resume with --atif2-output requires --atif2-with-session")
         self._validate_structured_options()
+        if self.resume is not None and self.resume.startswith("journal-v9/"):
+            # A terminal record must never degrade to a bare ID or legacy lookup.
+            from typer import BadParameter
+
+            from fast_agent.session.format import session_version
+
+            if session_version() != 9:
+                raise BadParameter(
+                    "Journal resume requires session format 9.", param_hint="--resume"
+                )
+            from fast_agent.session.journal import application, wire
+
+            _, _, target = self.resume.partition("/")
+            instance, _, name = target.partition("/")
+            try:
+                self.resume_instance = wire.FILE_ID.validate_python(instance, strict=True)
+                self.resume = application.SESSION_ID.validate_python(name, strict=True)
+            except ValueError as exc:
+                raise BadParameter("Invalid journal address.", param_hint="--resume") from exc
 
     def _validate_environment_options(self) -> None:
         if self.no_home and self.home is not None:
@@ -229,7 +258,13 @@ class AgentRunRequest:
 
     @property
     def allow_sessions(self) -> bool:
-        return not (self.no_home or self.isolated)
+        # A worker can inherit capture after joining its parent's live session.
+        trace_only = (
+            self.atif2_output is not None
+            and not self.atif2_with_session
+            and self.atif_parent is None
+        )
+        return not (self.no_home or self.isolated or trace_only)
 
     @property
     def is_repl(self) -> bool:
@@ -260,6 +295,7 @@ class AgentRunRequest:
             "result_file": self.result_file,
             "trajectory_output": self.trajectory_output,
             "atif2_output": self.atif2_output,
+            "atif2_with_session": self.atif2_with_session,
             "atif2_exclude_tool_errors": self.atif2_exclude_tool_errors,
             "trajectory_format": self.trajectory_format,
             "resume": self.resume,

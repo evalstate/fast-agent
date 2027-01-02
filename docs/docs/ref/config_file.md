@@ -49,7 +49,16 @@ git_aware: false
 
 --8<-- "_generated/session_history_config_snippet.md"
 
-Set `session_history_window: 0` to disable automatic pruning.
+`session_history` controls session persistence. Local POSIX sessions use
+`.fast-agent/sessions-v9/` by default; v8 uses `.fast-agent/sessions/`.
+`go --atif2 PATH` disables session saving for that run, even if `session_history` is true.
+Add `--atif2-with-session` to record both a session and an [ATIF v2 trace](../guides/atif.md).
+
+`session_history_window` limits resume completions and ordinal selection
+(e.g. `/session resume 1`). Only v8 automatically prunes older sessions
+when new ones are created. See [Sessions](../guides/sessions.md) for
+migration, rewind and explicit journal maintenance.
+Set `session_history_window: 0` for an unlimited window (including no v8 auto-pruning).
 
 You can [export a saved session as an agent trace](../guides/agent-traces.md) or
 [an ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
@@ -435,7 +444,9 @@ For a complete guide, see [Model Overlays](../models/model_overlays/).
 ## Runtime Environment Variables
 
 - `FAST_AGENT_DISABLE_UV_LOOP=1`: Disable uvloop even if installed (non-Windows). By default, uvloop is used when available.
-`session_history` controls whether fast-agent persists session metadata and history files in the environment sessions folder (default `.fast-agent/sessions`). `session_history_window` limits how many recent sessions are kept; older sessions are pruned when new sessions are created. The same window is used for session resume completions and ordinal selection (e.g. `/session resume 1`).
+- `FAST_AGENT_SESSION_FORMAT=8` or `9`: Temporary store override during the platform transition. Defaults to 9 on POSIX and 8 elsewhere. Resume never switches stores. Use `fast-agent session migrate` to preview a one-time migration.
+
+### Workspace and persistence
 
 `git_aware` adds best-effort git provenance to persisted sessions and exported traces. When enabled and the session working directory is inside a git repository, fast-agent records the repository root, commit, capture time, branch, dirty state, GitHub `owner/repo` when available, and a sanitized `origin` remote URL. The first captured state is kept as `started`; later saves update `current`.
 
@@ -443,7 +454,7 @@ For a complete guide, see [Model Overlays](../models/model_overlays/).
 
 ### History Compaction
 
-When a conversation grows large, fast-agent can compact older turns into a single checkpoint summary, freeing context while preserving the work done so far. The summary is produced by the agent's own model and inserted into history as a clearly-marked message (shown as `compacted` in `/history`); the most recent turns are kept verbatim.
+When a conversation grows large, fast-agent can compact older turns into a single checkpoint summary, freeing context while preserving the work done so far. The summary is produced by the agent's own model and inserted into history as a clearly-marked message (shown as `compacted` in the visible transcript); the most recent turns are kept verbatim.
 
 --8<-- "_generated/compaction_settings_reference.md"
 

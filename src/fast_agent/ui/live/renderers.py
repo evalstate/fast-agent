@@ -2820,19 +2820,6 @@ def _subagent_group_elapsed(item: SubagentGroupItem) -> float:
     return max(0.0, max(ends) - min(starts))
 
 
-def _local_session_uri(session_id: str) -> str | None:
-    if not session_id:
-        return None
-    for base in (Path.cwd() / ".fast-agent" / "sessions", Path.home() / ".fast-agent" / "sessions"):
-        cand = base / session_id
-        try:
-            if cand.exists():
-                return cand.resolve().as_uri()
-        except OSError:
-            continue
-    return None
-
-
 _SUBAGENT_SPINNER_UNICODE: tuple[str, ...] = ("⠶", "⠷", "⠯", "⠟", "⠻", "⠽", "⠾")
 _SUBAGENT_SPINNER_ASCII: tuple[str, ...] = ("*", "+", "x", "+")
 
@@ -2959,15 +2946,7 @@ def _render_subagent_row(
         if summary:
             line.append(f"  {summary}", style=fail_s if is_failed else text_s)
         if row.child_session_id and (cols >= 98 or detail == "detail"):
-            uri = _local_session_uri(row.child_session_id)
-            line.append("  ")
-            if uri:
-                line.append(
-                    f"session {row.child_session_id} {glyphs.ext_link}",
-                    style=make_link_style(uri, no_color=no_color),
-                )
-            else:
-                line.append(f"session {row.child_session_id}", style=peer_s)
+            line.append(f"  session {row.child_session_id}", style=peer_s)
         return _fit_line(line, cols), art
 
     # Monotonic responsive column shedding (>=98, 84-97, 72-83, <72)

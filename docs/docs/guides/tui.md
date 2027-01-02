@@ -22,6 +22,7 @@ At an empty prompt, press **?** for shortcuts or **/** to browse commands.
 | Change a model's defaults | Press **F3** in the [model picker](../models/index.md#customise-and-save-a-model). Use `/model references` to see [which model a name points to](../models/index.md#set-a-model-reference). |
 | Review a tool or answer a question | Check the request at the top and the choices at the bottom. In a [form](../mcp/elicitations.md#form-controls), use **Tab** between fields, **Ctrl+S** to submit or **Esc** to cancel. |
 | See more or less detail | Press **F3** in chat or [expand a single tool call](#inspect-an-mcp-call). |
+| Check what this run saves | Press **F5** and look under [Runtime](#check-what-this-run-saves). |
 | Keep output in terminal history | On POSIX, **Ctrl+O** in chat switches to [scrollback](#choose-a-terminal-view). |
 
 ## Choose a terminal view
@@ -125,6 +126,21 @@ Cast asset:
 To inspect what the agent did instead, use **Shift+↑** to
 [move into the transcript](#inspect-an-mcp-call).
 
+## Check what this run saves
+
+Press **F5** and look under **Capabilities → Runtime**. **Session history**
+reports the session actually attached: **Journal v9**, **Legacy v8**, or
+**Not saved**. Select the row to see details such as the session's storage path.
+
+**ATIF v2** reports whether this run is recording a live trace, where it will
+write the output, and whether tool error output is included. It's separate
+from resumable [session history](sessions.md).
+
+Both rows are read-only. To change these choices, start a new run. Use
+`--atif2 PATH` to [record a trace](atif.md), or add `--atif2-with-session` to
+record a trace and save resumable history together. To start without saving a
+session, use `--no-home` or record with `--atif2 PATH` alone.
+
 ## Slash commands
 
 Type `/` to see commands, then keep typing to filter. Use **↑** and **↓** to
@@ -138,6 +154,7 @@ choose a match and **Tab** to complete it.
 | `/mcp` | Check connections or [connect a server](#inspect-an-mcp-call). |
 | `/tools` | Inspect a tool or [add its definition to a prompt](#choose-tools-for-a-prompt). |
 | `/skills` | Browse [skills](skills.md) available to your agent. |
+| `/history` | [Review retained inputs, rewind or switch branches](sessions.md#rewind-and-switch). |
 | `/history review` | Read the last turn, including output shortened in the transcript. |
 | `/copy` | Copy the latest response or code. |
 | `/image-gen` | [Choose an image model](#generate-an-image-with-image-gen) or turn image tools on and off. |

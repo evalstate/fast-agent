@@ -8,6 +8,7 @@ from fast_agent.ui.subagent_result_presentation import (
 
 
 def test_build_subagent_result_presentation_uses_result_metadata() -> None:
+    session_id = "fb12ac5f000000000000000000000000"
     result = CallToolResult(
         content=[TextContent(type="text", text="done")],
         meta={
@@ -16,7 +17,7 @@ def test_build_subagent_result_presentation_uses_result_metadata() -> None:
                 "label": "Audit",
                 "child_agent_name": "child",
                 "model_spec": "provider.model",
-                "child_session_id": "session-1",
+                "child_session_id": session_id,
             }
         },
     )
@@ -27,9 +28,9 @@ def test_build_subagent_result_presentation_uses_result_metadata() -> None:
         message_text="done",
         name="subagent: 01_audit",
         model="provider.model",
-        bottom_items=["session session-1"],
+        bottom_items=[f"session {session_id}"],
         highlight_indexes=[0],
-        child_session_id="session-1",
+        child_session_id=session_id,
     )
 
 

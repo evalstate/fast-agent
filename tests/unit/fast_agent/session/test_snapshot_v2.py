@@ -1532,6 +1532,7 @@ async def test_save_history_persists_explicit_resolved_prompts_and_tracks_active
     from fast_agent.types import PromptMessageExtended
 
     manager = SessionManager(
+        session_format=8,
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,

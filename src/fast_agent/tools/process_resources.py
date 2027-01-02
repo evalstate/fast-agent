@@ -375,11 +375,12 @@ def _gib(value: int) -> str:
     return f"{value / _GIB:.1f} GiB"
 
 
-def _disk_observation(
+def observe_disk_resources(
     state: ProcessResourceObservationState,
     snapshot: ProcessResourceSnapshot,
     comparison: ProcessResourceSnapshot,
 ) -> str | None:
+    """Shared advisory threshold and hysteresis for a measured filesystem."""
     total = snapshot.disk_total_bytes
     free = snapshot.disk_free_bytes
     if total is None or free is None or total <= 0:
@@ -492,7 +493,7 @@ def observe_resource_changes(
     observations = [
         observation
         for observation in (
-            _disk_observation(state, snapshot, comparison),
+            observe_disk_resources(state, snapshot, comparison),
             _memory_observation(state, snapshot),
             _rss_observation(snapshot, comparison),
             _cpu_observation(state, snapshot),

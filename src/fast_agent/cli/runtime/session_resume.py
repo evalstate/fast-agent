@@ -8,6 +8,8 @@ import typer
 from rich.markup import escape
 
 from fast_agent.cli.constants import RESUME_LATEST_SENTINEL
+from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.session.format import session_version
 from fast_agent.session.preview import find_last_assistant_preview_text
 
 if TYPE_CHECKING:
@@ -16,6 +18,7 @@ if TYPE_CHECKING:
 
     from fast_agent.core.agent_app import AgentApp
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session.format import SessionVersion
     from fast_agent.session.hydrator import SessionHydrationWarning
     from fast_agent.session.session_manager import ResumeSessionAgentsResult
 
@@ -48,13 +51,19 @@ async def resume_session_if_requested(
     from fast_agent.ui.startup_notices import queue_startup_notice
 
     session_id = resume_session_id(request)
-    default_agent = agent_app.resolve_agent()
     result = agent_app.latest_session_restore_result()
     interactive_notice = request.is_repl
-    if not result:
-        emit_resume_not_found_notice(session_id, interactive_notice, queue_startup_notice)
+    if result is None:
+        if session_id is not None:
+            raise AgentConfigError(resume_not_found_message(session_id, session_version()))
+        emit_resume_notice(
+            "[yellow]No sessions found to resume.[/yellow]",
+            interactive_notice=interactive_notice,
+            queue_startup_notice=queue_startup_notice,
+        )
         return
 
+    default_agent = agent_app.resolve_agent()
     emit_resume_status_notices(result, interactive_notice, queue_startup_notice)
     emit_resume_history_summary(result, interactive_notice, queue_startup_notice)
 
@@ -145,21 +154,19 @@ def emit_resume_notice(
         )
 
 
-def emit_resume_not_found_notice(
-    session_id: str | None,
-    interactive_notice: bool,
-    queue_startup_notice: StartupNotice,
-) -> None:
-    notice = (
-        f"[yellow]Session not found:[/yellow] {session_id}"
-        if session_id
-        else "[yellow]No sessions found to resume.[/yellow]"
-    )
-    emit_resume_notice(
-        notice,
-        interactive_notice=interactive_notice,
-        queue_startup_notice=queue_startup_notice,
-    )
+def resume_not_found_message(session_id: str, version: SessionVersion) -> str:
+    message = f"Session not found: {session_id!r}"
+    if version == 9:
+        from fast_agent.session.session_manager import journal_selector_prefix
+
+        if journal_selector_prefix(session_id):
+            message += "\nUse the full ID if the label is ambiguous. List sessions with fast-agent export --list."
+        else:
+            message += (
+                "\nList sessions with fast-agent export --list. "
+                "To preview migration of older sessions, run fast-agent session migrate."
+            )
+    return message
 
 
 def emit_resume_status_notices(

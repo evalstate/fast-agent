@@ -44,15 +44,15 @@ A compaction does three things:
    model requests a tool anyway, the summary is rejected.
 3. **Replaces.** History becomes `templates + summary + recent turns`. The
    summary is a clearly-marked message (it shows as `compacted` in `/history`),
-   not an ordinary user message. The original pre-compaction history is archived
-   to a `compacted_*.json` file in the session directory when session history
-   persistence is enabled.
+   not an ordinary user message. With [session history](sessions.md) enabled,
+   v9 retains the prior context as journal objects; v8 writes a
+   `compacted_*.json` archive in the session directory.
 
 If the summarization call fails or returns nothing, history is left untouched.
 With session history enabled, an archive failure also leaves history unchanged.
-Archives are published atomically under collision-resistant names; each new
-summary records the archive filename, SHA-256 digest, and retention boundaries.
-Prior summaries in that archive link to earlier archives.
+A v9 compaction publishes the archive references and new context together.
+In v8 each new summary records the archive filename, SHA-256 digest and
+retention boundaries. Prior summaries in that archive link to earlier archives.
 
 ## Automatic compaction
 
@@ -118,8 +118,8 @@ turns off server-side threshold compaction in favour of fast-agent's summary.
 - Templates and the most recent `keep_turns` turns stay verbatim around the
   checkpoint, exactly as with a summary. Archiving, `/compact`, `/compact preview`,
   mid-turn compaction, and session save/resume work the same way.
-- The checkpoint is not human-readable. `/history` shows its strategy, encrypted
-  size, and archive file; the full prior history remains in that archive. The
+- The checkpoint is not human-readable. The visible history shows its strategy,
+  encrypted size and, for v8, the archive filename. The
   compaction result shows `—` for the size afterwards, because an opaque
   checkpoint's token cost is only known once the next request reports usage.
 - Compaction quality / recall is model dependent with larger models performing better.
@@ -130,11 +130,11 @@ turns off server-side threshold compaction in favour of fast-agent's summary.
   reasoning effort as a `configuration_update` before the next user message.
 - Only OpenAI can read the checkpoint. Switching this conversation to another
   provider leaves it with the placeholder text (xAI, which has its own checkpoints,
-  stops with an explanation instead); restore the archive if needed.
+  stops with an explanation instead); see the recovery options below.
 - Checkpoints from `codexresponses` and `responses` can be read on all three routes.
   Copilot's checkpoints can only be read on Copilot: switching a Copilot-compacted
   conversation to `codexresponses` or `responses` stops with an explanation; switch back
-  to a Copilot model or restore the archive with `/history load <archive>`.
+  to a Copilot model or use a pre-compaction context.
 
 ### xAI provider-native checkpoints
 
@@ -148,7 +148,8 @@ endpoint and replays the returned compaction item in its place. Turn it off with
   tool result is lost unless the model restated it; the model will typically
   re-run the tool. Use `?compaction=client` where older tool results must survive.
 - The checkpoint can only be read by xAI, and xAI cannot read OpenAI's: switching
-  provider stops with an explanation; restore the archive with `/history load`.
+  provider stops with an explanation; return to the original provider or a
+  pre-compaction context.
 - The checkpoint is recorded with the `openai_compaction` strategy (the shared item
   format) in history metadata and ATIF; its description names xAI.
 
@@ -218,13 +219,15 @@ something.
 
 ## How `/history` behaves after compaction
 
-The checkpoint summary appears in `/history` as a `compacted` row (marked with
-`≡`), distinct from user and assistant turns, with a short preview of the summary
-content. Turns that were folded into the summary no longer appear individually —
-they live in the `compacted_*.json` archive instead. The recent turns kept
-verbatim continue to display normally.
+On v9, `/history show` displays the visible context, including the checkpoint
+and recent turns. `/history` lists retained typed inputs even when they have
+been summarized. To start an alternative before a particular input, use
+`/history rewind N` with its 1-based number. This restores the state before
+that input, **not** the instant before summarization. The original branch
+remains available. See [Sessions](sessions.md#rewind-and-switch).
 
-To recover the full pre-compaction transcript, load the archive:
+On v8, `/history` shows the checkpoint as a `compacted` row. To recover
+the pre-compaction transcript, load the archive:
 
 ```
 /history load compacted_20260613-120000_default.json
@@ -232,7 +235,12 @@ To recover the full pre-compaction transcript, load the archive:
 
 ## ATIF export after compaction
 
-In [ATIF v1.8](agent-traces.md#export-atif-v18), `--trajectory-output` and `fast-agent export --format atif`
+A saved v9 export follows retained compactions on the selected ancestry
+only. At an edit, a baseline (including an import or fork), or a purge
+boundary it uses the context available there, including any summary.
+It does not search sibling branches or follow archive filenames in messages.
+
+For v8 [ATIF v1.8](agent-traces.md#export-atif-v18), `--trajectory-output` and `fast-agent export --format atif`
 reconstruct archived history through the same verifier. Original messages and tool results appear once, in
 their original positions. Each summary becomes an ATIF `context_management`
 boundary (`type: "compaction"`, `boundary: "replace"`) following the ATIF v1.7
@@ -259,7 +267,7 @@ embedded call is the provider's compaction request, and
 `final_metrics.extra.provider_checkpoint_compactions` counts these boundaries. Process-poll fold audits are still
 expanded, including when reconciling a raw transient final turn.
 
-Recovery follows linked archives and verifies exact template and retained-tail
+v8 recovery follows linked archives and verifies exact template and retained-tail
 sequences; it does not concatenate current/previous snapshots or globally
 deduplicate messages. Legacy unlinked archives require a unique exact positive
 tail overlap, timestamped originals, and an archive filename timestamp within
@@ -268,7 +276,7 @@ evidence fails the full export rather than silently producing a partial trace.
 This includes legacy summary-only histories and retained tails whose exact
 overlap can no longer be verified.
 
-A session fork copies the verified archive chain for each saved agent. Deleting
+A v8 session fork copies the verified archive chain for each saved agent. Deleting
 the source session does not break the fork's full export. A broken archive link
 or ambiguous match stops the fork. If archiving was disabled or a legacy
 checkpoint has no matching archive, the fork logs a warning and can still

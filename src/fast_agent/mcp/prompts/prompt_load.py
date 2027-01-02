@@ -279,13 +279,7 @@ def usage_reports_from_message(message: PromptMessageExtended) -> list[UsageRepo
         block_text = get_text(block)
         if not block_text:
             continue
-        try:
-            payload = json.loads(block_text)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
-            continue
-        report = _usage_report_from_payload(payload)
+        report = _usage_report_from_text(block_text)
         if report is None:
             continue
         # TurnUsage defaults to the current time for live observations. Never
@@ -301,11 +295,17 @@ def _extract_usage_reports(messages: list[PromptMessageExtended]) -> list[UsageR
     return [report for message in messages for report in usage_reports_from_message(message)]
 
 
-def _usage_report_from_payload(payload: dict[str, Any]) -> UsageReport | None:
+def _usage_report_from_text(text: str) -> UsageReport | None:
+    # Keep the common path in the typed JSON parser. The legacy translator
+    # below needs a Python dict only for unversioned Responses payloads.
     try:
-        return UsageReport.model_validate(payload)
+        return UsageReport.model_validate_json(text)
     except ValueError:
-        return _legacy_responses_usage_report(payload)
+        try:
+            payload = json.loads(text)
+        except (ValueError, RecursionError):
+            return None
+        return _legacy_responses_usage_report(payload) if isinstance(payload, dict) else None
 
 
 def _legacy_responses_usage_report(payload: dict[str, Any]) -> UsageReport | None:
@@ -412,12 +412,12 @@ def _rehydrate_usage(
 
     for report in reports:
         for attempt in report.provider_attempts:
-            usage_accumulator.add_turn(_with_catalog_cost(attempt))
+            usage_accumulator.add_turn(with_catalog_cost(attempt))
 
     return None
 
 
-def _with_catalog_cost(attempt: TurnUsage) -> TurnUsage:
+def with_catalog_cost(attempt: TurnUsage) -> TurnUsage:
     """Fill a missing cost from the pricing catalog when it is an exact list price.
 
     Subscription-equivalent estimates stay unset so they are re-derived (and still

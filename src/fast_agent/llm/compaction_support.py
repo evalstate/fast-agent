@@ -73,7 +73,7 @@ class NativeCompaction:
 
 @dataclass(frozen=True, slots=True)
 class CompactionMetadata:
-    """Display fields read from persisted checkpoint metadata.
+    """Fields read from persisted checkpoint metadata.
 
     Keep strategy as a string: unknown provider strategies remain native checkpoints.
     """
@@ -82,6 +82,7 @@ class CompactionMetadata:
     checkpoint_bytes: int | None
     archive_file: str | None
     trigger: str | None = None
+    retained_messages: int | None = None
 
     @property
     def is_native(self) -> bool:
@@ -89,7 +90,7 @@ class CompactionMetadata:
 
 
 def read_compaction_metadata(message: PromptMessageExtended) -> CompactionMetadata | None:
-    """Read display metadata, returning None for absent or malformed JSON.
+    """Read checkpoint metadata, returning None for absent or malformed JSON.
 
     Reconstruction validates the full archive metadata separately and raises on errors.
     """
@@ -106,11 +107,13 @@ def read_compaction_metadata(message: PromptMessageExtended) -> CompactionMetada
     checkpoint_bytes = metadata.get("checkpoint_bytes")
     archive_file = metadata.get("archive_file")
     trigger = metadata.get("trigger")
+    retained = metadata.get("retained_messages")
     return CompactionMetadata(
         strategy=strategy if isinstance(strategy, str) else None,
         checkpoint_bytes=checkpoint_bytes if isinstance(checkpoint_bytes, int) else None,
         archive_file=archive_file if isinstance(archive_file, str) else None,
         trigger=trigger if isinstance(trigger, str) else None,
+        retained_messages=retained if type(retained) is int and retained >= 0 else None,
     )
 
 
@@ -133,6 +136,26 @@ def resolve_compaction_support(
 
 DEFAULT_COMPACTION_THRESHOLD = 0.85
 """Auto-compaction threshold when neither the model string, config nor model sets one."""
+
+_CONTEXT_WINDOW_TOKENS = re.compile(r"(\d+)(ki|mi|k|m)?")
+_CONTEXT_WINDOW_MULTIPLIERS = {
+    None: 1,
+    "k": 1_000,
+    "m": 1_000_000,
+    "ki": 1_024,
+    "mi": 1_048_576,
+}
+
+
+def parse_context_window(value: str) -> int | None:
+    """Read a model query's token count; return None for an invalid value."""
+    cleaned = value.strip().lower().replace("_", "")
+    if match := _CONTEXT_WINDOW_TOKENS.fullmatch(cleaned):
+        tokens = int(match.group(1)) * _CONTEXT_WINDOW_MULTIPLIERS[match.group(2)]
+        if tokens >= 1_000:
+            return tokens
+    return None
+
 
 _COMPACT_AT_TOKENS = re.compile(r"(\d+)([km]?)")
 COMPACT_AT_MIN_TOKENS = 1_000

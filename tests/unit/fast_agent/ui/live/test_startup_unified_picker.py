@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -54,7 +55,9 @@ async def test_resume_is_pinned_only_in_unfiltered_ready(monkeypatch: pytest.Mon
         httpx, "AsyncHTTPTransport", lambda **_: httpx.MockTransport(lambda _: httpx.Response(404))
     )
     controller = _controller()
-    previous = _session()
+    previous = replace(
+        _session(), session_id="fb12ac5f000000000000000000000000", display_id="jfb12ac"
+    )
     app = StartupModelPickerApp(controller, load_session=lambda: previous)
     async with app.run_test(size=(110, 22)) as pilot:
         await app.host.wait_for_effects()
@@ -66,7 +69,7 @@ async def test_resume_is_pinned_only_in_unfiltered_ready(monkeypatch: pytest.Mon
         first_row = app.sheet.frame().rows[0].key
 
         await pilot.press("up", "up", "up")
-        assert app.sheet.frame().echo == "--resume session-new"
+        assert app.sheet.frame().echo == "--resume jfb12ac"
         await pilot.press("down")
         frame = app.sheet.frame()
         assert frame.rows[frame.cursor].key == first_row
@@ -89,7 +92,11 @@ async def test_resume_is_pinned_only_in_unfiltered_ready(monkeypatch: pytest.Mon
 async def test_all_sessions_is_lazy_and_can_resume_an_older_target() -> None:
     controller = _controller()
     previous = _session()
-    older = _session("session-older", hours_ago=4)
+    older = replace(
+        _session("session-older", hours_ago=4),
+        session_id="fb12ac5f000000000000000000000000",
+        display_id="jfb12ac",
+    )
     started = threading.Event()
     release = threading.Event()
 
@@ -128,8 +135,8 @@ async def test_all_sessions_is_lazy_and_can_resume_an_older_target() -> None:
         await pilot.press("up")
         assert app.sheet.frame().cursor == 0
         await pilot.press("down")
-        assert app.sheet.frame().echo == "--resume session-older"
-        await pilot.press("o", "l", "d", "space", "c", "o", "n")
+        assert app.sheet.frame().echo == "--resume jfb12ac"
+        await pilot.press("j", "f", "b", "1", "2", "a", "c")
         assert [row.key for row in app.sheet.frame().rows] == [older.session_id]
         await pilot.press("enter")
     assert app.return_value == older

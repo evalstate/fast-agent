@@ -21,7 +21,14 @@ from mcp_types import (
 from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.tool_agent import ToolAgent
 from fast_agent.config import CompactionSettings, Settings, get_settings
-from fast_agent.constants import GOOGLE_SIGNED_PARTS
+from fast_agent.constants import (
+    FAST_AGENT_PENDING_MEDIA_ATTACHMENTS,
+    FAST_AGENT_SYNTHETIC_FINAL_CHANNEL,
+    FAST_AGENT_USAGE,
+    GOOGLE_SIGNED_PARTS,
+    OPENAI_COMPACTION_ITEMS,
+    REASONING,
+)
 from fast_agent.context import Context
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.compaction import (
@@ -37,7 +44,9 @@ from fast_agent.history.compaction import (
     _plan_mid_turn_compaction,
     build_summary_message,
     compact_conversation,
+    estimate_restored_context,
     estimate_tokens,
+    is_compacted_tail,
     is_compaction_message,
     normalize_compaction_notice,
     persist_compacted_session,
@@ -495,6 +504,29 @@ class TestEstimateTokens:
         history[-1].channels = {GOOGLE_SIGNED_PARTS: [TextContent(type="text", text="x" * 50_000)]}
         assert estimate_tokens(history) == baseline
 
+    def test_restored_context_counts_content_but_not_provider_metadata(self):
+        reply = _assistant("answer")
+        baseline = estimate_restored_context([reply])
+        channels: dict[str, list[ContentBlock]] = {
+            REASONING: [TextContent(type="text", text="reasoning" * 100)]
+        }
+        reply.channels = channels
+        with_reasoning = estimate_restored_context([reply])
+        assert with_reasoning > baseline
+
+        image = ImageContent(type="image", data="AAAA" * 50_000, mime_type="image/png")
+        channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS] = [image]
+        assert estimate_restored_context([reply]) == with_reasoning + 2000
+        metadata: list[ContentBlock] = [TextContent(type="text", text="x" * 40_000)]
+        channels.update(
+            {
+                OPENAI_COMPACTION_ITEMS: metadata,
+                FAST_AGENT_USAGE: metadata,
+                "fast-agent-provider-diagnostics": metadata,
+            }
+        )
+        assert estimate_restored_context([reply]) == with_reasoning + 2000
+
     def test_does_not_double_count_text(self):
         # Text is counted once via all_text(); the per-content loop must skip it
         # (docstring: "Count text plus serialized non-text payloads").
@@ -607,6 +639,16 @@ class TestCompactConversation:
         # Estimate override replaces the stale server-observed number
         assert agent.usage_accumulator.current_context_tokens == result.tokens_after_estimate
         assert result.tokens_after_estimate < 90_000
+        assert result.tokens_after_estimate == estimate_restored_context(agent.message_history)
+        assert is_compacted_tail(agent.message_history)
+
+        # A user prompt or synthetic passthrough reply is not a provider response.
+        synthetic = _assistant("stitched from tool results")
+        synthetic.channels = {FAST_AGENT_SYNTHETIC_FINAL_CHANNEL: []}
+        pending = [*agent.message_history, _user("pending prompt"), synthetic]
+        assert is_compacted_tail(pending)
+        assert not is_compacted_tail([*pending, _assistant("new tool call", tool_call=True)])
+        assert not is_compacted_tail(history)
 
     async def test_pending_context_is_reserved_in_compaction_budget(self):
         history = (
@@ -625,7 +667,9 @@ class TestCompactConversation:
         )
 
         assert result.tokens_before == 22_000
-        assert result.tokens_after_estimate == estimate_tokens(agent.message_history) + 4_000
+        assert (
+            result.tokens_after_estimate == estimate_restored_context(agent.message_history) + 4_000
+        )
 
     def test_checkpoint_guidance_defers_to_current_runtime(self):
         message = build_summary_message(
@@ -762,11 +806,13 @@ class TestCompactConversation:
         assert result.checkpoint_bytes == metadata["checkpoint_bytes"] == 6_144
         # Visible text names the encrypted size and the archive holding the full history.
         assert (
-            f"Encrypted size: 6.0 KB. Archive: {metadata['archive_file']}."
+            f"Encrypted size: 6.0 KB. Archive: {metadata['archive_file'] or 'session journal'}."
             in checkpoint.first_text()
         )
         # The opaque payload is not estimated as 40k characters of text.
         assert result.tokens_after_estimate < 5_000
+        assert result.tokens_after_estimate == estimate_restored_context(agent.message_history)
+        assert is_compacted_tail(agent.message_history)
 
     async def test_on_start_runs_only_when_compaction_proceeds(self):
         started: list[str] = []
@@ -894,6 +940,7 @@ class TestCompactConversation:
             history = _turn("one", "1") + _turn("two", "2")
             agent = _FakeAgent(history, summary="checkpoint summary")
             manager = SessionManager(
+                session_format=8,
                 cwd=workspace,
                 home_override=workspace / ".fast-agent",
                 respect_env_override=False,
@@ -951,6 +998,7 @@ class TestCompactConversation:
             ]
             agent = _FakeAgent(history)
             manager = SessionManager(
+                session_format=8,
                 cwd=workspace,
                 home_override=workspace / ".fast-agent",
                 respect_env_override=False,
@@ -1118,7 +1166,10 @@ async def test_archival_failure_preserves_original_history(tmp_path, monkeypatch
     from fast_agent.history.compaction import CompactionError
 
     agent = _FakeAgent(_turn("one", "1") + _turn("two", "2"))
-    agent.context = Context(config=Settings(session_history=True))
+    agent.context = Context(
+        config=Settings(session_history=True),
+        session_manager=SessionManager(cwd=tmp_path, session_format=8),
+    )
     before = list(agent.message_history)
     monkeypatch.setattr("fast_agent.history.compaction._archive_history", lambda *_: None)
     with pytest.raises(CompactionError, match="history unchanged"):
@@ -1146,7 +1197,10 @@ def test_archives_are_atomic_unique_and_never_overwrite(tmp_path, monkeypatch):
     from fast_agent.mcp.prompt_serialization import load_messages
 
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        session_format=8,
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
     agent = _FakeAgent(_turn("one", "1") + _turn("two", "2"))
     agent.context = Context(config=Settings(session_history=True), session_manager=manager)

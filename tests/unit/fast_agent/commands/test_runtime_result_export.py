@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -34,6 +35,7 @@ from fast_agent.cli.runtime.agent_setup import (
 )
 from fast_agent.cli.runtime.harness_startup import (
     initial_harness_session_id,
+    resume_bootstrap_model,
     run_cli_flow,
     should_use_harness_startup,
 )
@@ -46,10 +48,11 @@ from fast_agent.cli.runtime.session_resume import resume_session_id
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError, PromptExitError
 from fast_agent.core.harness_app import DefaultHarnessApp
+from fast_agent.core.harness_persistence import FileHarnessSessionPersistence
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError, SessionManager
-from fast_agent.session.hydrator import SessionHydrationWarning
+from fast_agent.session.hydrator import SessionHydrationPolicy, SessionHydrationWarning
 from fast_agent.session.snapshot import SessionSnapshot
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
 from fast_agent.types import RequestParams
@@ -271,9 +274,17 @@ class _DummyHarness:
 
 
 class _DummyFastRuntime:
-    def __init__(self, *, harness_error: Exception | None = None) -> None:
+    def __init__(
+        self, *, harness_error: Exception | None = None, resumed: str | None = None
+    ) -> None:
         self.direct_app = _DummyAgentApp(["agent"])
         self.harness_app = _DummyAgentApp(["agent"])
+        if resumed:
+            self.harness_app._session_restore_result = ResumeSessionAgentsResult(
+                session=cast("Any", _fake_session(resumed)),
+                loaded={"agent": Path("session.json")},
+                missing_agents=[],
+            )
         self.session_manager = object()
         self.harness_session = _DummyHarness(self.harness_app, self.session_manager)
         self.args = SimpleNamespace()
@@ -282,6 +293,7 @@ class _DummyFastRuntime:
         self.run_environments: list[str | None] = []
         self.harness_environments: list[str | None] = []
         self.harness_error = harness_error
+        self.hydration_policy: SessionHydrationPolicy | None = None
         self.handled_errors: list[Exception] = []
 
     def run(self, *, environment: str | None = None) -> _AsyncContext:
@@ -289,7 +301,13 @@ class _DummyFastRuntime:
         self.run_environments.append(environment)
         return _AsyncContext(self.direct_app)
 
-    def harness(self, *, environment: str | None = None) -> _AsyncContext:
+    def harness(
+        self,
+        *,
+        environment: str | None = None,
+        hydration_policy: SessionHydrationPolicy | None = None,
+    ) -> _AsyncContext:
+        self.hydration_policy = hydration_policy
         self.harness_calls += 1
         self.harness_environments.append(environment)
         return _AsyncContext(self.harness_session, error=self.harness_error)
@@ -440,13 +458,12 @@ def test_apply_fast_args_rejects_no_home_resume_before_enabling_restore() -> Non
 
 def _seed_resume_session(home: Path, session_id: str) -> None:
     manager = SessionManager(home_override=home)
-    session = manager.create_session_with_id(session_id)
+    session = manager.create_session_with_id(session_id, metadata={"title": "Resume me"})
 
     def set_acp_id(snapshot: SessionSnapshot) -> None:
         snapshot.continuation.lineage.acp_session_id = "acp:abc"
 
     session.patch_snapshot(set_acp_id)
-    (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
     manager.close()
 
 
@@ -479,7 +496,7 @@ async def test_run_cli_flow_uses_harness_for_supported_modes(
         setattr(request, field, value)
     if execution_mode is not None:
         request.execution_mode = cast("Any", execution_mode)
-    fast = _DummyFastRuntime()
+    fast = _DummyFastRuntime(resumed=request.resume)
     flow = _RecordingFlow()
 
     assert should_use_harness_startup(request)
@@ -496,7 +513,7 @@ async def test_run_cli_flow_harness_resume_disables_core_double_restore(resume_h
     request = _make_request(result_file=None, message=None)
     request.home = resume_home
     request.resume = "2607032031-AiS7lt"
-    fast = _DummyFastRuntime()
+    fast = _DummyFastRuntime(resumed=request.resume)
     fast.args.resume_requested = True
 
     def _assert_restore_disabled() -> None:
@@ -612,6 +629,84 @@ def test_initial_harness_session_id_uses_explicit_resume_session(
     assert initial_harness_session_id(request) == "2607032031-AiS7lt"
 
 
+@pytest.mark.asyncio
+async def test_missing_explicit_resume_never_opens_a_new_harness_session(tmp_path: Path) -> None:
+    request = _make_request(result_file=None, message=None)
+    request.home = tmp_path
+    request.resume = "gone"
+    fast = _DummyFastRuntime()
+
+    with pytest.raises(SystemExit) as error:
+        await run_cli_flow(cast("Any", fast), request, flow=_noop_flow)
+
+    assert error.value.code == 1
+    assert fast.harness_calls == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["deleted", "replaced", "workspace"])
+async def test_journal_resume_is_load_only_after_harness_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
+    session_id = "selected"
+    _seed_resume_session(tmp_path, session_id)
+    request = _make_request(result_file=None)
+    request.home = tmp_path
+    request.resume = session_id
+    if change == "replaced":
+        request.resume_model_override = "passthrough"
+    await resume_bootstrap_model(request)
+
+    manager = SessionManager(home_override=tmp_path)
+    fast = _DummyFastRuntime()
+    context = SimpleNamespace(session_manager=None)
+    instance = SimpleNamespace(agents={"agent": SimpleNamespace(context=context)})
+    manifest = manager.base_dir / session_id / "session.json"
+    before: bytes | None = None
+
+    def invalidate_selection() -> None:
+        nonlocal before
+        if change == "workspace":
+            before = manifest.read_bytes()
+            other = tmp_path / "other"
+            other.mkdir()
+            monkeypatch.chdir(other)
+            return
+        assert manager.delete_session(session_id)
+        if change == "replaced":
+            _seed_resume_session(tmp_path, session_id)
+            before = manifest.read_bytes()
+
+    async def open_selected(session_id: str, *, agent_name: str | None) -> None:
+        persistence = FileHarnessSessionPersistence(
+            tmp_path, hydration_policy=fast.hydration_policy
+        )
+        await persistence.create_or_load(session_id, cast("Any", instance), agent_name)
+        pytest.fail("A pinned resume must not create or hydrate another session")
+
+    monkeypatch.setattr(fast.harness_session, "session", open_selected)
+    try:
+        with pytest.raises(SystemExit) as error:
+            await run_cli_flow(
+                cast("Any", fast), request, flow=_noop_flow, prepare=invalidate_selection
+            )
+        assert error.value.code == 1
+        assert isinstance(fast.handled_errors[0], AgentConfigError)
+        reason = "another workspace" if change == "workspace" else "removed or replaced"
+        assert reason in str(fast.handled_errors[0])
+        assert context.session_manager is None
+        assert not manager.owned_elsewhere(session_id)
+        if before is not None:
+            assert manifest.read_bytes() == before
+        else:
+            assert not manifest.parent.exists()
+    finally:
+        manager.close()
+
+
 def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path: Path) -> None:
     manager = SessionManager(home_override=tmp_path)
     concurrent = manager.create_session_with_id("2607032031-Empty1")
@@ -622,15 +717,18 @@ def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path:
 
     assert session_id != concurrent.session_id
     assert concurrent.directory.exists()
-    assert not (tmp_path / "sessions" / session_id).exists()
+    assert not (manager.base_dir / session_id).exists()
+    manager.close()
 
 
 @pytest.mark.parametrize("resume", [RESUME_LATEST_SENTINEL, "latest"])
 def test_initial_harness_session_id_uses_latest_resume_alias(
     tmp_path: Path,
     resume: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = SessionManager(home_override=tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
+    manager = SessionManager(home_override=tmp_path, session_format=8)
     session = manager.create_session_with_id("2607032031-AiS7lt")
     (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
     request = _make_request(result_file=None, message=None)
@@ -642,11 +740,12 @@ def test_initial_harness_session_id_uses_latest_resume_alias(
 
 
 def test_initial_harness_session_id_skips_latest_without_assistant_preview(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from fast_agent.mcp.prompt_serialization import save_messages
 
-    manager = SessionManager(home_override=tmp_path)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
+    manager = SessionManager(home_override=tmp_path, session_format=8)
     assistant_session = manager.create_session_with_id("2607032031-AiS7lt")
     save_messages(
         [
@@ -662,6 +761,7 @@ def test_initial_harness_session_id_skips_latest_without_assistant_preview(
         '{"messages":[]}',
         encoding="utf-8",
     )
+    manager.close()
 
     request = _make_request(result_file=None, message=None)
     request.home = tmp_path
@@ -1492,6 +1592,18 @@ async def test_export_result_histories_exits_nonzero_on_write_error(
 
 
 @pytest.mark.asyncio
+async def test_direct_flow_stops_when_explicit_resume_was_not_restored() -> None:
+    request = _make_request(result_file=None, message=None)
+    request.resume = "gone"
+    app = _DummyAgentApp(["agent"])
+
+    with pytest.raises(AgentConfigError, match="Session not found: 'gone'"):
+        await _run_cli_flow(app, request)
+
+    assert app.interactive_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_resume_session_interactive_queues_status_without_repeating_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1993,7 +2105,10 @@ async def test_live_atif_reconstructs_compaction_and_preserves_transient_results
     )
 
     manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+        session_format=8,
     )
     session = manager.create_session()
     manager.set_current_session(session)

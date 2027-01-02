@@ -17,7 +17,7 @@ import json
 import os
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +26,16 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 from mcp_types import ContentBlock, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
 from fast_agent import trace
-from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL, GOOGLE_SIGNED_PARTS, REASONING
+from fast_agent.constants import (
+    COPILOT_REASONING_OPAQUE,
+    FAST_AGENT_COMPACTION_CHANNEL,
+    FAST_AGENT_PENDING_MEDIA_ATTACHMENTS,
+    FAST_AGENT_SYNTHETIC_FINAL_CHANNEL,
+    GOOGLE_SIGNED_PARTS,
+    OPENAI_COMPACTION_ITEMS,
+    OPENAI_REASONING_ENCRYPTED,
+    REASONING,
+)
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
 from fast_agent.history.turns import is_user_prompt, total_user_turns, user_turn_starts
@@ -37,6 +46,7 @@ from fast_agent.llm.compaction_support import (
     compaction_trigger_tokens,
     extract_context_limit_from_error,
     is_context_length_overflow_error,
+    read_compaction_metadata,
     resolve_compaction_support,
 )
 from fast_agent.llm.request_params import RequestParams
@@ -48,7 +58,8 @@ from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.count_display import format_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from mcp import Tool
 
@@ -56,7 +67,8 @@ if TYPE_CHECKING:
     from fast_agent.context import Context
     from fast_agent.interfaces import FastAgentLLMProtocol
     from fast_agent.llm.usage_tracking import UsageAccumulator
-    from fast_agent.session.session_manager import SessionManager
+    from fast_agent.session.journal.managed_compaction import Summary
+    from fast_agent.session.session_manager import Session, SessionManager
     from fast_agent.types import PromptMessageExtended
 
 logger = get_logger(__name__)
@@ -100,6 +112,9 @@ _CHARS_PER_TOKEN = 4
 _IMAGE_TOKENS: Final = 2000
 _MIN_COMPACTABLE_MESSAGES = 2
 _SUMMARY_TOKEN_ALLOWANCE = 2048
+_OPAQUE_CONTEXT_CHANNELS = frozenset(
+    {COPILOT_REASONING_OPAQUE, OPENAI_COMPACTION_ITEMS, OPENAI_REASONING_ENCRYPTED}
+)
 MID_TURN_RECENT_TOOL_EXCHANGES = 3
 
 
@@ -189,6 +204,26 @@ def is_compaction_message(message: PromptMessageExtended) -> bool:
     return bool(message.channels and FAST_AGENT_COMPACTION_CHANNEL in message.channels)
 
 
+def is_compacted_tail(messages: Sequence[PromptMessageExtended]) -> bool:
+    """Whether the newest harness checkpoint has no subsequent provider reply."""
+    last_reply = None
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        channels = message.channels or {}
+        if FAST_AGENT_COMPACTION_CHANNEL in channels:
+            metadata = read_compaction_metadata(message)
+            retained = metadata.retained_messages if metadata else None
+            # Without a retention boundary we can't trust a potentially retained reply.
+            return last_reply is None or retained is None or last_reply <= index + retained
+        if (
+            last_reply is None
+            and message.role == "assistant"
+            and FAST_AGENT_SYNTHETIC_FINAL_CHANNEL not in channels
+        ):
+            last_reply = index
+    return False
+
+
 def normalize_compaction_notice(message: PromptMessageExtended) -> None:
     """Update legacy checkpoint guidance without altering its summary or metadata."""
     if not is_compaction_message(message):
@@ -238,6 +273,15 @@ def estimate_tokens(messages: list[PromptMessageExtended]) -> int:
     Never count image base64 or image resource URLs as text, including in tool
     results and channels. Display-only tool result media previews are excluded.
     """
+    return _estimate_tokens(messages, context_only=False)
+
+
+def estimate_restored_context(messages: Sequence[PromptMessageExtended]) -> int:
+    """Estimate history occupancy when no provider count for this state is available."""
+    return _estimate_tokens(messages, context_only=True)
+
+
+def _estimate_tokens(messages: Sequence[PromptMessageExtended], *, context_only: bool) -> int:
     chars = 0
     images = 0
     for message in messages:
@@ -278,10 +322,20 @@ def estimate_tokens(messages: list[PromptMessageExtended]) -> int:
                     )
                 except Exception:
                     chars += 64
-        if message.channels:
+        # A harness checkpoint's channels contain only audit metadata and opaque
+        # provider state. Its visible text is the best estimate we have.
+        if message.channels and not (context_only and is_compaction_message(message)):
             for name, blocks in message.channels.items():
                 if name == GOOGLE_SIGNED_PARTS:
                     continue  # Opaque replay metadata, not additional text.
+                if context_only and (
+                    name in _OPAQUE_CONTEXT_CHANNELS
+                    or (
+                        name.startswith("fast-agent-")
+                        and name != FAST_AGENT_PENDING_MEDIA_ATTACHMENTS
+                    )
+                ):
+                    continue
                 for block in blocks:
                     if _is_image(block):
                         images += 1
@@ -524,58 +578,82 @@ def build_summary_message(
 def _session_persistence_enabled(agent: CompactableAgent) -> bool:
     from fast_agent.context import get_current_context
 
+    # Isolated child agents can share the host context without owning its session.
+    if not getattr(agent, "session_history_persistence_enabled", True):
+        return False
     context = agent.context or get_current_context()
+    if context and context.acp is not None and context.session_manager is None:
+        return False
     config = context.config if context else None
     if config is None:
         return True
     return not config._fast_agent_no_home and config.session_history
 
 
+def _archive_manager(agent: CompactableAgent) -> SessionManager:
+    from fast_agent.context import get_current_context
+    from fast_agent.session import get_session_manager
+
+    context = agent.context or get_current_context()
+    if context is not None and context.session_manager is not None:
+        return context.session_manager
+    return get_session_manager()
+
+
+def _archive_session(agent: CompactableAgent, manager: SessionManager) -> Session:
+    from fast_agent.context import get_current_context
+    from fast_agent.session.identity import (
+        SessionSaveContext,
+        normalize_session_store_scope,
+        resolve_session_for_save,
+    )
+
+    context = agent.context or get_current_context()
+
+    acp_context = context.acp if context else None
+    session_context = SessionSaveContext(
+        acp_session_id=acp_context.session_id if acp_context else None,
+        session_cwd=_resolved_path(acp_context.session_cwd) if acp_context else None,
+        session_store_scope=normalize_session_store_scope(
+            acp_context.session_store_scope if acp_context else "workspace"
+        ),
+        session_store_cwd=_resolved_path(acp_context.session_store_cwd) if acp_context else None,
+    )
+    identity = resolve_session_for_save(
+        current_session=None,
+        get_manager=lambda cwd: _resolve_active_session_manager(manager, cwd),
+        context=session_context,
+        seed_metadata={"agent_name": agent.name},
+    )
+    return identity.session
+
+
+def _summary_owner(
+    agent: CompactableAgent, history: list[PromptMessageExtended]
+) -> AbstractAsyncContextManager[Summary | None]:
+    if _session_persistence_enabled(agent):
+        manager = _archive_manager(agent)
+        if manager.format_version == 9:
+            from fast_agent.session.journal.managed_compaction import summarize
+
+            return summarize(_archive_session(agent, manager), agent, history)
+    return nullcontext()
+
+
 def _archive_history(
     agent: CompactableAgent,
     history: list[PromptMessageExtended],
 ) -> str | None:
-    """Write the pre-compaction history into the active session directory, if any.
-
-    Uses a ``compacted_*`` filename so session history rotation and resume never
-    pick it up; it exists purely as a recoverable archive.
-    """
+    """Publish a legacy v8 archive outside history rotation and resume."""
     try:
-        from fast_agent.context import get_current_context
         from fast_agent.mcp.prompt_serialization import save_messages
-        from fast_agent.session import get_session_manager
-        from fast_agent.session.identity import (
-            SessionSaveContext,
-            normalize_session_store_scope,
-            resolve_session_for_save,
-        )
 
-        context = agent.context or get_current_context()
         if not _session_persistence_enabled(agent):
             return None
-        manager = context.session_manager if context is not None else None
-        if manager is None:
-            manager = get_session_manager()
-
-        acp_context = context.acp if context else None
-        session_context = SessionSaveContext(
-            acp_session_id=acp_context.session_id if acp_context else None,
-            session_cwd=_resolved_path(acp_context.session_cwd) if acp_context else None,
-            session_store_scope=normalize_session_store_scope(
-                acp_context.session_store_scope if acp_context else "workspace"
-            ),
-            session_store_cwd=_resolved_path(acp_context.session_store_cwd)
-            if acp_context
-            else None,
-        )
-        identity = resolve_session_for_save(
-            current_session=None,
-            get_manager=lambda cwd: _resolve_active_session_manager(manager, cwd),
-            context=session_context,
-            seed_metadata={"agent_name": agent.name},
-        )
-        session = identity.session
-
+        manager = _archive_manager(agent)
+        if manager.format_version != 8:
+            raise ValueError("file archives require a v8 session")
+        session = _archive_session(agent, manager)
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         safe_agent = "".join(c if c.isalnum() or c in "-_" else "_" for c in agent.name)
         filename = f"compacted_{stamp}_{uuid.uuid4().hex}_{safe_agent}.json"
@@ -590,7 +668,7 @@ def _archive_history(
             os.link(temporary, filepath)
         finally:
             temporary.unlink(missing_ok=True)
-        manager.set_current_session(session)
+        session.manager.set_current_session(session)
         return str(filepath)
     except RuntimeError as exc:
         if "session manager" in str(exc).lower():
@@ -922,6 +1000,7 @@ async def compact_conversation(
     summary_tools: list[Tool] | None = None,
     on_start: Callable[[], None] | None = None,
     trigger: str | None = None,
+    before_summary: Callable[[], Awaitable[None]] | None = None,
 ) -> CompactionResult:
     """
     Compact the agent's history into a checkpoint summary plus recent turns.
@@ -963,87 +1042,100 @@ async def compact_conversation(
             f"{prompt_text}\n\nAdditional focus for this summary:\n{instructions.strip()}"
         )
 
-    if on_start is not None:
-        # Planning succeeded: compaction will now call the model.
-        on_start()
-    summary_source = plan.templates + plan.compact_region
-    # Keep summary work (including retries) distinct from the committed
-    # context change. Even an unavailable archive cannot undo the inference.
-    with trace.child(agent.name, reason="compaction") as summary_id:
-        if uses_native_compaction(llm, settings, instructions=instructions):
-            checkpoint = await _native_checkpoint(llm, summary_source)
-        else:
-            checkpoint = await _client_summary(
-                llm,
-                summary_source,
-                request_text,
-                prompt_text,
-                context_window=context_window,
-                tools=summary_tools,
-            )
+    if before_summary is not None:
+        # A durable owner must admit the request after planning, before dispatch.
+        await before_summary()
+    async with _summary_owner(agent, history) as summary:
+        if on_start is not None:
+            # Planning succeeded: compaction will now call the model.
+            on_start()
+        summary_source = plan.templates + plan.compact_region
+        # Keep summary work (including retries) distinct from the committed
+        # context change. Even an unavailable archive cannot undo the inference.
+        with trace.child(agent.name, reason="compaction") as summary_id:
+            if uses_native_compaction(llm, settings, instructions=instructions):
+                checkpoint = await _native_checkpoint(llm, summary_source)
+            else:
+                checkpoint = await _client_summary(
+                    llm,
+                    summary_source,
+                    request_text,
+                    prompt_text,
+                    context_window=context_window,
+                    tools=summary_tools,
+                )
 
-    archive_file = _archive_history(agent, history)
-    if archive_file is None and _session_persistence_enabled(agent):
-        raise CompactionError("Compaction archive failed; history unchanged.")
-    archive_name = Path(archive_file).name if archive_file else None
-    summary_text = checkpoint.visible_text(archive_name)
+        archive_file = None
+        if summary is None and _session_persistence_enabled(agent):
+            archive_file = _archive_history(agent, history)
+            if archive_file is None:
+                raise CompactionError("Compaction archive failed; history unchanged.")
+        archive_name = Path(archive_file).name if archive_file else None
+        summary_text = checkpoint.visible_text("session journal" if summary else archive_name)
 
-    summary_message = build_summary_message(
-        summary_text,
-        strategy=checkpoint.strategy,
-        provider_channels=checkpoint.provider_channels,
-        prompt_text=checkpoint.prompt_text,
-        instructions=instructions,
-        messages_compacted=len(plan.compact_region),
-        tokens_before=tokens_before,
-        context_window=context_window,
-        model=usage.model if usage else None,
-        trigger=trigger,
-        archive_metadata={
-            "archive_file": archive_name,
-            "archive_sha256": (
-                hashlib.sha256(Path(archive_file).read_bytes()).hexdigest()
-                if archive_file
-                else None
-            ),
-            "template_messages": len(plan.templates),
-            "retained_messages": len(plan.retained),
-            "retained_prompt_index": plan.retained_prompt_index,
-            "retained_prompt_messages": len(plan.retained_prompt),
-            # Keeps the conversation's turn count stable across compaction.
-            "turns_compacted": total_user_turns(history)
-            - total_user_turns(plan.templates + plan.retained),
-            "checkpoint_bytes": checkpoint.checkpoint_bytes,
-            # The summarization call is a real model call: keep its request and
-            # response (with usage/timing channels) so exports can account for it.
-            "summary_request": checkpoint.request_text,
-            "summary_response": _audit_response(checkpoint.response),
-        },
-    )
-
-    new_history = plan.templates + [summary_message] + plan.retained
-    agent.load_message_history(new_history)
-
-    # Opaque checkpoint payloads are far smaller in tokens than their encrypted text.
-    estimate_history = (
-        plan.templates
-        + [_without_channels(summary_message, checkpoint.provider_channels)]
-        + plan.retained
-    )
-    tokens_after_estimate = estimate_tokens(estimate_history) + pending_context_tokens
-    if usage is not None:
-        usage.set_context_estimate(tokens_after_estimate)
-
-    if summary_id is not None:
-        trace.compacted(
-            summary_id,
-            plan=plan,
-            trigger=trigger,
-            strategy=checkpoint.strategy.value,
-            summary=checkpoint.text if checkpoint.strategy == CompactionStrategy.SUMMARY else None,
+        summary_message = build_summary_message(
+            summary_text,
+            strategy=checkpoint.strategy,
+            provider_channels=checkpoint.provider_channels,
+            prompt_text=checkpoint.prompt_text,
+            instructions=instructions,
+            messages_compacted=len(plan.compact_region),
             tokens_before=tokens_before,
-            tokens_after_estimate=tokens_after_estimate,
+            context_window=context_window,
+            model=usage.model if usage else None,
+            trigger=trigger,
+            archive_metadata={
+                "archive_file": archive_name,
+                "archive_sha256": (
+                    hashlib.sha256(Path(archive_file).read_bytes()).hexdigest()
+                    if archive_file
+                    else None
+                ),
+                "template_messages": len(plan.templates),
+                "retained_messages": len(plan.retained),
+                "retained_prompt_index": plan.retained_prompt_index,
+                "retained_prompt_messages": len(plan.retained_prompt),
+                # Keeps the conversation's turn count stable across compaction.
+                "turns_compacted": total_user_turns(history)
+                - total_user_turns(plan.templates + plan.retained),
+                "checkpoint_bytes": checkpoint.checkpoint_bytes,
+                # The summarization call is a real model call: keep its request and
+                # response (with usage/timing channels) so exports can account for it.
+                "summary_request": checkpoint.request_text,
+                "summary_response": _audit_response(checkpoint.response),
+            },
         )
+
+        new_history = plan.templates + [summary_message] + plan.retained
+
+        # Usage on the side call measures a different input (the compact region),
+        # not the new conversation with the checkpoint and its retained tail.
+        tokens_after_estimate = estimate_restored_context(new_history) + pending_context_tokens
+
+        def install() -> None:
+            agent.load_message_history(new_history)
+            if usage is not None:
+                usage.set_context_estimate(tokens_after_estimate)
+
+            if summary_id is not None:
+                trace.compacted(
+                    summary_id,
+                    plan=plan,
+                    trigger=trigger,
+                    strategy=checkpoint.strategy.value,
+                    summary=checkpoint.text
+                    if checkpoint.strategy == CompactionStrategy.SUMMARY
+                    else None,
+                    tokens_before=tokens_before,
+                    tokens_after_estimate=tokens_after_estimate,
+                )
+
+        if summary is not None:
+            await summary.compact(
+                new_history, reactive=trigger == "reactive_overflow", install=install
+            )
+        else:
+            install()
 
     logger.info(
         "Compacted conversation history",

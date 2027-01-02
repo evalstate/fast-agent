@@ -203,7 +203,7 @@ class CommonAgentOptions:
         return typer.Option(
             None,
             "--home",
-            help="Use PATH as the fast-agent home itself (contains agent-cards/, sessions/, etc.)",
+            help="Use PATH as the fast-agent home itself (agent cards, sessions, etc.)",
         )
 
     @staticmethod

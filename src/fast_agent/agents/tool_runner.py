@@ -29,6 +29,7 @@ from fast_agent.core.queued_input import (
     take_applied_steering,
     take_queued_messages,
 )
+from fast_agent.core.turn_scope import is_isolated_turn, managed_turn, use_history
 from fast_agent.history.turns import tool_loop_message
 from fast_agent.integrations.hc_children import is_hc_message
 from fast_agent.interfaces import (
@@ -43,6 +44,7 @@ from fast_agent.mcp.definition_tags import (
     set_active_prepared_tool_tags,
 )
 from fast_agent.mcp.helpers.content_helpers import text_content
+from fast_agent.session.locking import SessionClosedError
 from fast_agent.trace.runtime import copy_for_inference, current_staging, exclude_tool_errors
 from fast_agent.types import PromptMessageExtended, RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
@@ -229,8 +231,10 @@ class ToolRunner:
         if staged is not None:
             return staged
 
-        self._maybe_fold_managed_process_poll_history()
-        await self._maybe_auto_compact_before_followup_llm()
+        isolated = is_isolated_turn(self._agent)
+        if not isolated:
+            self._maybe_fold_managed_process_poll_history()
+            await self._maybe_auto_compact_before_followup_llm()
         await self._ensure_tools_ready()
         # Only consume input on a continuation, after all tool results have been
         # staged. Never insert user messages between tool calls and their results.
@@ -239,7 +243,7 @@ class ToolRunner:
             self._append_input_message(text)
 
         # Draining into an existing turn doesn't spend a wake turn.
-        if isinstance(self._agent, BackgroundWakeCapable):
+        if not isolated and isinstance(self._agent, BackgroundWakeCapable):
             wake = self._agent.background_wake
             if any(not is_hc_message(text) for text in queued_messages):
                 wake.reset_wake_budget()
@@ -249,9 +253,16 @@ class ToolRunner:
                 report_background_wake_delivery(self._agent, wake_message)
 
         await self._run_before_llm_hook()
+        # Durability is not a best-effort hook: admission must finish before
+        # provider dispatch and a tool request before the next iteration.
+        turn = managed_turn(self._agent)
+        if turn is not None:
+            await turn.before(self, self._delta_messages)
         assistant_message = await self._call_llm()
         await self._run_after_llm_hook(assistant_message)
         self._apply_assistant_message_state(assistant_message)
+        if turn is not None:
+            await turn.response(self, assistant_message)
 
         return assistant_message
 
@@ -260,6 +271,8 @@ class ToolRunner:
         message = self._delta_messages[-1]
         self._turn_messages.append(message)
         self._pending_input_messages.append(message)
+        if turn := managed_turn(self._agent):
+            turn.queued.append(message)
 
     async def _prepare_next_llm_step(self) -> PromptMessageExtended | None:
         staged = self._consume_staged_terminal_response()
@@ -270,6 +283,8 @@ class ToolRunner:
             raise StopAsyncIteration
 
         await self._ensure_tool_response_staged()
+        if self._done and (turn := managed_turn(self._agent)):
+            await turn.terminal_tools(passthrough=self._staged_terminal_response is not None)
 
         staged = self._consume_staged_terminal_response()
         if staged is not None:
@@ -695,7 +710,8 @@ class ToolRunner:
         # Managed-process polls return to the model before the cache lapses, and
         # an agent that keeps no history has no conversation to re-send.
         if (
-            not isinstance(agent, LlmAgent)
+            is_isolated_turn(agent)
+            or not isinstance(agent, LlmAgent)
             or not agent.config.use_history
             or tool_use_requests_process_poll(tool_request)
         ):
@@ -730,11 +746,17 @@ class ToolRunner:
                     catalog_owner=self._agent if self._listed_tools_for_step else None,
                 )
                 try:
+                    if turn := managed_turn(self._agent):
+                        turn.dispatch()
                     tool_message = await self._agent.run_tools(
                         self._pending_tool_request, request_params=self._request_params
                     )
                 finally:
                     reset_active_prepared_tool_tags(tag_token)
+        except SessionClosedError:
+            # A lease was lost while waiting for a hook. Do not turn that
+            # into a synthetic tool result and dispatch another inference.
+            raise
         except Exception as exc:
             tool_calls = self._pending_tool_request.tool_calls or {}
             tool_call_ids = list(tool_calls.keys())
@@ -756,6 +778,8 @@ class ToolRunner:
         # Record completion even if the next LLM call never persists this input.
         tool_message.ensure_timestamp()
         self._pending_tool_response = tool_message
+        if turn := managed_turn(self._agent):
+            await turn.after_tools(self, tool_message)
 
         if self._hooks.after_tool_call is not None:
             before = trace.observation_snapshot(tool_message)
@@ -823,8 +847,32 @@ class ToolRunner:
     def last_message(self) -> PromptMessageExtended | None:
         return self._last_message
 
-    def _stage_tool_response(self, tool_message: PromptMessageExtended) -> None:
+    @staticmethod
+    def split_tool_response(tool_message: PromptMessageExtended) -> list[PromptMessageExtended]:
+        """Use the same user/media split for normal delivery and interrupted turns."""
         staged_messages = [tool_message]
+        channels = tool_message.channels
+        if channels and FAST_AGENT_PENDING_MEDIA_ATTACHMENTS in channels:
+            pending_media = channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
+            visible_channels = dict(channels)
+            del visible_channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
+            staged_messages = [
+                tool_message.model_copy(update={"channels": visible_channels or None}),
+                PromptMessageExtended(
+                    role="user",
+                    content=list(pending_media),
+                    channels={
+                        FAST_AGENT_TOOL_MEDIA_MESSAGE: [
+                            TextContent(type="text", text="Tool media continuation")
+                        ]
+                    },
+                ),
+            ]
+
+        return staged_messages
+
+    def _stage_tool_response(self, tool_message: PromptMessageExtended) -> None:
+        staged_messages = self.split_tool_response(tool_message)
         channels = tool_message.channels
         if channels and FAST_AGENT_PENDING_MEDIA_ATTACHMENTS in channels:
             pending_media = channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
@@ -851,21 +899,6 @@ class ToolRunner:
                     ),
                     call_ids=list(tool_message.tool_results or {}),
                 )
-            visible_channels = dict(channels)
-            del visible_channels[FAST_AGENT_PENDING_MEDIA_ATTACHMENTS]
-            staged_messages = [
-                tool_message.model_copy(update={"channels": visible_channels or None}),
-                PromptMessageExtended(
-                    role="user",
-                    content=list(pending_media),
-                    channels={
-                        FAST_AGENT_TOOL_MEDIA_MESSAGE: [
-                            TextContent(type="text", text="Tool media continuation")
-                        ]
-                    },
-                ),
-            ]
-
         if self._use_history_enabled():
             self._delta_messages = staged_messages
         else:
@@ -926,12 +959,7 @@ class ToolRunner:
         return staged
 
     def _use_history_enabled(self) -> bool:
-        if (
-            self._request_params is not None
-            and "use_history" in self._request_params.model_fields_set
-        ):
-            return self._request_params.use_history
-        return self._agent.config.use_history
+        return use_history(self._request_params, default=self._agent.config.use_history)
 
     def _passthrough_enabled(self) -> bool:
         if self._request_params is None:

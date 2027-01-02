@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -30,6 +29,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.session import Session
 
 
 class _ProviderStub:
@@ -104,11 +104,8 @@ class _FakeMcpAgent:
         self._attached_servers.append(server_name)
 
 
-def _write_snapshot(session_dir: Path, snapshot: SessionSnapshot) -> None:
-    (session_dir / "session.json").write_text(
-        json.dumps(snapshot.model_dump(mode="json"), indent=2),
-        encoding="utf-8",
-    )
+def _save_continuation(session: Session, snapshot: SessionSnapshot) -> None:
+    session.patch_snapshot(lambda draft: setattr(draft, "continuation", snapshot.continuation))
 
 
 def test_capture_persists_only_credential_free_http_and_sse_servers(tmp_path: Path) -> None:
@@ -285,7 +282,7 @@ async def test_hydrate_restores_missing_http_and_sse_servers_and_prefers_registr
             },
         ),
     )
-    _write_snapshot(session.directory, snapshot)
+    _save_continuation(session, snapshot)
 
     persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
@@ -372,7 +369,7 @@ async def test_hydrate_revalidates_tampered_persisted_http_mcp_server_urls(
             },
         ),
     )
-    _write_snapshot(session.directory, snapshot)
+    _save_continuation(session, snapshot)
 
     persisted_session = manager.load_session(session.session_id)
     assert persisted_session is not None
@@ -464,7 +461,7 @@ async def test_ambient_hf_space_auth_header_is_persisted_without_secrets_and_rea
     assert persisted[0].url == space_url
     assert "hf_test_ambient_token" not in snapshot.model_dump_json()
 
-    _write_snapshot(session.directory, snapshot)
+    _save_continuation(session, snapshot)
     runtime_agent = _FakeMcpAgent(registered_servers={})
     result = await SessionHydrator().hydrate_session(
         session=session,

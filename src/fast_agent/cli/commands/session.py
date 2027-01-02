@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import typer
 
 from fast_agent.cli.command_support import ensure_context_object
+from fast_agent.cli.commands.journal import _command as _journal_command
+from fast_agent.cli.commands.journal import app as journal_app
 from fast_agent.cli.home_helpers import resolve_home_option
 from fast_agent.session import SessionManager
 from fast_agent.session.locking import SessionCheckpointBusyError
@@ -15,11 +18,53 @@ app = typer.Typer(
     help="Maintain persisted sessions.",
     add_completion=False,
 )
+app.add_typer(journal_app, name="journal")
 
 
 @app.callback()
 def session() -> None:
     """Maintain persisted sessions."""
+
+
+@app.command()
+def migrate(
+    ctx: typer.Context,
+    apply: bool = typer.Option(
+        False, "--apply", help="Copy eligible sessions instead of previewing."
+    ),
+) -> None:
+    """Preview copying closed, single-agent v4–8 checkpoints to v9 on POSIX.
+
+    Copies verified history, linked archives, sandbox state and safe display
+    metadata, not live connections or runtime configuration. Keeps public IDs
+    and leaves originals unchanged. Never overwrites a v9 ID or recreates a
+    previously migrated session. Use session journal import for a separate
+    copy or to select one agent explicitly.
+    """
+    from fast_agent.session.journal.bulk import migrate_sessions
+
+    async def run(home: Path, workspace: Path) -> None:
+        copied = skipped = 0
+        verb = "Copied" if apply else "Would copy"
+        typer.echo(
+            "Migration keeps supported model and PTC startup hints when available. "
+            "It does not restore saved agent instructions, sampling settings (such as temperature), "
+            "shell settings, tool permissions, credentials, or endpoint configuration. "
+            "Other model query options are omitted."
+        )
+        async for result in migrate_sessions(home, workspace=workspace, apply=apply):
+            if result.skipped:
+                skipped += 1
+                typer.echo(f"Skipped {result.session_id!r}: {result.skipped}")
+            else:
+                copied += 1
+                typer.echo(f"{verb} {result.session_id}")
+        typer.echo(f"{verb} {copied}; skipped {skipped}. Originals unchanged.")
+        if not apply:
+            typer.echo("Preview only. Run fast-agent session migrate --apply to copy.")
+
+    with _journal_command(ctx) as host:
+        asyncio.run(run(host.home, host.workspace))
 
 
 @app.command()

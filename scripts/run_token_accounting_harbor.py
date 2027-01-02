@@ -110,7 +110,10 @@ def _build_wheel(output_root: Path) -> Path:
 
 
 def _agent_env() -> dict[str, str]:
-    return {name: f"${{{name}}}" for name in CREDENTIALS if os.environ.get(name)}
+    # The exported trial must include the v8 history files used by validate_artifacts.
+    env = {name: f"${{{name}}}" for name in CREDENTIALS if os.environ.get(name)}
+    env["FAST_AGENT_SESSION_FORMAT"] = "8"
+    return env
 
 
 def _config(
@@ -193,6 +196,7 @@ def _export_session(
         ],
         cwd=REPO_ROOT,
         log_path=log_path,
+        env={**os.environ, "FAST_AGENT_SESSION_FORMAT": "8"},
     )
 
 

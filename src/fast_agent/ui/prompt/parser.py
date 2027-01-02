@@ -50,6 +50,7 @@ from fast_agent.ui.command_payloads import (
     ForkSessionCommand,
     HashAgentCommand,
     HelpersCommand,
+    HistoryBranchCommand,
     HistoryFixCommand,
     HistoryReviewCommand,
     HistoryRewindCommand,
@@ -415,6 +416,18 @@ def _history_review_payload_from_intent(
     )
 
 
+def _history_branch_payload_from_intent(intent: HistoryActionIntent) -> CommandPayload:
+    if intent.action == "branches" and not intent.argument:
+        return HistoryBranchCommand(action="list")
+    if intent.action == "branch":
+        match (intent.argument or "").split():
+            case ["show", branch]:
+                return HistoryBranchCommand(action="show", branch=branch)
+            case ["switch", branch]:
+                return HistoryBranchCommand(action="switch", branch=branch)
+    return CommandError(message="Usage: /history branches | /history branch show|switch <id>")
+
+
 def _history_rewind_payload_from_intent(
     turn_index: int | None,
     turn_error: str | None,
@@ -457,6 +470,8 @@ _HISTORY_PAYLOAD_FACTORIES: dict[
         intent.turn_index,
         intent.turn_error,
     ),
+    "branches": _history_branch_payload_from_intent,
+    "branch": _history_branch_payload_from_intent,
     "rewind": lambda intent: _history_rewind_payload_from_intent(
         intent.turn_index,
         intent.turn_error,

@@ -214,7 +214,8 @@ Custom Harness-backed A2A servers choose their own session mapping. The research
 example maps A2A `context_id` directly to harness `session_id`, so a refinement
 reply and the later research task share one fast-agent session. In that example,
 session files are stored under
-`examples/a2a/research/.fast-agent/sessions/`; both research AgentCards use
+`examples/a2a/research/.fast-agent/sessions-v9/` on POSIX by default
+(`sessions/` for v8); both research AgentCards use
 `use_history: false`, so the session identity is stable without accumulating
 model chat history.
 

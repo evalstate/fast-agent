@@ -48,6 +48,14 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 
+def _local_id(address: str) -> str:
+    if "/" not in address:
+        return address
+    version, scope, name, instance = address.split("/")
+    assert version == "acp-v9" and len(scope) == 64 and len(instance) == 32
+    return name
+
+
 def _as_object_dict(value: object) -> dict[str, object] | None:
     if not isinstance(value, dict):
         return None
@@ -122,7 +130,7 @@ async def _connected_agent(
 
 @contextmanager
 def _seeded_session_store(
-    cwd: Path, home: Path | str, *, export_home: bool = False
+    cwd: Path, home: Path | str, *, export_home: bool = False, legacy: bool = False
 ) -> Generator[SessionManager]:
     """Yield a SessionManager rooted at ``cwd`` for seeding sessions before the server starts."""
     original_cwd = Path.cwd()
@@ -133,7 +141,7 @@ def _seeded_session_store(
     session_manager_module._session_manager = None
     manager = None
     try:
-        manager = SessionManager(cwd=cwd, home_override=home)
+        manager = SessionManager(cwd=cwd, home_override=home, session_format=8 if legacy else None)
         yield manager
     finally:
         if manager is not None:
@@ -227,14 +235,74 @@ async def test_acp_new_session_response_precedes_its_available_commands(tmp_path
 
 
 @pytest.mark.integration
-async def test_acp_prompt_saves_session_history(
+@pytest.mark.skipif(os.name != "posix", reason="POSIX journal")
+async def test_default_acp_journal_reopens_without_claiming_v8_ids(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    cwd = str(tmp_path)
+    cmd = [*_serve_cmd(), "--home", str(home)]
+    async with _connected_agent(cmd, cwd=tmp_path) as (connection, _):
+        address = (await connection.new_session(cwd=cwd, mcp_servers=[])).session_id
+        await connection.prompt(session_id=address, prompt=[TextContentBlock(text="journal turn")])
+
+    name = _local_id(address)
+    journal = home / "sessions-v9" / name
+    assert json.loads((journal / "session.json").read_bytes())["version"] == 9
+    assert not list(journal.glob("history_*.json"))
+    assert not (home / "sessions").exists()
+    with _seeded_session_store(tmp_path, home, legacy=True) as manager:
+        manager.create_session_with_id(name).set_title("Legacy session")
+
+    async with _connected_agent(cmd, cwd=tmp_path) as (connection, client):
+        [listed] = (await connection.list_sessions(cwd=cwd)).sessions
+        assert listed.session_id == address
+        with pytest.raises(RequestError) as exc:
+            await connection.load_session(session_id=name, cwd=cwd, mcp_servers=[])
+        assert exc.value.code == -32002
+        await connection.load_session(session_id=address, cwd=cwd, mcp_servers=[])
+        assert "journal turn" in str(client.notifications)
+        assert all(note["session_id"] == address for note in client.notifications)
+
+    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_SESSION_FORMAT": "8"}) as (
+        connection,
+        _,
+    ):
+        [legacy] = (await connection.list_sessions(cwd=cwd)).sessions
+        assert legacy.session_id == name and legacy.title == "Legacy session"
+        with pytest.raises(RequestError) as exc:
+            await connection.resume_session(session_id=address, cwd=cwd, mcp_servers=[])
+        assert exc.value.code == -32002
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="POSIX journal")
+async def test_live_acp_journal_rejects_a_second_writer(tmp_path: Path) -> None:
+    cmd = _serve_cmd()
+    cwd = str(tmp_path)
+    async with _connected_agent(cmd, cwd=tmp_path) as (owner, _):
+        address = (await owner.new_session(cwd=cwd, mcp_servers=[])).session_id
+        assert address.startswith("acp-v9/")
+        await owner.prompt(session_id=address, prompt=[TextContentBlock(text="owner prompt")])
+        async with _connected_agent(cmd, cwd=tmp_path) as (contender, client):
+            with pytest.raises(RequestError) as exc:
+                await contender.resume_session(session_id=address, cwd=cwd, mcp_servers=[])
+            assert exc.value.code == -31900
+            assert exc.value.data and exc.value.data["sessionId"] == address
+            assert client.notifications == []
+        await owner.prompt(session_id=address, prompt=[TextContentBlock(text="continued")])
+
+
+@pytest.mark.integration
+async def test_acp_prompt_saves_v8_session_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     cmd = _serve_cmd(name="fast-agent-acp-session-test")
 
-    async with _connected_agent(cmd) as (connection, client):
+    async with _connected_agent(cmd, env={"FAST_AGENT_SESSION_FORMAT": "8"}) as (
+        connection,
+        client,
+    ):
         session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
         prompt_text = "session history integration test"
         await connection.prompt(
@@ -304,10 +372,10 @@ async def test_acp_prompt_saves_session_history_in_workspace_store_for_session_c
         await _wait_for_session_info_update(client, session_response.session_id)
         listed = await connection.list_sessions(cwd=str(session_cwd))
 
-    session_dir = session_cwd / ".fast-agent" / "sessions" / session_response.session_id
-    assert session_dir.exists()
-    metadata = json.loads((session_dir / "session.json").read_text())
-    assert metadata["continuation"]["cwd"] == str(session_cwd.resolve())
+    with _seeded_session_store(session_cwd, ".fast-agent") as manager:
+        [stored] = manager.list_sessions()
+        assert stored.session_id == _local_id(session_response.session_id)
+        assert stored.snapshot.continuation.cwd == str(session_cwd.resolve())
     assert any(info.session_id == session_response.session_id for info in listed.sessions)
 
 
@@ -339,11 +407,11 @@ async def test_acp_prompt_saves_session_history_in_configured_home(
         await _wait_for_session_info_update(client, session_response.session_id)
         listed = await connection.list_sessions(cwd=str(session_cwd))
 
-    session_dir = session_cwd / ".custom-fast-agent" / "sessions" / session_response.session_id
-    assert session_dir.exists()
-    assert not (session_cwd / ".fast-agent" / "sessions" / session_response.session_id).exists()
-    metadata = json.loads((session_dir / "session.json").read_text())
-    assert metadata["continuation"]["cwd"] == str(session_cwd.resolve())
+    with _seeded_session_store(session_cwd, ".custom-fast-agent") as manager:
+        [stored] = manager.list_sessions()
+        assert stored.session_id == _local_id(session_response.session_id)
+        assert stored.snapshot.continuation.cwd == str(session_cwd.resolve())
+    assert not list((session_cwd / ".fast-agent").glob("sessions*/*/session.json"))
     assert any(info.session_id == session_response.session_id for info in listed.sessions)
 
 
@@ -422,9 +490,15 @@ async def test_acp_prompt_emits_session_info_update_when_only_updated_at_changes
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("version", [8, 9])
 async def test_acp_session_resume_emits_current_mode_update(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: int,
 ) -> None:
+    if version == 9 and os.name != "posix":
+        pytest.skip("POSIX journal")
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", str(version))
     alpha_card = _write_agent_card(tmp_path / "cards", "alpha")
     beta_card = _write_agent_card(tmp_path / "cards", "beta", default=True)
 
@@ -442,13 +516,22 @@ async def test_acp_session_resume_emits_current_mode_update(
 
     cmd = _serve_cmd(agent_cards=(alpha_card, beta_card))
 
-    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_HOME": str(home)}) as (
-        connection,
-        client,
-    ):
-        session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
+    env = {"FAST_AGENT_HOME": str(home), "FAST_AGENT_SESSION_FORMAT": str(version)}
+    async with _connected_agent(cmd, cwd=tmp_path, env=env) as (connection, client):
+        if version == 8:
+            # Legacy ACP permits importing a saved checkpoint into another tab.
+            address = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
+        else:
+            # A v9 attachment owns exactly one journal. Open it via ACP, switch
+            # to beta, then ask the slash command to restore the persisted mode.
+            [listed] = (await connection.list_sessions(cwd=str(tmp_path))).sessions
+            address = listed.session_id
+            assert _local_id(address) == session.session_id
+            await connection.load_session(session_id=address, cwd=str(tmp_path), mcp_servers=[])
+            await connection.set_session_mode(session_id=address, mode_id="beta")
+            client.notifications.clear()
         await connection.prompt(
-            session_id=session_response.session_id,
+            session_id=address,
             prompt=[TextContentBlock(text=f"/session resume {session.session_id}")],
         )
 
@@ -481,7 +564,9 @@ async def test_acp_session_list_returns_saved_sessions(
 
     assert response.sessions
     assert session is not None
-    matching = [info for info in response.sessions if info.session_id == session.session_id]
+    matching = [
+        info for info in response.sessions if _local_id(info.session_id) == session.session_id
+    ]
     assert matching
     assert matching[0].title == "ACP list test"
     assert Path(matching[0].cwd) == tmp_path.resolve()
@@ -506,7 +591,9 @@ async def test_acp_session_list_reads_workspace_scoped_sessions_when_server_runs
 
     assert response.sessions
     assert session is not None
-    matching = [info for info in response.sessions if info.session_id == session.session_id]
+    matching = [
+        info for info in response.sessions if _local_id(info.session_id) == session.session_id
+    ]
     assert matching
     assert matching[0].title == "Workspace scoped list"
     assert Path(matching[0].cwd) == session_cwd.resolve()
@@ -528,7 +615,9 @@ async def test_acp_list_sessions_includes_only_known_workspace_stores(tmp_path: 
             session_id=hidden_session.session_id,
             prompt=[TextContentBlock(text="unknown workspace")],
         )
-    assert (unknown / ".fast-agent" / "sessions" / hidden_session.session_id).is_dir()
+    with _seeded_session_store(unknown, ".fast-agent") as manager:
+        [stored] = manager.list_sessions()
+        assert stored.session_id == _local_id(hidden_session.session_id)
 
     async with _connected_agent(cmd, cwd=launch) as (connection, _):
         expected = {}
@@ -574,14 +663,16 @@ async def test_acp_load_session_streams_history(
         connection,
         client,
     ):
+        [listed] = (await connection.list_sessions(cwd=str(tmp_path))).sessions
+        assert session.session_id == _local_id(listed.session_id)
         await connection.load_session(
-            session_id=session.session_id,
+            session_id=listed.session_id,
             cwd=str(tmp_path),
             mcp_servers=[],
         )
 
     updates = [
-        note["update"] for note in client.notifications if note["session_id"] == session.session_id
+        note["update"] for note in client.notifications if note["session_id"] == listed.session_id
     ]
     update_types = [_get_session_update_type(update) for update in updates]
     assert "user_message_chunk" in update_types
@@ -659,12 +750,11 @@ async def test_acp_load_replays_tool_turn_after_restart_but_resume_does_not(
         await _wait_for_session_updates(client, session_id)
         assert result_text not in str(client.notifications)
 
-    history_files = (tmp_path / "home" / "sessions" / session_id).glob("*.json")
-    assert any(
-        result_text in payload and "continue after restart" in payload
-        for path in history_files
-        if (payload := path.read_text())
-    )
+    async with _connected_agent(cmd, **spawn) as (connection, client):
+        await connection.load_session(session_id=session_id, cwd=str(tmp_path), mcp_servers=[])
+        assert result_text in str(client.notifications)
+        assert "continue after restart" in str(client.notifications)
+        assert client.file_reads == []
 
 
 @pytest.mark.integration
@@ -773,7 +863,7 @@ server.run()
 async def test_acp_restore_reports_unreadable_history_instead_of_success(tmp_path: Path) -> None:
     home = tmp_path / ".fast-agent"
     alpha_card = _write_agent_card(tmp_path / "cards", "alpha", default=True)
-    with _seeded_session_store(tmp_path, home) as manager:
+    with _seeded_session_store(tmp_path, home, legacy=True) as manager:
         session = manager.create_session(metadata={"title": "Corrupt history"})
         messages = [
             PromptMessageExtended(
@@ -786,7 +876,10 @@ async def test_acp_restore_reports_unreadable_history_instead_of_success(tmp_pat
         (session.directory / history_name).write_text("{ invalid JSON")
 
     cmd = _serve_cmd(agent_cards=(alpha_card,))
-    async with _connected_agent(cmd, cwd=tmp_path) as (connection, client):
+    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_SESSION_FORMAT": "8"}) as (
+        connection,
+        client,
+    ):
         for method in (connection.load_session, connection.resume_session):
             with pytest.raises(RequestError) as exc_info:
                 await method(session_id=session.session_id, cwd=str(tmp_path), mcp_servers=[])
@@ -826,15 +919,17 @@ async def test_acp_load_session_reads_workspace_scoped_session_when_server_runs_
     cmd = _serve_cmd(name="fast-agent-acp-session-load-workspace-scope", agent_cards=(alpha_card,))
 
     async with _connected_agent(cmd, cwd=server_cwd) as (connection, client):
+        [listed] = (await connection.list_sessions(cwd=str(session_cwd))).sessions
+        assert session.session_id == _local_id(listed.session_id)
         await connection.load_session(
-            session_id=session.session_id,
+            session_id=listed.session_id,
             cwd=str(session_cwd),
             mcp_servers=[],
         )
-        await _wait_for_session_updates(client, session.session_id)
+        await _wait_for_session_updates(client, listed.session_id)
 
     updates = [
-        note["update"] for note in client.notifications if note["session_id"] == session.session_id
+        note["update"] for note in client.notifications if note["session_id"] == listed.session_id
     ]
     user_texts = [
         _get_update_text(update)

@@ -326,10 +326,20 @@ def session_worker_totals(
 
 
 def session_totals(
-    main: Sequence[TurnUsage], workers: Sequence[DelegatedReceiptEntry]
+    main: Sequence[TurnUsage],
+    workers: Sequence[DelegatedReceiptEntry],
+    *,
+    missing_receipts: int = 0,
 ) -> tuple[PricedRollup, _TokenTotals]:
-    """The session header and the next receipt must use the same worker subtotals."""
-    price = aggregate_priced([aggregate_priced_attempts(main), *(row.price for row in workers)])
+    """Roll up observed usage and count missing receipts without estimating tokens or cost."""
+    prices = [aggregate_priced_attempts(main), *(row.price for row in workers)]
+    if missing_receipts:
+        prices.append(
+            PricedRollup(
+                None, "unpriced", unpriced_calls=missing_receipts, total_calls=missing_receipts
+            )
+        )
+    price = aggregate_priced(prices)
     tokens = _token_totals(main)
     return price, _TokenTotals(
         input_tokens=tokens.input_tokens + sum(row.input_tokens for row in workers),

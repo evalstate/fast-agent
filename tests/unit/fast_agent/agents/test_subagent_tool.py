@@ -59,16 +59,18 @@ from fast_agent.llm.usage_tracking import (
 from fast_agent.mcp.helpers.content_helpers import get_text, text_content
 from fast_agent.mcp.mcp_aggregator import MCPAttachOptions, MCPAttachResult
 from fast_agent.mcp.prompt import Prompt
+from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.mcp_server_registry import ServerRegistry
 from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.session import (
     Session,
     SessionChildLinkSnapshot,
     SessionManager,
-    load_session_snapshot,
     reset_session_manager,
     set_session_manager,
+    summarize_session_histories,
 )
+from fast_agent.session.journal.application import read_messages
 from fast_agent.session.trace_export_atif import AtifRunSource, build_atif_trajectory
 from fast_agent.tools.execution_environment import TemporaryArtifact
 from fast_agent.tools.invocation_context import outer_tool_call_id
@@ -83,8 +85,18 @@ if TYPE_CHECKING:
     from acp import AgentSideConnection
 
     from fast_agent.mcp.app_integrations import AppServerConfig
+    from fast_agent.session import StoredSession
+    from fast_agent.session.format import SessionVersion
     from fast_agent.tools.execution_environment import ShellEnvironment
     from fast_agent.ui.terminal_images.renderer import ImageRenderItem
+
+
+def _child_history(child: "StoredSession", agent: str) -> list[PromptMessageExtended]:
+    if child.snapshot.schema_version == 9:
+        return read_messages(child.directory, agent)
+    filename = child.snapshot.continuation.agents[agent].history_file
+    assert filename is not None
+    return load_messages(str(child.directory / filename))
 
 
 @contextmanager
@@ -1513,9 +1525,7 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
         children = manager.list_child_sessions(parent_session)
         assert len(children) == 1
         child = children[0]
-        snapshot = load_session_snapshot(
-            json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-        )
+        snapshot = child.snapshot
 
         assert snapshot.execution.resumable is False
         assert snapshot.execution.child_link is not None
@@ -1529,16 +1539,15 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
         assert active_agent is not None
         agent_snapshot = snapshot.continuation.agents[active_agent]
         assert agent_snapshot.model == "passthrough"
-        assert agent_snapshot.history_file is not None
-        history = (child.directory / agent_snapshot.history_file).read_text(encoding="utf-8")
-        assert "persist this" in history
+        history = _child_history(child, active_agent)
+        assert any("persist this" in message.all_text() for message in history)
         assert snapshot.analysis.usage_summary is not None
         assert snapshot.analysis.usage_summary.total_tokens == 5
         assert result.meta is not None
         details = result.meta[FAST_AGENT_SUBAGENT_RESULT_METADATA]
         transcript_path = details["transcript_path"]
         assert isinstance(transcript_path, str)
-        session_payload = (child.directory / "session.json").read_text(encoding="utf-8")
+        session_payload = snapshot.model_dump_json()
         assert "transcript_path" not in session_payload
         assert transcript_path not in session_payload
         await parent.shutdown()
@@ -1550,12 +1559,16 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) -> None:
+@pytest.mark.parametrize("session_format", [None, 8], ids=["default", "legacy"])
+async def test_subagent_persists_last_turn_when_history_is_disabled(
+    tmp_path: Path, session_format: "SessionVersion | None"
+) -> None:
     created: list[InspectingLLM] = []
     manager = SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
+        session_format=session_format,
     )
     parent_session = manager.create_session()
 
@@ -1583,15 +1596,11 @@ async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) ->
     assert clone.last_turn_messages
 
     child = manager.list_child_sessions(parent_session)[0]
-    snapshot = load_session_snapshot(
-        json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-    )
+    snapshot = child.snapshot
     active_agent = snapshot.continuation.active_agent
     assert active_agent is not None
-    history_file = snapshot.continuation.agents[active_agent].history_file
-    assert history_file is not None
-    history = (child.directory / history_file).read_text(encoding="utf-8")
-    assert "persist transient child turn" in history
+    history = _child_history(child, active_agent)
+    assert any("persist transient child turn" in message.all_text() for message in history)
 
     trajectory = build_atif_trajectory(
         AtifRunSource(
@@ -1608,6 +1617,10 @@ async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path) ->
             parent_session_dir=parent_session.directory,
         )
     )
+    if manager.format_version == 9:
+        # A reused call ID cannot establish branch ancestry for a live journal export.
+        assert trajectory.subagent_trajectories is None
+        return
     assert trajectory.subagent_trajectories is not None
     assert len(trajectory.subagent_trajectories) == 1
     assert any(
@@ -1712,11 +1725,8 @@ async def test_isolated_subagent_does_not_persist_to_parent_session(tmp_path) ->
     clone = instances[-1]
     assert clone.session_history_persistence_enabled is False
 
-    root_snapshot = load_session_snapshot(
-        json.loads((parent_session.directory / "session.json").read_text(encoding="utf-8"))
-    )
-    assert clone.name not in root_snapshot.continuation.agents
-    assert list(parent_session.directory.glob("history_*.json")) == []
+    assert clone.name not in parent_session.load_snapshot().continuation.agents
+    assert summarize_session_histories(parent_session) == {}
     assert len(manager.list_child_sessions(parent_session)) == 1
 
 
@@ -1794,18 +1804,14 @@ async def test_subagent_persists_terminal_failure_and_cancellation(tmp_path) -> 
         children = manager.list_child_sessions(parent_session)
         statuses = {}
         for child in children:
-            snapshot = load_session_snapshot(
-                json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-            )
+            snapshot = child.snapshot
             assert snapshot.execution.child_link is not None
             call_id = snapshot.execution.child_link.parent_tool_call_id
             statuses[call_id] = snapshot.execution.status
             if call_id == "tool-cancelled":
                 active_agent = snapshot.continuation.active_agent
                 assert active_agent == "blocking[02_cancel]"
-                history_file = snapshot.continuation.agents[active_agent].history_file
-                assert history_file is not None
-                assert (child.directory / history_file).exists()
+                assert _child_history(child, active_agent)
                 assert snapshot.analysis.usage_summary is not None
                 assert snapshot.analysis.usage_summary.total_tokens == 5
         assert statuses == {"tool-failed": "failed", "tool-cancelled": "cancelled"}
@@ -1929,12 +1935,7 @@ async def test_parallel_subagent_live_display_keeps_call_and_session_identity(tm
         }
 
         children = manager.list_child_sessions(parent_session)
-        child_links = [
-            load_session_snapshot(
-                json.loads((child.directory / "session.json").read_text(encoding="utf-8"))
-            ).execution.child_link
-            for child in children
-        ]
+        child_links = [child.snapshot.execution.child_link for child in children]
         assert {link.parent_tool_call_id for link in child_links if link is not None} == {
             "call-a",
             "call-b",

@@ -75,6 +75,17 @@ def _session_id(obj: Any) -> str:
     raise TypeError(f"Cannot extract session_id from {type(obj)!r}")
 
 
+def _v8_manager(cwd: Path, *, retain_multiple: bool = False) -> SessionManager:
+    """Exercise the snapshot files and history-exporter save gate directly."""
+    return SessionManager(
+        cwd=cwd,
+        home_override=cwd / ".fast-agent",
+        respect_env_override=False,
+        retain_multiple=retain_multiple,
+        session_format=8,
+    )
+
+
 def _read_disk_snapshot(session_dir: Path) -> SessionSnapshot:
     raw = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
     return load_session_snapshot(raw)
@@ -475,20 +486,9 @@ async def _run_fuzzer_seed(
     rng = random.Random(seed)
     workspace = base_tmp / f"seed_{seed}"
     workspace.mkdir(parents=True, exist_ok=True)
-    home = workspace / ".fast-agent"
 
-    manager = SessionManager(
-        cwd=workspace,
-        home_override=home,
-        respect_env_override=False,
-        retain_multiple=True,
-    )
-    probe_manager = SessionManager(
-        cwd=workspace,
-        home_override=home,
-        respect_env_override=False,
-        retain_multiple=True,
-    )
+    manager = _v8_manager(workspace, retain_multiple=True)
+    probe_manager = _v8_manager(workspace, retain_multiple=True)
 
     oracles: dict[str, _SessionOracle] = {}
     stores: dict[tuple[str, str], SandboxStore] = {}
@@ -1094,7 +1094,9 @@ async def test_p0_1_metadata_mutations_do_not_clobber_fresh_save_fields(
     cwd_two.mkdir()
     home = tmp_path / ".fast-agent"
 
-    manager = SessionManager(cwd=cwd_one, home_override=home, respect_env_override=False)
+    manager = SessionManager(
+        cwd=cwd_one, home_override=home, respect_env_override=False, session_format=8
+    )
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -1171,9 +1173,7 @@ async def test_p0_2_queued_multi_agent_save_preserves_sibling_agent_files(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
-    )
+    manager = _v8_manager(tmp_path)
     try:
         session = manager.create_session()
         store_a = SandboxStore()
@@ -1332,9 +1332,7 @@ async def test_inv4_stage1_performs_zero_session_json_reads_before_save_gate(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
-    )
+    manager = _v8_manager(tmp_path)
     try:
         session = manager.create_session()
         agent_a = _StubAgent(
@@ -1434,9 +1432,7 @@ async def test_inv5_non_destructive_history_rotation_never_leaves_missing_histor
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
-    )
+    manager = _v8_manager(tmp_path)
     try:
         session = manager.create_session()
         agent = _StubAgent(history=[_user_message("turn 1"), _assistant_message("reply 1")])
@@ -1497,9 +1493,7 @@ async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
-    )
+    manager = _v8_manager(tmp_path)
     try:
         session = manager.create_session()
         store = SandboxStore()
@@ -1600,12 +1594,7 @@ async def test_inv9_receipt_watermark_precedence_and_fork_isolation(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = SessionManager(
-        cwd=tmp_path,
-        home_override=tmp_path / ".fast-agent",
-        respect_env_override=False,
-        retain_multiple=True,
-    )
+    manager = _v8_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         agent = _StubAgent(history=[_user_message("turn 1"), _assistant_message("reply 1")])
@@ -1698,9 +1687,7 @@ def test_p1_6_cross_event_loop_save_gate_safety(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
-    )
+    manager = _v8_manager(tmp_path)
     try:
         session = manager.create_session()
         agent = _StubAgent(history=[_user_message("loop 1"), _assistant_message("ok")])
@@ -1860,13 +1847,8 @@ async def test_inflight_save_plus_queued_save_drains_on_close_cleanly(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    home = tmp_path / ".fast-agent"
-    manager = SessionManager(
-        cwd=tmp_path, home_override=home, respect_env_override=False, retain_multiple=True
-    )
-    probe = SessionManager(
-        cwd=tmp_path, home_override=home, respect_env_override=False, retain_multiple=True
-    )
+    manager = _v8_manager(tmp_path, retain_multiple=True)
+    probe = _v8_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -1926,13 +1908,8 @@ async def test_inflight_save_plus_queued_save_cancelled_on_abort(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    home = tmp_path / ".fast-agent"
-    manager = SessionManager(
-        cwd=tmp_path, home_override=home, respect_env_override=False, retain_multiple=True
-    )
-    probe = SessionManager(
-        cwd=tmp_path, home_override=home, respect_env_override=False, retain_multiple=True
-    )
+    manager = _v8_manager(tmp_path, retain_multiple=True)
+    probe = _v8_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -2001,13 +1978,8 @@ async def test_inflight_save_plus_queued_save_aborted_on_delete_without_resurrec
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    home = tmp_path / ".fast-agent"
-    manager = SessionManager(
-        cwd=tmp_path, home_override=home, respect_env_override=False, retain_multiple=True
-    )
-    probe = SessionManager(
-        cwd=tmp_path, home_override=home, respect_env_override=False, retain_multiple=True
-    )
+    manager = _v8_manager(tmp_path, retain_multiple=True)
+    probe = _v8_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -2069,9 +2041,7 @@ async def test_concurrent_patch_during_stage2_preserves_patch_and_turn(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = SessionManager(
-        cwd=tmp_path, home_override=tmp_path / ".fast-agent", respect_env_override=False
-    )
+    manager = _v8_manager(tmp_path)
     try:
         session = manager.create_session()
         agent = _StubAgent(

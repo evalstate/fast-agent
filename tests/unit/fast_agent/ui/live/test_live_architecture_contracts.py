@@ -809,18 +809,23 @@ def test_runtime_ast_has_no_untracked_console_displays_or_bare_prints() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved_turn", [False, True], ids=["empty", "saved-turn"])
+@pytest.mark.parametrize(
+    ("saved_turn", "collision"),
+    [(False, False), (True, False), (True, True)],
+    ids=["empty", "saved-turn", "colliding-label"],
+)
 async def test_workbench_ctrl_d_exit_only_offers_resume_for_saved_session(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
     saved_turn: bool,
+    collision: bool,
 ) -> None:
     from fast_agent.mcp.prompt import Prompt
-    from fast_agent.mcp.prompt_serialization import save_json
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.ui.live.runner import run_live_interactive
     from fast_agent.ui.live.workbench_app import WorkbenchApp
+    from tests.support.journal import scripted_agent
 
     store = SessionActivityStore()
     reducer = ActivityReducer(store)
@@ -839,12 +844,14 @@ async def test_workbench_ctrl_d_exit_only_offers_resume_for_saved_session(
     monkeypatch.setenv("TERM", "xterm-256color")
 
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
-    session = manager.create_session_with_id("sess-wb-999")
+    session_id = "fb12ac5f000000000000000000000000"
+    if collision:
+        manager.create_session_with_id("fb12ac5f111111111111111111111111", activate=False)
+    session = manager.create_session_with_id(session_id)
     if saved_turn:
-        save_json(
-            [Prompt.user("hello"), Prompt.assistant("hi")],
-            str(session.directory / "history_agent.json"),
-        )
+        async with scripted_agent(name="agent", enabled=False) as (agent, _):
+            agent.load_message_history([Prompt.user("hello"), Prompt.assistant("hi")])
+            await session.save_history(agent)
 
     class _FakeProvider:
         def _agent(self, _name: str) -> None:
@@ -862,10 +869,12 @@ async def test_workbench_ctrl_d_exit_only_offers_resume_for_saved_session(
         session_manager=manager,
         live_mode="fullscreen",
     )
+    manager.close()
     out = capsys.readouterr().out
     assert "Ctrl+D received; exiting fast-agent session." in out
     if saved_turn:
-        assert "Resume with:\nfast-agent --resume sess-wb-999\n" in out
+        label = session_id if collision else "jfb12ac"
+        assert f"Resume with:\nfast-agent --resume {label}\n" in out
     else:
         assert "Resume with:" not in out
 

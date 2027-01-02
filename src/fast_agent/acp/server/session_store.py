@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 from fast_agent.acp.content_conversion import convert_mcp_content_to_acp, user_visible_mcp_content
 from fast_agent.acp.server.mcp_server_conversion import convert_acp_mcp_server_configs
+from fast_agent.acp.session_address import request_id, storage_id, uses_journal, wire_id
 from fast_agent.acp.tool_kind_inference import infer_tool_kind
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.mcp.background_wake import (
@@ -62,6 +63,7 @@ from fast_agent.session import (
     extract_session_title,
     get_session_history_window,
 )
+from fast_agent.session.journal.sandbox import SandboxPolicyError
 from fast_agent.utils.numeric import nonnegative_int_or_none
 from fast_agent.utils.text import strip_str_to_none
 
@@ -150,21 +152,30 @@ class ACPServerSessionStore:
 
     def session_manager_entries(self, cwd: str | None) -> list[tuple[SessionManager, str]]:
         if cwd is None:
+
+            def key(manager: SessionManager) -> tuple[Path, Path | None]:
+                # v9 homes can be shared by multiple disjoint workspaces.
+                return Path(manager.base_dir).resolve(), (
+                    manager.workspace_dir if uses_journal(manager) else None
+                )
+
             app_manager = self._host._get_session_manager()
-            seen_dirs = {Path(app_manager.base_dir).resolve()}
+            seen_dirs = {key(app_manager)}
             entries = []
             # Managers are only created for the app store and explicit workspace
             # requests on this connection. Never search for other stores.
             for manager in self._host._session_managers.values():
-                base_dir = Path(manager.base_dir).resolve()
-                if base_dir not in seen_dirs:
+                store = key(manager)
+                if store not in seen_dirs:
                     entries.append((manager, self.legacy_session_cwd(manager)))
-                    seen_dirs.add(base_dir)
+                    seen_dirs.add(store)
             entries.append((app_manager, self.legacy_session_cwd(app_manager)))
             return entries
 
         request_manager = self._host._get_session_manager(cwd=Path(cwd))
         entries = [(request_manager, self.legacy_session_cwd(request_manager))]
+        if uses_journal(request_manager):
+            return entries
         app_manager = self._host._get_session_manager()
         if Path(app_manager.base_dir).resolve() != Path(request_manager.base_dir).resolve():
             entries.append((app_manager, self.legacy_session_cwd(app_manager)))
@@ -283,7 +294,7 @@ class ACPServerSessionStore:
         """Restore a candidate and retain a new lease only if publication succeeds."""
         manager = self.session_manager_for_state(candidate)
         candidate.attach_session_manager(manager)
-        session_id = candidate.session_id
+        session_id = storage_id(candidate.session_id)
         owned_before = isinstance(manager, SessionManager) and manager.owns_session(session_id)
         if owned_before:
             await manager.wait_for_session_saves(session_id)
@@ -293,15 +304,24 @@ class ACPServerSessionStore:
             else:
                 persisted = manager.load_session(session_id)
         except SessionBusyError as exc:
-            self._raise_session_busy(exc)
+            self._raise_session_busy(exc, candidate.session_id)
 
         if persisted is None:
-            if owned_before or candidate.persisted_session is not None:
-                raise RequestError.session_not_found(session_id)
+            if (
+                owned_before
+                or candidate.persisted_session is not None
+                or session_id != candidate.session_id
+            ):
+                raise RequestError.session_not_found(candidate.session_id)
             yield False
             return
 
         try:
+            if (
+                session_id != candidate.session_id
+                and wire_id(manager, persisted) != candidate.session_id
+            ):
+                raise RequestError.session_not_found(candidate.session_id)
             await self.hydrate_session_state(
                 candidate, persisted, send_history_updates=False, require_history="all"
             )
@@ -440,17 +460,19 @@ class ACPServerSessionStore:
                 else manager.list_sessions()
             )
             for stored in listed_sessions:
-                session_cwd = self.extract_session_cwd(stored) or legacy_cwd
+                session_cwd = (
+                    legacy_cwd
+                    if uses_journal(manager)
+                    else self.extract_session_cwd(stored) or legacy_cwd
+                )
                 if filter_cwd is not None and session_cwd != filter_cwd:
                     continue
 
-                existing_entry = sessions_by_id.get(stored.session_id)
-                if existing_entry is None:
-                    sessions_by_id[stored.session_id] = (stored, session_cwd)
+                sessions_by_id.setdefault(wire_id(manager, stored), (stored, session_cwd))
 
         sessions = sorted(
-            sessions_by_id.values(),
-            key=lambda item: item[0].snapshot.last_activity,
+            sessions_by_id.items(),
+            key=lambda item: item[1][0].snapshot.last_activity,
             reverse=True,
         )
 
@@ -471,11 +493,11 @@ class ACPServerSessionStore:
             next_cursor = None
 
         acp_sessions = []
-        for stored, session_cwd in page:
+        for session_id, (stored, session_cwd) in page:
             title = self.extract_session_title(stored)
             acp_sessions.append(
                 AcpSessionInfo(
-                    session_id=stored.session_id,
+                    session_id=session_id,
                     cwd=str(session_cwd),
                     title=title,
                     updated_at=stored.snapshot.last_activity.isoformat(),
@@ -546,10 +568,21 @@ class ACPServerSessionStore:
         ):
             # ACP session/load follows the protocol sessionId contract and does not
             # resolve display aliases or local shorthand identifiers.
-            candidate_session = candidate_manager.read_session(session_id)
-            if candidate_session is None:
+            local_id = request_id(candidate_manager, session_id)
+            try:
+                candidate_session = candidate_manager.read_session(local_id)
+            except ValueError as exc:
+                raise RequestError.session_not_found(session_id) from exc
+            if (
+                candidate_session is None
+                or wire_id(candidate_manager, candidate_session) != session_id
+            ):
                 continue
-            persisted_cwd = self.extract_session_cwd(candidate_session)
+            persisted_cwd = (
+                _legacy_cwd
+                if uses_journal(candidate_manager)
+                else self.extract_session_cwd(candidate_session)
+            )
             if persisted_cwd and str(Path(persisted_cwd).expanduser().resolve()) != request_cwd:
                 logger.warning(
                     "ACP load session cwd mismatch",
@@ -610,6 +643,8 @@ class ACPServerSessionStore:
                     mcp_servers=mcp_servers,
                     send_history_updates=send_history_updates,
                 )
+            except SandboxPolicyError as exc:
+                raise RequestError.invalid_params({"reason": str(exc)}) from exc
             finally:
                 if session_id not in registry.sessions:
                     registry.prompt_locks.pop(session_id, None)
@@ -625,27 +660,35 @@ class ACPServerSessionStore:
         mcp_servers: list[HttpMcpServer | SseMcpServer | AcpMcpServer | McpServerStdio],
         send_history_updates: bool,
     ) -> SessionModeState | None:
+        local_id = storage_id(session_id)
         owned_before_load = (
-            persisted_manager.owns_session(session_id)
+            persisted_manager.owns_session(local_id)
             if isinstance(persisted_manager, SessionManager)
             else False
         )
         try:
             if isinstance(persisted_manager, SessionManager):
                 loaded_session = persisted_manager.load_session(
-                    session_id,
+                    local_id,
                     activate=not persisted_manager.retain_multiple,
                 )
             else:
-                loaded_session = persisted_manager.load_session(session_id)
+                loaded_session = persisted_manager.load_session(local_id)
         except SessionBusyError as exc:
-            self._raise_session_busy(exc)
+            self._raise_session_busy(exc, session_id)
         if loaded_session is None:
             raise RequestError.session_not_found(session_id)
         persisted_session = loaded_session
 
         state_created = False
         try:
+            # The directory may have been deleted and recreated between the
+            # unleased lookup and acquiring the writer lock.
+            if (
+                uses_journal(persisted_manager)
+                and wire_id(persisted_manager, persisted_session) != session_id
+            ):
+                raise RequestError.session_not_found(session_id)
             initialization = await self._host._initialize_session_state(
                 session_id,
                 cwd=request_cwd,
@@ -677,7 +720,7 @@ class ACPServerSessionStore:
             if state_created:
                 await self._host._rollback_session_initialization(session_id)
             if not owned_before_load and isinstance(persisted_manager, SessionManager):
-                persisted_manager.release_session(session_id)
+                persisted_manager.release_session(local_id)
             raise
 
         logger.info(
@@ -730,13 +773,13 @@ class ACPServerSessionStore:
         return parsed_offset
 
     @staticmethod
-    def _raise_session_busy(error: SessionBusyError) -> NoReturn:
+    def _raise_session_busy(error: SessionBusyError, session_id: str) -> NoReturn:
         owner = error.owner
         raise RequestError(
             SESSION_BUSY_ERROR_CODE,
-            f"Session is active: {error.session_id}",
+            f"Session is active: {session_id}",
             {
-                "sessionId": error.session_id,
+                "sessionId": session_id,
                 "reason": "Session is active",
                 "details": str(error),
                 "owner": (
