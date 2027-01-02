@@ -205,11 +205,7 @@ class _JournalRestore:
                 if image.store is not None and image.store.function_state is not None:
                     context = agent.context
                     settings = context.config.ptc if context and context.config else None
-                    if (
-                        not settings
-                        or settings.function_persistence != "session"
-                        or not settings.type_check
-                    ):
+                    if not settings or not settings.allows_session_helpers:
                         raise SandboxPolicyError(
                             "session helpers unavailable under current PTC policy"
                         )

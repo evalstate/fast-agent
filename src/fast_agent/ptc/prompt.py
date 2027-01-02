@@ -162,6 +162,10 @@ _STORE_NOTE = (
 _SESSION_NOTE = (
     "Each cell starts fresh; variables, imports and ordinary definitions reset. " + _DATA_NOTE
 )
+_PERSIST_LEAD = (
+    "For repeated work (e.g. searches, file reads or data transforms), "
+    "use @persist early and reuse the helper.\n"
+)
 _PERSIST_NOTE = (
     "\n- For repeated work, start the cell with `@persist` on its own line above `def` or "
     "`async def`. Pass inputs explicitly; no captured variables. Omit annotations or use "
@@ -405,7 +409,8 @@ def render_instructions(
     shell = catalog.shell_function
     attach = catalog.attach_media_function
     editor = catalog.builtin_function_name(EDIT_FILE_TOOL_NAME) if canonical else None
-    return _INSTRUCTIONS.format(
+    lead = _PERSIST_LEAD if session_helpers else ""
+    return lead + _INSTRUCTIONS.format(
         modules=", ".join(sorted(SANDBOX_MODULES | {"os.path"})),
         preimports=_PREIMPORTS if canonical else _PROFILE_PREIMPORTS,
         home=" and `HOME`" if file_read else "",

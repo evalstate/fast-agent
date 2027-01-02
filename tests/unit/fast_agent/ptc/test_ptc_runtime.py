@@ -751,7 +751,7 @@ def test_instructions_point_runs_at_the_store_for_shared_state() -> None:
     code_tool, *_ = runtime.model_tools([TOOLS[0]])
     description = code_tool.description or ""
 
-    assert "Each run starts in a fresh sandbox" in description
+    assert "Each cell starts fresh" in description and "@persist" in description
     assert 'rows = await load("rows")' in description
     for stub in ("async def store(", "async def load(", "async def stored("):
         assert stub in description.split("Available functions:")[1]

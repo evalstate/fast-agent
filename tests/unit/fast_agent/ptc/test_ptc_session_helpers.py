@@ -13,7 +13,7 @@ from mcp_types import CallToolResult, TextContent, Tool
 from fast_agent.config import ProgrammaticToolCallingSettings
 from fast_agent.constants import FAST_AGENT_PTC_CALLS
 from fast_agent.ptc import ProgrammaticToolRuntime
-from fast_agent.ptc.catalog import ToolRoute
+from fast_agent.ptc.catalog import PtcNameLedger, ToolRoute
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -437,8 +437,23 @@ async def test_explicit_reload_preserved_but_same_name_is_ambiguous(session: Ses
     assert session.calls == ["stored:first", "second"]
 
 
-async def test_preview_off_by_default() -> None:
+async def test_default_session_helpers_follow_model_without_discarding_definitions() -> None:
     session = Session(ProgrammaticToolCallingSettings(enabled=True))
+    try:
+        await session.cell(_RUN)
+        session.runtime.session_helpers_default = False
+        assert "@persist" not in (session.runtime.model_tools([_REPORT])[0].description or "")
+        await session.cell('await run("never")', error=True)
+        session.runtime.session_helpers_default = True
+        assert "@persist" in (session.runtime.model_tools([_REPORT])[0].description or "")
+        await session.cell('await run("back")')
+        assert session.calls == ["back"]
+    finally:
+        await session.runtime.close()
+
+
+async def test_persistence_off() -> None:
+    session = Session(ProgrammaticToolCallingSettings(enabled=True, function_persistence="off"))
     try:
         assert "@persist" not in (session.runtime.tool().description or "")
         await session.cell("await helpers()", error=True)
@@ -546,10 +561,20 @@ async def test_configuration_and_off_surface() -> None:
         ).function_persistence
         == "off"
     )
-    runtime = ProgrammaticToolRuntime(ProgrammaticToolCallingSettings(enabled=True))
+    ledger = PtcNameLedger()
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True, function_persistence="off"), ledger=ledger
+    )
     tool = _REPORT.model_copy(update={"name": "helpers"})
     runtime.model_tools([tool])
     assert "helpers" in runtime.functions
+    restored = PtcNameLedger()
+    restored.restore(ledger.snapshot())
+    resumed = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(enabled=True), ledger=restored
+    )
+    description = resumed.model_tools([tool])[0].description or ""
+    assert "helpers" in resumed.functions and "@persist" not in description
     preview = ProgrammaticToolRuntime(
         ProgrammaticToolCallingSettings(enabled=True, function_persistence="session")
     )

@@ -241,7 +241,8 @@ def _agent_runtime(agent: McpAgent) -> list[_Item]:
     ptc_settings = (
         (
             f"Type checking: {_state(ptc.type_check)}",
-            f"Function persistence: {ptc.function_persistence}",
+            f"@persist: {_state(agent.ptc_session_helpers_enabled)}"
+            + (f" ({ptc.function_persistence})" if ptc.function_persistence != "off" else ""),
             f"Sandbox: {ptc.max_memory_mb} MB · {ptc.max_duration_seconds:g}s compute",
         )
         if ptc

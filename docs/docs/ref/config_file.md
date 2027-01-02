@@ -100,24 +100,22 @@ multiline argument, and `multiline_edit` adds a two-key JSON example
 when the built-in editor is available. For example, set
 `PTC__LITERAL_EXAMPLE=multiline_edit` for a DeepSeek session.
 
-Set `ptc.function_persistence: session` to let the model
-[save checked helpers by name](../guides/ptc.md#calling-a-helper-by-name-preview)
-for this agent's session. The preview is off by default; it requires
-PTC, canonical names and type checking. [Local session resume](../guides/ptc.md#resuming-a-saved-helper)
-restores verified definitions without running them. An explicit fork gets an
-independent copy. New sessions start empty.
+`ptc.function_persistence` controls whether the model can
+[save checked helpers by name](../guides/ptc.md#calling-a-helper-by-name).
+It does not switch PTC on. Helpers require canonical names, type checking
+and a local POSIX host.
 
-To make this the default wherever you already use checked, canonical PTC,
-add this to your shell profile and restart fast-agent from that environment:
+- `auto` (default): enable `@persist` when compatible, unless the model opts
+  out or an existing session tool already uses a helper name.
+- `"off"`: disable `@persist`. To opt out across projects, set
+  `PTC__FUNCTION_PERSISTENCE=off` in your shell. Explicit project YAML takes
+  precedence over the environment.
+- `session`: enable `@persist` even if the model opts out. Explicitly disabling
+  PTC or type checking, or selecting profile names, conflicts with this setting.
 
-```sh
-export PTC__FUNCTION_PERSISTENCE=session
-```
-
-This does **not** override the PTC enablement policy. The active YAML file takes
-precedence: `ptc.function_persistence: "off"` opts out, as does disabling PTC
-or type checking, or selecting profile names. An explicit incompatible
-`session` setting in that file is an error.
+[Local session resume](../guides/ptc.md#resuming-a-saved-helper) restores
+verified definitions without running them. An explicit fork gets an independent
+copy. New sessions start empty.
 
 `~/.fast-agent/fast-agent.yaml` can contribute plugin settings and
 [MCP shortcuts](../mcp/client-servers.md#global-shortcuts-for-connect). It isn't a general defaults layer for project configs. Selecting it

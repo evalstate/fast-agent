@@ -460,8 +460,19 @@ class ProgrammaticToolCallingSettings(BaseModel):
     type_check: bool = True
     """Type-check code against generated tool stubs before running it."""
 
-    function_persistence: Literal["off", "session"] = "off"
-    """Opt in to checked @persist definitions for this agent, including local session resume."""
+    function_persistence: Literal["auto", "off", "session"] = "auto"
+    """Allow checked @persist definitions for this agent, including local session resume.
+    Auto follows the model default with canonical PTC and type checking."""
+
+    @property
+    def allows_session_helpers(self) -> bool:
+        """Whether the configured sandbox can host checked session definitions."""
+        return (
+            self.function_persistence != "off"
+            and self.enabled is not False
+            and self.function_names == "canonical"
+            and self.type_check
+        )
 
     @field_validator("function_persistence", mode="before")
     @classmethod
@@ -471,9 +482,7 @@ class ProgrammaticToolCallingSettings(BaseModel):
 
     @model_validator(mode="after")
     def _check_persistence(self) -> "ProgrammaticToolCallingSettings":
-        if self.function_persistence == "session" and (
-            self.enabled is False or not self.type_check or self.function_names != "canonical"
-        ):
+        if self.function_persistence == "session" and not self.allows_session_helpers:
             raise ValueError(
                 "ptc.function_persistence: session requires PTC enabled, "
                 "function_names: canonical and type_check: true."

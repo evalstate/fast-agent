@@ -1,4 +1,4 @@
-"""User-wide defaults for the opt-in session helper preview."""
+"""User-wide defaults for checked session helpers."""
 
 from __future__ import annotations
 
@@ -22,6 +22,15 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv("LOCAL_PTC_DEFAULT", raising=False)
     monkeypatch.setenv("PTC__FUNCTION_PERSISTENCE", "session")
     return tmp_path / "fast-agent.yaml"
+
+
+def test_environment_can_disable_session_helpers(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PTC__FUNCTION_PERSISTENCE", "off")
+    project.write_text("ptc: {enabled: true}")
+    ptc = get_settings(config_path=project).ptc
+    assert ptc.enabled and not ptc.allows_session_helpers
 
 
 def test_environment_default_does_not_force_ptc(project: Path) -> None:
@@ -60,5 +69,5 @@ def test_user_home_does_not_layer_ptc_over_project(
     home.mkdir(parents=True)
     (home / "fast-agent.yaml").write_text("ptc: {enabled: true, function_persistence: session}")
     project.write_text("ptc: {enabled: true}")
-    assert get_settings().ptc.function_persistence == "off"
+    assert get_settings().ptc.function_persistence == "auto"
     assert get_settings(home=home).ptc.function_persistence == "session"

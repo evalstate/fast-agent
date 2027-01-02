@@ -167,6 +167,9 @@ def _export(revisions: tuple[HelperRevision, ...], events: tuple[HelperEvent, ..
 
 
 def session_helpers_enabled(agent: object, ctx: CommandContext) -> bool:
+    active = getattr(agent, "ptc_session_helpers_enabled", None)
+    if isinstance(active, bool):
+        return active
     config = getattr(getattr(agent, "context", None), "config", None) or ctx.settings
     ptc = getattr(config, "ptc", None)
     return getattr(ptc, "function_persistence", "off") == "session"

@@ -533,7 +533,7 @@ async def _run_harness_session(
         raise AgentConfigError(
             f"Cannot restore the saved sandbox: {exc}. "
             "Retry with the original provider and PTC settings. "
-            "Saved helpers require ptc.function_persistence: session and type checking."
+            "Saved helpers require checked, canonical PTC with @persist enabled."
         ) from exc
     except (
         ServerConfigError,

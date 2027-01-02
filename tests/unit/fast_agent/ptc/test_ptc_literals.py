@@ -64,11 +64,11 @@ def _text(result: CallToolResult) -> str:
     return block.text
 
 
-def test_yaml_and_benchmark_switch_do_not_enable_ptc_or_persistence(monkeypatch) -> None:
+def test_literal_switch_does_not_override_ptc_or_persistence(monkeypatch) -> None:
     for value, mode in [("on", "on"), ("off", "off"), ('"on"', "on"), ('"off"', "off")]:
         settings = ProgrammaticToolCallingSettings(**yaml.safe_load(f"literal_blocks: {value}"))
         assert settings.literal_blocks == mode
-        assert settings.enabled is None and settings.function_persistence == "off"
+        assert settings.enabled is None and settings.function_persistence == "auto"
         monkeypatch.setenv("PTC__LITERAL_BLOCKS", mode)
         assert Settings().ptc.literal_blocks == mode
     with pytest.raises(ValidationError):

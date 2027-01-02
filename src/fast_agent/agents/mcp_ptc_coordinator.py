@@ -124,6 +124,7 @@ class PtcDecision:
     enabled: bool
     function_names: PtcFunctionNames
     literal_blocks_default: bool = True
+    session_helpers_default: bool = True
 
     @property
     def canonical(self) -> bool:
@@ -277,6 +278,7 @@ class McpPtcCoordinator:
             selection.enabled,
             self._function_names(llm),
             literal_blocks_default=selection.enabled and self._literal_default(llm),
+            session_helpers_default=selection.enabled and self._session_helpers_default(llm),
         )
         if not selection.enabled or self._environment_supported():
             return decision
@@ -289,6 +291,15 @@ class McpPtcCoordinator:
             "custom environments until filesystem adapters are available. "
             "Host-local file access was not enabled.",
         )
+
+    def _session_helpers_default(self, llm: FastAgentLLMProtocol | None) -> bool:
+        try:
+            resolved = self._resolved_model(llm)
+        except ModelConfigError:
+            # Explicit PTC can list tools before the model is known.
+            return True
+        params = resolved.model_params if resolved else None
+        return params is None or params.ptc_function_persistence
 
     def _literal_default(self, llm: FastAgentLLMProtocol | None) -> bool:
         # Bedrock can fall back to a schema that drops the map. An explicit PTC
@@ -373,6 +384,7 @@ class McpPtcCoordinator:
             if self._runtime.helper_preview and (llm := self._llm_provider()):
                 self._runtime.set_helper_provider(llm.provider.config_name)
         self._runtime.function_names = self.decision.function_names
+        self._runtime.session_helpers_default = self.decision.session_helpers_default
         self._runtime.search_enabled = self._search_setting()
         self._runtime.search_forced = self._context.ptc_search_forced
         return self._runtime

@@ -48,13 +48,15 @@ def _settings(workspace: Path, home: Path | None) -> tuple[Settings, Path]:
     settings.cache_warm.auto = False
     settings.compaction = CompactionSettings(auto=False)
     # Journal chat exposes only the checked sandbox. Respect explicit denials
-    # and require the same opt-in for helper persistence as the rest of the app.
+    # even when this agent forces type checking and canonical names.
     policy = settings.ptc
     settings.ptc = ProgrammaticToolCallingSettings(
         # The local sandbox has no Windows filesystem adapter. Do not
         # implicitly request it; an explicit request still fails closed.
         enabled=policy.enabled if policy.enabled is not None else os.name == "posix",
-        function_persistence=policy.function_persistence,
+        function_persistence=policy.function_persistence
+        if policy.allows_session_helpers
+        else "off",
     )
     settings.logger = LoggerSettings(
         type="none", progress_display=False, show_chat=False, show_tools=False, streaming="none"

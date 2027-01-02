@@ -4,6 +4,7 @@ import ast
 import inspect
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_type_hints
@@ -243,6 +244,27 @@ async def test_decision_restore_clear_and_environment_gating_lifecycle() -> None
         explicit_llm = ModelFactory.create_factory("passthrough?ptc=on")(agent=None)
         with pytest.raises(AgentConfigError, match="local POSIX execution only"):
             coordinator.decide(explicit_llm)
+    finally:
+        await coordinator.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, expected", [("auto", False), ("session", True), ("off", False)])
+async def test_model_can_opt_out_of_automatic_session_helpers(
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: bool
+) -> None:
+    settings = Settings.model_validate({"ptc": {"enabled": True, "function_persistence": mode}})
+    coordinator, _, _ = _make_standalone_coordinator(context=Context(config=settings))
+    spec = ModelFactory.resolve_model_spec("sol")
+    assert spec.model_params is not None
+    opted_out = spec.model_params.model_copy(update={"ptc_function_persistence": False})
+    monkeypatch.setattr(
+        coordinator, "_resolved_model", lambda llm: replace(spec, model_params=opted_out)
+    )
+    try:
+        runtime = coordinator.runtime()
+        assert runtime is not None
+        assert ("@persist" in (runtime.model_tools([])[0].description or "")) is expected
     finally:
         await coordinator.close()
 

@@ -1313,6 +1313,12 @@ class McpAgent(ABC, ToolAgent):
         return self._ptc.batching_instruction
 
     @property
+    def ptc_session_helpers_enabled(self) -> bool:
+        """Whether @persist is available for the current model and session."""
+        runtime = self._ptc.runtime()
+        return runtime is not None and runtime.session_helpers
+
+    @property
     def ptc_search_enabled(self) -> bool:
         """Whether PTC may defer function definitions behind ``search_tools``.
 

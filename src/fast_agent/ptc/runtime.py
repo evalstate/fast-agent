@@ -355,6 +355,7 @@ class ProgrammaticToolRuntime:
         self._settings = settings
         # ptc-vocab-v0: route override can change without resetting the sandbox store.
         self.function_names = settings.function_names
+        self.session_helpers_default = True
         # The name avoids "python": models treat a Python-named tool as the machine's Python.
         self.tool_name = PTC_TOOL_NAME
         # Defer extra function definitions behind search_tools; the agent applies CLI overrides.
@@ -410,15 +411,25 @@ class ProgrammaticToolRuntime:
     @property
     def helper_preview(self) -> bool:
         """Whether the session feature is configured, even if temporarily dormant."""
-        return self._settings.function_persistence == "session"
+        return self._settings.allows_session_helpers
+
+    @property
+    def _reserve_helper_names(self) -> bool:
+        if not self.helper_preview:
+            return False
+        if self._settings.function_persistence == "session":
+            return True
+        # Auto must not displace a tool called e.g. `helpers` in an older session.
+        return self.session_helpers_default and not any(
+            self._ledger.assigned(name) for name in HELPER_NAMES
+        )
 
     @property
     def session_helpers(self) -> bool:
         """A different provider cannot activate the working copy via a model switch."""
         return (
-            self.helper_preview
+            self._reserve_helper_names
             and self.vocabulary == 1
-            and self._settings.type_check
             and (not self._helpers.definitions or self._helper_provider == self._provider)
         )
 
@@ -642,7 +653,7 @@ class ProgrammaticToolRuntime:
         reserved |= self._ledger.helper_names
         if literal_blocks:
             reserved |= LITERAL_NAMES
-        if self.helper_preview:
+        if self._reserve_helper_names:
             reserved |= HELPER_NAMES | self._helpers.pending
         functions = build_functions(
             nested,
@@ -769,7 +780,7 @@ class ProgrammaticToolRuntime:
         active_helpers = self._active_helpers()
         reserved_helpers = frozenset[str]().union(*(helper.names for helper in active_helpers))
         reserved_helpers |= self._ledger.helper_names
-        if self.helper_preview:
+        if self._reserve_helper_names:
             reserved_helpers |= HELPER_NAMES
         retired = catalog.retired - reserved_helpers
         unavailable = "".join(

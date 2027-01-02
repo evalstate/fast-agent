@@ -104,6 +104,9 @@ class ModelParameters(BaseModel):
     ptc_enabled: bool = DEFAULT_PTC_ENABLED
     """Default programmatic tool calling policy; explicit CLI/model/config settings win."""
 
+    ptc_function_persistence: bool = True
+    """Allow checked session helpers when ``ptc.function_persistence`` is auto."""
+
     ptc_tool_format: Literal["json", "freeform"] | None = None
     """Default input format of the programmatic tool calling code tool when
     ``ptc.tool_format`` is auto. ``None`` means JSON."""

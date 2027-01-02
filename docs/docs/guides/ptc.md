@@ -180,23 +180,26 @@ to replay a call with possible literal data as legacy Python.
 
 ## Reusing a small function in a session
 
-### Calling a helper by name (preview)
+### Calling a helper by name
 
-`store()` saves a value. `@persist` saves a checked definition that the same
-agent can call by name, including after a local session resume. Opt in with
-`fast-agent.yaml`:
+`store()` saves a value. `@persist` saves a checked function that the same
+agent can call by name across cells, including after a local session resume.
+Use it for any operation you expect to repeat, such as picking the latest
+record from each new batch of data.
+
+With checked, canonical PTC on a local POSIX host, `@persist` is on by
+default unless the model opts out. **F5 → Programmatic tools (PTC)** shows
+whether it's available now. The model learns the syntax in the `exec_sandbox`
+description; no new tool is added. To disable it, set
+[`PTC__FUNCTION_PERSISTENCE=off`](../ref/config_file.md#programmatic-tool-calling-ptc)
+or put this in `fast-agent.yaml`:
 
 ```yaml
 ptc:
-  enabled: true
-  function_persistence: session
+  function_persistence: "off"
 ```
 
-The default is `off`. To opt in across projects, set
-[`PTC__FUNCTION_PERSISTENCE=session`](../ref/config_file.md#programmatic-tool-calling-ptc)
-in your shell environment. This setting does not switch PTC on by itself.
-It requires canonical names and type checking. The model learns the syntax
-in the `exec_sandbox` description; no new model-facing tool is added.
+For example, with `@persist` enabled:
 
 ```python
 @persist
@@ -228,7 +231,7 @@ variables and imports reset. Use `await` only for an `async def`.
 - Helpers may depend on other helpers, but not in cycles. If one changes,
   re-declare its dependents to accept the new revision. A changed or missing
   tool blocks affected helpers. Normal tool permissions still apply.
-- The preview allows 32 active helpers, up to 8 KiB per definition and
+- Each agent can save 32 active helpers, up to 8 KiB per definition and
   64 KiB total, with 256 distinct names over a session. Use a public ASCII
   name, at most 64 characters, distinct from sandbox and tool names.
 - Compaction and compatible model changes keep the working copy. On a
@@ -238,7 +241,7 @@ variables and imports reset. Use `await` only for an `async def`.
 ### Resuming a saved helper
 
 With session history enabled, restart in the same workspace and run
-`fast-agent go --resume <session-id>`. With the preview still enabled, the
+`fast-agent go --resume <session-id>`. With `@persist` still enabled, the
 same agent can use the helper from the example in its first cell:
 
 ```python
@@ -259,7 +262,7 @@ fails, fast-agent warns and keeps valid stored data. A transcript, raw data
 import or older checkpoint without definitions cannot install helpers.
 Re-declare a trusted definition with `@persist` to save it.
 
-### Explicit reload (also works with the preview off)
+### Explicit reload (also works with persistence off)
 
 Each `exec_sandbox` call starts fresh. With canonical tool names and type
 checking enabled, this explicit Python pattern works without a decorator:

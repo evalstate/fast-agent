@@ -12,7 +12,7 @@ ptc:
   literal_example: 'file'
   inherit_env: []
   type_check: true
-  function_persistence: 'off'
+  function_persistence: 'auto'
   output_guidance: 'auto'
   max_duration_seconds: 30.0
   max_memory_mb: 256

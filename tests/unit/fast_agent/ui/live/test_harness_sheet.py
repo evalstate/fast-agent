@@ -65,6 +65,30 @@ async def _tools(agent: ToolAgent) -> set[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "enabled, mode, expected",
+    [(True, "auto", "on (auto)"), (False, "auto", "off (auto)"), (True, "off", "off")],
+)
+async def test_ptc_detail_reports_effective_session_helpers(
+    enabled: bool, mode: str, expected: str
+) -> None:
+    settings = Settings.model_validate({"ptc": {"enabled": enabled, "function_persistence": mode}})
+    agent = McpAgent(
+        AgentConfig("dev", model="passthrough", skills=[]),
+        context=Context(config=settings, server_registry=ServerRegistry(settings)),
+    )
+    try:
+        sheet = _controller(agent).build_harness_sheet(LiveCommandIO(), lambda: False)
+        index = next(
+            i for i, row in enumerate(sheet.frame().rows) if row.label == "Programmatic tools (PTC)"
+        )
+        sheet.handle(KeyEvent("focus_row", row_index=index))
+        assert f"@persist: {expected}" in _detail(sheet)
+    finally:
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_toggles_are_independent_and_refresh_model_tools_and_status() -> None:
     settings = Settings()
     settings.discovery.tools_enabled = False
