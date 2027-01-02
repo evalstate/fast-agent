@@ -96,40 +96,36 @@ def parse_patch_hunks(patch_text: str) -> list[Hunk]:
         ) from exc
 
 
-def _string_mapping_value(mapping: Mapping[str, Any], key: str) -> str | None:
-    value = mapping.get(key)
-    if isinstance(value, str):
-        return value
-    return None
-
-
 def get_openai_responses_custom_tool_payload(tool: Tool) -> dict[str, Any] | None:
-    meta_source = tool.meta
-    if not isinstance(meta_source, Mapping):
+    """Return None only when the tool has no explicit Responses custom declaration."""
+    meta = tool.meta
+    if meta is None or OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY not in meta:
         return None
 
-    raw_spec = meta_source.get(OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY)
-    if not isinstance(raw_spec, Mapping):
-        return None
+    spec = meta[OPENAI_RESPONSES_CUSTOM_TOOL_META_KEY]
+    error = f"Invalid OpenAI Responses custom tool {tool.name!r}"
+    if not isinstance(spec, Mapping) or spec.get("type") != "custom":
+        raise ValueError(f"{error}: expected a declaration with type 'custom'")
 
-    tool_type = raw_spec.get("type")
-    format_payload = raw_spec.get("format")
-    if tool_type != "custom" or not isinstance(format_payload, Mapping):
-        return None
+    fmt = spec.get("format")
+    if not isinstance(fmt, Mapping) or fmt.get("type") not in ("text", "grammar"):
+        raise ValueError(f"{error}: format.type must be 'text' or 'grammar'")
 
-    format_type = _string_mapping_value(format_payload, "type")
-    syntax = _string_mapping_value(format_payload, "syntax")
-    definition = _string_mapping_value(format_payload, "definition")
-    if format_type is None or syntax is None or definition is None:
-        return None
+    if fmt["type"] == "text":
+        if fmt.keys() != {"type"}:
+            raise ValueError(f"{error}: text format accepts only 'type'")
+    else:
+        if fmt.get("syntax") not in ("lark", "regex"):
+            raise ValueError(f"{error}: grammar syntax must be 'lark' or 'regex'")
+        definition = fmt.get("definition")
+        if not isinstance(definition, str) or not definition.strip():
+            raise ValueError(f"{error}: grammar definition must be a non-empty string")
+        if fmt.keys() != {"type", "syntax", "definition"}:
+            raise ValueError(f"{error}: unexpected grammar format fields")
 
     return {
         "type": "custom",
         "name": tool.name,
         "description": tool.description or "",
-        "format": {
-            "type": format_type,
-            "syntax": syntax,
-            "definition": definition,
-        },
+        "format": dict(fmt),
     }

@@ -86,6 +86,20 @@ exposure settings are independent of enablement:
 
 --8<-- "_generated/ptc_config_snippet.md"
 
+[`ptc.literal_blocks`](../guides/ptc.md#passing-file-and-script-text) lets
+`exec_sandbox` receive text separately from Python. `auto` enables it for
+canonical PTC except on Bedrock or when reserved names conflict on resume.
+Use `"off"` for the previous input format, or `"on"` to require literals.
+Bedrock and legacy `profile` names do not support `"on"`. Quote these YAML values. The environment
+equivalent is `PTC__LITERAL_BLOCKS=off` or `PTC__LITERAL_BLOCKS=on`.
+
+`ptc.literal_example` selects the example shown to the model, not the
+input format. The default is `file`. With a supported shell, `shell`
+shows a shell example, `multiline` also recommends literals for every
+multiline argument, and `multiline_edit` adds a two-key JSON example
+when the built-in editor is available. For example, set
+`PTC__LITERAL_EXAMPLE=multiline_edit` for a DeepSeek session.
+
 Set `ptc.function_persistence: session` to let the model
 [save checked helpers by name](../guides/ptc.md#calling-a-helper-by-name-preview)
 for this agent's session. The preview is off by default; it requires

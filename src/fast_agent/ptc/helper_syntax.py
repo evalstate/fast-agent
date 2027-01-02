@@ -8,6 +8,7 @@ import re
 import tokenize
 from dataclasses import dataclass
 
+from fast_agent.ptc.literals import LITERAL_NAMES
 from fast_agent.ptc.stored_exec import MAX_DEFINITION_BYTES, HelperDeclaration, _parse, _signature
 
 _MAX_CELL_BYTES = 64 * 1024
@@ -78,6 +79,15 @@ class ParsedCell:
     dynamic: bool
 
 
+def literal_conflict(name: str, references: frozenset[str]) -> str | None:
+    """A helper may receive text as an argument, but cannot keep a call-local binding."""
+    if name in LITERAL_NAMES:
+        return f"`{name}` is reserved. Choose a different helper name."
+    if captured := references & LITERAL_NAMES:
+        return f"`{min(captured)}` is call-local. Pass the text to `{name}` as an argument instead."
+    return None
+
+
 class _Scope(ast.NodeVisitor):
     """Collect reads and bindings separately: a binding shadows throughout its scope.
 
@@ -85,8 +95,9 @@ class _Scope(ast.NodeVisitor):
     Keep comprehension targets local even on hosts that inline comprehensions.
     """
 
-    def __init__(self, parent: _Scope | None = None) -> None:
+    def __init__(self, parent: _Scope | None = None, *, check_markers: bool = True) -> None:
         self.root = parent.root if parent else self
+        self.check_markers = check_markers
         self.enclosing = self
         self.walrus = self
         self.reads: set[str] = set()
@@ -106,7 +117,7 @@ class _Scope(ast.NodeVisitor):
 
     def references(self) -> frozenset[str]:
         free = frozenset(self.reads - self.bindings)
-        if "persist" in free:
+        if self.check_markers and "persist" in free:
             raise ValueError(_MARKER_ERROR)
         return free
 
@@ -147,10 +158,11 @@ class _Scope(ast.NodeVisitor):
     def decorators(self, node: _Function | ast.ClassDef) -> None:
         self.bindings.add(node.name)
         for decorator in node.decorator_list:
-            for part in ast.walk(decorator):
-                match part:
-                    case ast.Name("persist") | ast.Attribute(_, "persist"):
-                        raise ValueError(_MARKER_ERROR)
+            if self.root.check_markers:
+                for part in ast.walk(decorator):
+                    match part:
+                        case ast.Name("persist") | ast.Attribute(_, "persist"):
+                            raise ValueError(_MARKER_ERROR)
             self.visit(decorator)
 
     def visit_FunctionDef(self, node: _Function | ast.Lambda) -> None:
@@ -204,6 +216,18 @@ class _Scope(ast.NodeVisitor):
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.walrus.visit(node.target)
         self.visit(node.value)
+
+
+def check_stored_literals(fn: _Function) -> None:
+    # Stored reloads also work without session persistence, where `persist`
+    # may be an ordinary tool. Inspect only free reads and global writes.
+    scope = _Scope(check_markers=False)
+    try:
+        scope.visit(fn)
+    except (RecursionError, MemoryError, OverflowError):
+        raise ValueError("Stored definition is too complex to inspect.") from None
+    if problem := literal_conflict(fn.name, scope.references() | scope.bindings):
+        raise ValueError(problem)
 
 
 def _parameters(args: ast.arguments) -> dict[str, ast.arg]:

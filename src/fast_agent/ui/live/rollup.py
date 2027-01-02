@@ -1478,6 +1478,7 @@ def _step_has_body(item: TranscriptItem) -> bool:
     if isinstance(item, SandboxCellItem):
         return bool(
             item.code.strip()
+            or item.literal_rows
             or item.calls
             or item.batches
             or item.stdout_text.strip()

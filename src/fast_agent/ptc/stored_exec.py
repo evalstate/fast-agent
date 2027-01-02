@@ -63,6 +63,13 @@ def _signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 
 
 def describe_helper(source: str) -> HelperDeclaration | None:
+    parsed = _describe_helper(source)
+    return parsed[0] if parsed else None
+
+
+def _describe_helper(
+    source: str,
+) -> tuple[HelperDeclaration, ast.FunctionDef | ast.AsyncFunctionDef] | None:
     """One inert declaration. Feeding it separately must not run user expressions."""
     try:
         if len(source) > MAX_DEFINITION_BYTES or len(source.encode()) > MAX_DEFINITION_BYTES:
@@ -84,7 +91,7 @@ def describe_helper(source: str) -> HelperDeclaration | None:
         return None
     if any(isinstance(n, ast.Name) and n.id in {"exec", "eval"} for n in ast.walk(fn)):
         return None
-    return HelperDeclaration(fn.name, _signature(fn), source)
+    return HelperDeclaration(fn.name, _signature(fn), source), fn
 
 
 def _string_literal(code: str, node: ast.expr) -> str | None:
@@ -124,7 +131,7 @@ def _exec_key(code: str, stmt: ast.stmt) -> str | None:
 
 
 def inspect_stored_exec(
-    code: str, store: SandboxStore
+    code: str, store: SandboxStore, *, literal_blocks: bool = False
 ) -> tuple[tuple[str, HelperDeclaration] | None, StoredExec | None]:
     """A leading literal store and/or a leading explicit reload, with no intervening code.
 
@@ -151,8 +158,9 @@ def inspect_stored_exec(
             source = store.literal_source(key)
         else:
             return None, None
-        if source is None or not (declaration := describe_helper(source)):
+        if source is None or not (parsed := _describe_helper(source)):
             return None, None
+        declaration, fn = parsed
         literal = (saved[0], declaration) if saved else None
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         # Host and Monty syntax can differ. Leave the original program and diagnostics alone.
@@ -171,5 +179,10 @@ def inspect_stored_exec(
     args = call[4:].lstrip(b" \t")
     if not call.startswith(b"exec") or not args.startswith(b"("):
         return literal, None
+    if literal_blocks:
+        # Only a recognized reload is restricted; storing text remains inert.
+        from fast_agent.ptc.helper_syntax import check_stored_literals
+
+        check_stored_literals(fn)
     lines[stmt.lineno - 1] = prefix + args
     return literal, StoredExec(key, declaration.name, source, b"\n".join(lines).decode())

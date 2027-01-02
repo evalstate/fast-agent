@@ -6,7 +6,7 @@ from rich.cells import cell_len
 from rich.style import Style
 from rich.text import Text
 
-from fast_agent.utils.tool_names import normalize_tool_name
+from fast_agent.ui.sandbox_display import is_sandbox_call
 
 
 def _shorten_items(items: list[str], max_length: int) -> list[str]:
@@ -32,10 +32,9 @@ CODE_RULE_PILL_STYLE: Final[Style] = Style(color="bright_black", reverse=True)
 
 def format_code_tool_pill_label(tool_name: str, language: str | None) -> str:
     """Format the inverse pill label for code-variant tool calls."""
-    normalized = normalize_tool_name(tool_name)
     base_name = tool_name.rsplit("__", 1)[-1] if "__" in tool_name else tool_name
     clean_lang = (language or "").strip()
-    if normalized == "exec_sandbox":
+    if is_sandbox_call(tool_name):
         return f"{clean_lang} (sandbox)" if clean_lang and clean_lang != "text" else "sandbox"
     if clean_lang and clean_lang != "text":
         return f"{clean_lang} ({base_name})"

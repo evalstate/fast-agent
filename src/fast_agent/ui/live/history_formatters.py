@@ -8,6 +8,7 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from fast_agent.config import get_settings
+from fast_agent.ui.sandbox_display import is_sandbox_call, sandbox_display
 from fast_agent.utils.markdown import markdown_code_block, markdown_code_span
 
 if TYPE_CHECKING:
@@ -48,7 +49,7 @@ def _truncate_lines_and_chars(text: str, *, max_lines: int = 8, max_chars: int =
 
 def _render_tool_step(step: HistoryToolStep, step_no: int) -> str:
     from fast_agent.constants import FAST_AGENT_PTC_CALLS
-    from fast_agent.ui.live.reducer import _parse_monty_output, extract_sandbox_code_arg
+    from fast_agent.ui.live.reducer import _parse_monty_output
 
     args_dict = step.call.arguments or {}
     res = step.result
@@ -57,8 +58,9 @@ def _render_tool_step(step: HistoryToolStep, step_no: int) -> str:
     dur_ms = step.timing_ms
     res_text = "\n".join(block.text for block in res.content if block.type == "text") if res else ""
 
-    if step.call.tool_name == "exec_sandbox":
-        code = extract_sandbox_code_arg(args_dict).strip()
+    if is_sandbox_call(step.call.tool_name, step.metadata):
+        display = sandbox_display(args_dict, step.metadata)
+        code = display.code.strip()
         parsed_m = _parse_monty_output(res_text, is_error=is_err)
         failed = is_err or bool(parsed_m["header_failed"])
         if dur_ms is None and parsed_m["header_duration_s"] is not None:
@@ -79,6 +81,7 @@ def _render_tool_step(step: HistoryToolStep, step_no: int) -> str:
         if code:
             code_preview = _truncate_lines_and_chars(code, max_lines=24, max_chars=1800)
             step_lines.append(markdown_code_block(code_preview, language="python"))
+        step_lines.extend(f"- {markdown_code_span(row)}" for row in display.rows)
         if ptc_list:
             for p_rec in ptc_list:
                 if not isinstance(p_rec, dict):

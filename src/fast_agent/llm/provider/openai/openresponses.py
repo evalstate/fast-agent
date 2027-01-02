@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
     from fast_agent.llm.provider.openai.responses import _ResponsesSseRequest
+    from fast_agent.llm.provider.ptc_arguments import LiteralToolMatch
     from fast_agent.types import RequestParams
 
 _PLAIN_REASONING = "openresponses-plain-reasoning"
@@ -184,7 +185,11 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
         return items
 
     def _extract_tool_calls(
-        self, response: Any, *, replay_metadata: list[ContentBlock] | None = None
+        self,
+        response: Any,
+        *,
+        replay_metadata: list[ContentBlock] | None = None,
+        literal_tool: LiteralToolMatch | None = None,
     ) -> dict[str, CallToolRequest] | None:
         # Truncated input can still be syntactically valid. Do not run a partial batch.
         if getattr(response, "status", None) == "incomplete" or any(
@@ -193,7 +198,9 @@ class OpenResponsesLLM(OpenResponsesStreamingMixin, ResponsesLLM):
             for item in getattr(response, "output", None) or []
         ):
             return None
-        return super()._extract_tool_calls(response, replay_metadata=replay_metadata)
+        return super()._extract_tool_calls(
+            response, replay_metadata=replay_metadata, literal_tool=literal_tool
+        )
 
     def _build_response_args(
         self,

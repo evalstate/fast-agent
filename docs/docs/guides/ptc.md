@@ -102,6 +102,82 @@ appear as `{"$runtime_error": "..."}` dictionaries instead of exceptions.
 A failed script does not undo calls that already ran. If formatting fails,
 load the saved results rather than repeating the calls.
 
+## Passing file and script text
+
+`exec_sandbox` can carry text alongside the Python program. This avoids
+nesting another language's quotes, backslashes or Markdown fences inside
+Python strings. The tool description shows **one** form for your model.
+Both examples below send `print("hello")` followed by a newline to the
+existing `write_text_file` function, when available. In both formats,
+`literals` is a call-local `dict[str, str]`. Read `literals["src"]` in
+Python. Looking up a key doesn't call a tool.
+
+**Freeform tools (Astra and Sol).** Write all the Python first. Put the
+text last, under a `# %% literal:name` header starting in column zero:
+
+```python
+await write_text_file(path="/app/main.py", content=literals["src"])
+# %% literal:src
+print("hello")
+```
+
+Each block ends at the next header or the end of the input. Newlines (including
+CRLF), indentation, trailing spaces and a missing final newline are
+preserved. The newline before the next header belongs to the preceding
+block. A header at the end can give an empty string.
+
+The exact column-zero prefix `# %% literal:` is reserved, even inside
+Python strings. In a **text block**, add one extra leading backslash to
+any line starting with that prefix, including lines that already have
+backslashes before it. The decoder removes exactly one:
+
+| Send in the block | Text received |
+| --- | --- |
+| `\# %% literal:x` | `# %% literal:x` |
+| `\\# %% literal:x` | `\# %% literal:x` |
+| `\# %% literal:` | `# %% literal:` |
+| `\# %% literal:bad-name` | `# %% literal:bad-name` |
+
+Ordinary file reads never interpret headers. A JSON fallback wrapping the
+raw program in `input` uses the same block framing.
+
+**JSON function tools.** Put an optional object of strings next to
+`code`. Escape the text once for JSON. Keys are not Python variables:
+use `literals['src']`, not `src`. There are no reserved lines in this form.
+
+```json
+{"code":"await write_text_file(path='/app/main.py', content=literals['src'])","literals":{"src":"print(\"hello\")\n"}}
+```
+
+Both forms accept up to 64 unique, case-sensitive names matching
+`[A-Za-z_][A-Za-z0-9_]{0,63}` and 4 MiB of decoded UTF-8 text in total.
+An invalid envelope is rejected before execution. A missing name during
+execution raises `KeyError`: earlier effects are not undone. Passing
+text separately doesn't grant file or shell access, or quote it for
+another interpreter.
+
+**Lifetime and history.** Text is available only in this call. Pass it to
+a saved helper as an argument; use `store()` explicitly to keep a value.
+The display separates Python from text by showing a line and byte count
+per literal. Copying the Python omits the text. This isn't redaction: native arguments in history and
+recorded traces can include the text. ATIF v2 keeps the arguments on the
+action and only the program in `script_exec.source`.
+
+`ptc.literal_blocks` defaults to `auto`: on for canonical PTC except on
+Bedrock, whose fallback schemas cannot preserve this contract. If an
+older session already assigned `literal` or `literals` to a helper or
+tool, `auto` keeps the old names and disables literals. Explicit `"on"`
+rejects a conflict. To opt out, use `PTC__LITERAL_BLOCKS=off` or:
+
+```yaml
+ptc:
+  literal_blocks: "off"
+```
+
+This doesn't enable or disable PTC itself. With literals off, a fresh
+freeform program treats marker lines as Python comments. The agent refuses
+to replay a call with possible literal data as legacy Python.
+
 ## Reusing a small function in a session
 
 ### Calling a helper by name (preview)

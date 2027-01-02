@@ -1840,6 +1840,8 @@ class StreamingMessageHandle:
                     cursor_suffix=body_cursor,
                 )
             )
+            if preview.literal_rows:
+                code_renderables.append(Text("\n".join(preview.literal_rows), style="dim"))
             if segment.tool_completed:
                 code_renderables.append(build_code_rule(max_width=console.console.size.width))
                 if cursor_suffix:

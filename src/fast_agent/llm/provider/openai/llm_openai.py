@@ -74,6 +74,12 @@ from fast_agent.llm.provider.prompt_image_limits import (
     count_budget,
     rejected_image_limit,
 )
+from fast_agent.llm.provider.ptc_arguments import (
+    LiteralToolMatch,
+    is_literal_call,
+    literal_tool_match,
+    parse_literal_arguments,
+)
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
 from fast_agent.llm.provider.request_images import ChatRequestImageFitter, image_slots
 from fast_agent.llm.provider.streaming_timeouts import (
@@ -232,6 +238,7 @@ class _OpenAICompletionRequest:
     arguments: dict[str, Any]
     auto_image_model: str | None = None
     learned_image_limit: int | None = None
+    literal_tool: LiteralToolMatch | None = None
 
 
 @dataclass(slots=True)
@@ -1484,6 +1491,7 @@ class OpenAILLM(
             model_name=model_name,
             messages=messages,
             arguments=arguments,
+            literal_tool=literal_tool_match(tools),
         )
 
     def _openai_completion_messages(
@@ -2069,11 +2077,15 @@ class OpenAILLM(
         messages.append(cast("ChatCompletionMessageParam", message_dict))
         return response_content_blocks
 
-    async def _openai_stop_result(self, choice: Any, message: Any) -> _OpenAIStopResult:
+    async def _openai_stop_result(
+        self, choice: Any, message: Any, *, literal_tool: LiteralToolMatch | None = None
+    ) -> _OpenAIStopResult:
         if await self._is_tool_stop_reason(choice.finish_reason) and message.tool_calls:
             return _OpenAIStopResult(
                 stop_reason=LlmStopReason.TOOL_USE,
-                requested_tool_calls=self._openai_requested_tool_calls(message.tool_calls),
+                requested_tool_calls=self._openai_requested_tool_calls(
+                    message.tool_calls, literal_tool=literal_tool
+                ),
             )
         mapped_stop_reason = OPENAI_FINISH_REASON_MAP.get(choice.finish_reason)
         if mapped_stop_reason is not None:
@@ -2082,15 +2094,20 @@ class OpenAILLM(
         return _OpenAIStopResult(stop_reason=LlmStopReason.END_TURN)
 
     @staticmethod
-    def _openai_requested_tool_calls(tool_calls: Any) -> dict[str, CallToolRequest]:
+    def _openai_requested_tool_calls(
+        tool_calls: Any, *, literal_tool: LiteralToolMatch | None = None
+    ) -> dict[str, CallToolRequest]:
         requested_tool_calls: dict[str, CallToolRequest] = {}
         for tool_call in tool_calls:
             arguments = tool_call.function.arguments
-            tool_arguments = (
-                {}
-                if not arguments or arguments.strip() == ""
-                else from_json(arguments, allow_partial=True)
-            )
+            if is_literal_call(tool_call.function.name, literal_tool):
+                tool_arguments = parse_literal_arguments(arguments)
+            else:
+                tool_arguments = (
+                    {}
+                    if not arguments or arguments.strip() == ""
+                    else from_json(arguments, allow_partial=True)
+                )
             requested_tool_calls[tool_call.id] = CallToolRequest(
                 method="tools/call",
                 params=CallToolRequestParams(
@@ -2171,7 +2188,9 @@ class OpenAILLM(
 
         choice = response.choices[0]
         message = choice.message
-        stop_result = await self._openai_stop_result(choice, message)
+        stop_result = await self._openai_stop_result(
+            choice, message, literal_tool=request.literal_tool
+        )
         unusable_output = None
         if (
             stop_result.stop_reason == LlmStopReason.END_TURN

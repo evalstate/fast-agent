@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -653,6 +653,12 @@ class ToolAgent(LlmAgent, _ToolLoopAgent):
             after_tool_call=merge(base.after_tool_call, extra.after_tool_call),
             after_turn_complete=merge(base.after_turn_complete, extra.after_turn_complete),
         )
+
+    def _fresh_tool_scope(
+        self, reply: PromptMessageExtended, tools: list[Tool]
+    ) -> AbstractContextManager[None] | None:
+        """Optionally capture fresh-call state before hooks, scoped to one dispatch."""
+        return None
 
     async def _tool_runner_llm_step(
         self,

@@ -125,6 +125,9 @@ class SandboxImage:
                 "PTC disabled in the current runtime; this session contains saved PTC values. "
                 "Resume in a local POSIX environment with PTC enabled."
             )
+        if runtime is not None and self.bindings is not None:
+            runtime.check_literal_reservations(self.bindings.functions)
+            runtime.check_literal_reservations(self.bindings.helper_names)
         if self._functions is not None and (
             runtime is None or not runtime.session_helpers or runtime._provider != self._provider
         ):

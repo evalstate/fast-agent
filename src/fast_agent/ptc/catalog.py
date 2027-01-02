@@ -17,7 +17,10 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from fast_agent.mcp.common import McpDestination, get_server_name, is_namespaced_name
 from fast_agent.ptc.vocabulary import is_builtin_tool
-from fast_agent.tools.filesystem_tool_definitions import ATTACH_MEDIA_TOOL_NAME
+from fast_agent.tools.filesystem_tool_definitions import (
+    ATTACH_MEDIA_TOOL_NAME,
+    WRITE_TEXT_FILE_TOOL_NAME,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping
@@ -26,6 +29,8 @@ if TYPE_CHECKING:
 
     from fast_agent.ptc.search import SearchDocument
     from fast_agent.ptc.stubs import PtcFunction
+
+PtcToolFormat = Literal["json", "freeform"]
 
 MAX_HELPER_NAMES: Final = 256
 PTC_SEARCH_EXTRA_THRESHOLD: Final = 3
@@ -302,6 +307,9 @@ class PtcCatalog:
     shared_functions: tuple[str, ...] = ()
     """Functions whose tools the model can also call directly."""
     shell_function: PtcFunction | None = None
+    tool_format: PtcToolFormat = "json"
+    literal_blocks: bool = False
+    """Text framing and name reservations are frozen with the tool surface."""
     type_check_stubs: str = ""
     retired: frozenset[str] = frozenset()
     """Names assigned earlier in this conversation whose tools are gone."""
@@ -321,6 +329,13 @@ class PtcCatalog:
                 if function.tool_name == tool.name:
                     return name
         return None
+
+    @cached_property
+    def literal_writer(self) -> str | None:
+        """The built-in in the literal example is part of the cached instructions."""
+        return (
+            self.builtin_function_name(WRITE_TEXT_FILE_TOOL_NAME) if self.literal_blocks else None
+        )
 
     @cached_property
     def attach_media_function(self) -> str | None:

@@ -124,6 +124,7 @@ from fast_agent.llm.provider.openai.web_tools import (
     build_web_search_tool,
     resolve_web_search,
 )
+from fast_agent.llm.provider.ptc_arguments import LiteralToolMatch, literal_tool_match
 from fast_agent.llm.provider.reasoning_config import reasoning_setting_from_config
 from fast_agent.llm.provider.request_images import (
     ImageBudget,
@@ -209,6 +210,7 @@ class _ResponsesCompletionContext:
     display_model: str
     requested_service_tier: ResponsesServiceTier | None
     hosted_persistent: bool = False
+    literal_tool: LiteralToolMatch | None = None
 
 
 @dataclass(slots=True)
@@ -233,6 +235,7 @@ class _ResponsesWsContext:
     started_at: float
     phase_timings: dict[str, float]
     image_report: ImageFitReport | None = None
+    literal_tool: LiteralToolMatch | None = None
 
     @property
     def hosted_persistent(self) -> bool:
@@ -1440,6 +1443,7 @@ class ResponsesLLM(
     def _responses_completion_context(
         self,
         request_params: RequestParams,
+        tools: list[Tool] | None = None,
     ) -> _ResponsesCompletionContext:
         model_name = (
             request_params.model or self.default_request_params.model or DEFAULT_RESPONSES_MODEL
@@ -1451,6 +1455,7 @@ class ResponsesLLM(
         )
         return _ResponsesCompletionContext(
             model_name=model_name,
+            literal_tool=literal_tool_match(tools),
             transport=transport,
             display_model=display_model,
             requested_service_tier=self._resolve_service_tier(request_params, model_name),
@@ -1684,7 +1689,9 @@ class ResponsesLLM(
         tool_calls = (
             None
             if stop_reason in (LlmStopReason.SAFETY, LlmStopReason.TIMEOUT)
-            else self._extract_tool_calls(response, replay_metadata=tool_call_metadata)
+            else self._extract_tool_calls(
+                response, replay_metadata=tool_call_metadata, literal_tool=context.literal_tool
+            )
         )
         channels = self._add_response_channel(
             channels, OPENAI_TOOL_CALL_METADATA, tool_call_metadata
@@ -1794,7 +1801,7 @@ class ResponsesLLM(
         request_params: RequestParams,
         tools: list[Tool] | None = None,
     ) -> PromptMessageExtended:
-        context = self._responses_completion_context(request_params)
+        context = self._responses_completion_context(request_params, tools)
         self._log_chat_progress(self.chat_turn(), model=context.display_model)
         self._reset_responses_transport_diagnostics()
         try:
@@ -2200,6 +2207,7 @@ class ResponsesLLM(
 
         return _ResponsesWsContext(
             model_name=model_name,
+            literal_tool=literal_tool_match(tools),
             requested_service_tier=self._resolve_service_tier(request_params, model_name),
             normalized_input=normalized_input,
             arguments=arguments,

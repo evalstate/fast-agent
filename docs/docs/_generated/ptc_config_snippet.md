@@ -8,6 +8,8 @@ ptc:
   direct_tools: []
   nested_tools: []
   tool_format: 'auto'
+  literal_blocks: 'auto'
+  literal_example: 'file'
   inherit_env: []
   type_check: true
   function_persistence: 'off'

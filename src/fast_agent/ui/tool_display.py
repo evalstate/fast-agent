@@ -39,6 +39,7 @@ from fast_agent.ui.apply_patch_preview import (
 from fast_agent.ui.edit_file_preview import build_edit_file_preview, format_edit_file_preview
 from fast_agent.ui.message_primitives import MESSAGE_CONFIGS, MessageType
 from fast_agent.ui.message_styles import build_code_rule, format_code_tool_pill_label
+from fast_agent.ui.sandbox_display import is_sandbox_call, sandbox_display
 from fast_agent.ui.shell_output_truncation import (
     format_shell_output_line_count,
     truncate_shell_output_lines,
@@ -659,12 +660,14 @@ class ToolDisplay:
         if (
             arguments == "auto"
             and request_count == 1
+            and prepared.code_language is None
             and self._is_generic_tool(tool_name, metadata)
         ):
             console.console.print(self._compact_generic_argument_preview(tool_args))
             return
         show_specialized_body = (
-            metadata.get("variant") in {"code", "shell"}
+            prepared.code_language is not None
+            or metadata.get("variant") in {"code", "shell"}
             or is_apply_patch_tool_name(tool_name)
             or normalize_tool_name(tool_name) == EDIT_FILE_TOOL_NAME
         )
@@ -1029,13 +1032,13 @@ class ToolDisplay:
             and not is_app_integration_tool
             and post_content is None
             and self._is_generic_tool(tool_name)
-            and normalize_tool_name(tool_name) != "exec_sandbox"
+            and not is_sandbox_call(tool_name)
             else None
         )
         annotations = [preview.status if preview else status, *(bottom_metadata or [])]
         if short_id := format_tool_call_id(tool_call_id):
             annotations.append(f"id: {short_id}")
-        if tool_name and normalize_tool_name(tool_name) == "exec_sandbox":
+        if is_sandbox_call(tool_name):
             line = self._compact_code_rule_line(
                 message_type=MessageType.TOOL_RESULT,
                 name=name,
@@ -2369,9 +2372,17 @@ class ToolDisplay:
                 "language": language or "text",
             }
 
-        if metadata.get("variant") == "code":
+        sandbox = (
+            sandbox_display(tool_args, metadata) if is_sandbox_call(tool_name, metadata) else None
+        )
+        if sandbox or metadata.get("variant") == "code":
+            if sandbox:
+                metadata = {"language": "python"}
+                tool_args = {"code": sandbox.code}
             resolved_language = str(metadata.get("language") or "text")
             content, footer_items = self._build_code_tool_call_syntax(tool_args, metadata)
+            if sandbox and sandbox.rows:
+                content = Group(content, Text("\n".join(sandbox.rows), style="dim"))
             return PreparedToolCallDisplay(
                 content=content,
                 right_info=right_info,

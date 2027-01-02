@@ -43,6 +43,8 @@ async def _listed_code_tool(model: str, **ptc: Any) -> Tool:
     ("model", "settings", "freeform"),
     [
         ("gpt-6-astra", {}, True),
+        ("codexresponses.gpt-6.3-astra", {}, True),
+        ("codexresponses.gpt-6.2-sol", {}, True),
         ("gpt-6-luna", {}, True),
         ("gpt-5.6", {}, False),
         ("gpt-5.6", {"tool_format": "freeform"}, True),
@@ -56,11 +58,38 @@ async def test_code_tool_format_follows_model_default_and_setting(
 
     payload = get_openai_responses_custom_tool_payload(tool)
     assert (payload is not None) is freeform
-    assert ("FREEFORM" in (tool.description or "")) is freeform
+    description = tool.description or ""
+    assert ("FREEFORM" in description) is freeform
+    assert ("# %% literal:src" in description) is freeform
+    assert "literals['src']" in description
+    assert "literal(" not in description
     # Providers without custom tools fall back to the JSON schema, so it must stay valid.
     assert tool.input_schema["required"] == ["input" if freeform else "code"]
     if payload is not None:
         assert payload["format"]["syntax"] == "lark"
+
+
+@pytest.mark.asyncio
+async def test_literal_defaults_and_opt_out() -> None:
+    for model, settings in (
+        ("gpt-6.3-astra", {"literal_blocks": "off"}),
+        ("gpt-5.6", {"literal_blocks": "off"}),
+        ("bedrock.amazon.nova-pro-v1:0", {}),
+    ):
+        tool = await _listed_code_tool(model, **settings)
+        assert "literal" not in (tool.description or "")
+        assert "literals" not in tool.input_schema["properties"]
+        assert "literal_blocks" not in (tool.meta or {})
+
+
+def test_profile_cannot_force_literals_but_can_switch_to_canonical() -> None:
+    runtime = ProgrammaticToolRuntime(
+        ProgrammaticToolCallingSettings(function_names="profile", literal_blocks="on")
+    )
+    with pytest.raises(ValueError, match="canonical"):
+        runtime.model_tools([])
+    runtime.function_names = "canonical"
+    assert "literals" in runtime.model_tools([])[0].input_schema["properties"]
 
 
 async def _dispatch(name: str, arguments: dict[str, Any], call_id: str) -> CallToolResult:

@@ -28,9 +28,10 @@ from fast_agent.ui.live.model import (
     ToolRowItem,
     UserPromptItem,
 )
-from fast_agent.ui.live.reducer import ActivityReducer, _extract_streaming_code
+from fast_agent.ui.live.reducer import ActivityReducer
 from fast_agent.ui.live.stream_renderer import PrimaryStreamRenderer
 from fast_agent.ui.live.styles import sanitize_display_text
+from fast_agent.ui.sandbox_display import SandboxStream
 
 
 class _FakeTty:
@@ -712,9 +713,7 @@ def test_incremental_sandbox_code_decoding_matches_full_buffer_across_splits() -
                 chunk = payload[pos : pos + step]
                 acc += chunk
                 cell = reducer.stream_sandbox_code_delta("call-eq", chunk, agent_name="dev")
-                expected = sanitize_display_text(
-                    _extract_streaming_code(acc), preserve_newlines=True
-                )
+                expected = sanitize_display_text(SandboxStream().feed(acc), preserve_newlines=True)
                 assert cell.code == expected, (
                     f"payload[{idx}] step={step} pos={pos}: {cell.code!r} != {expected!r}"
                 )

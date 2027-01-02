@@ -24,10 +24,11 @@ from fast_agent.constants import (
     EVENTS_TOOL_NAME,
 )
 from fast_agent.context import Context
-from fast_agent.core.exceptions import AgentConfigError
+from fast_agent.core.exceptions import AgentConfigError, ModelConfigError
 from fast_agent.core.logging.logger import Logger
 from fast_agent.interfaces import FastAgentLLMProtocol
 from fast_agent.llm.model_database import ModelParameters
+from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.resolved_model import ResolvedModelSpec
 from fast_agent.mcp.common import get_server_name, is_namespaced_name
 from fast_agent.mcp.mcp_aggregator import MCPAggregator
@@ -122,6 +123,7 @@ class PtcDecision:
 
     enabled: bool
     function_names: PtcFunctionNames
+    literal_blocks_default: bool = True
 
     @property
     def canonical(self) -> bool:
@@ -271,7 +273,11 @@ class McpPtcCoordinator:
         if not self._context or not self._context.config:
             return PtcDecision(enabled=False, function_names="canonical")
         selection = self._selection(llm, for_new_session=for_new_session)
-        decision = PtcDecision(selection.enabled, self._function_names(llm))
+        decision = PtcDecision(
+            selection.enabled,
+            self._function_names(llm),
+            literal_blocks_default=selection.enabled and self._literal_default(llm),
+        )
         if not selection.enabled or self._environment_supported():
             return decision
         if not selection.explicit:
@@ -283,6 +289,17 @@ class McpPtcCoordinator:
             "custom environments until filesystem adapters are available. "
             "Host-local file access was not enabled.",
         )
+
+    def _literal_default(self, llm: FastAgentLLMProtocol | None) -> bool:
+        # Bedrock can fall back to a schema that drops the map. An explicit PTC
+        # selection also supports listing tools for an as-yet unresolved model.
+        if llm is not None:
+            return llm.provider != Provider.BEDROCK
+        try:
+            resolved = self._resolved_model(None)
+        except ModelConfigError:
+            return True
+        return resolved is None or resolved.provider != Provider.BEDROCK
 
     def _sync_canonical(self, llm: FastAgentLLMProtocol | None, decision: PtcDecision) -> None:
         if llm is not None and self._on_canonical_changed is not None:
@@ -714,6 +731,7 @@ class McpPtcCoordinator:
 
         return runtime.model_tools(
             merged_tools,
+            literal_blocks_default=self.decision.literal_blocks_default,
             sources=self.function_sources(
                 routes,
                 card_tool_names=card_tool_names,
@@ -880,6 +898,8 @@ class McpPtcCoordinator:
         # Local import: the fast_agent.acp package is only needed on this path.
         from fast_agent.acp.tool_call_context import acp_tool_call_context
 
+        # Capture the input contract before even the first (ACP notification) await.
+        catalog = runtime.catalog
         tool_handler = (
             self._tool_handler_lookup(request_params)
             if self._tool_handler_lookup is not None
@@ -894,7 +914,6 @@ class McpPtcCoordinator:
         )
 
         # Use the same snapshot for dispatch and display, even if the tool roster refreshes.
-        catalog = runtime.catalog
         display = self._display_provider()
         transcript = display.ptc_tool_display(self._name)
 

@@ -25,6 +25,12 @@ from fast_agent.llm.provider.openai.web_tools import (
     extract_url_citation_payload,
     normalize_web_search_call_payload,
 )
+from fast_agent.llm.provider.ptc_arguments import (
+    LiteralToolMatch,
+    invalid_literal_text,
+    is_literal_call,
+    parse_literal_arguments,
+)
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.usage_tracking import (
     usage_from_openai_responses,
@@ -329,7 +335,11 @@ class ResponsesOutputMixin:
         return usage_from_openai_responses(usage, provider=provider, model=model)
 
     def _extract_tool_calls(
-        self, response: Any, *, replay_metadata: list[ContentBlock] | None = None
+        self,
+        response: Any,
+        *,
+        replay_metadata: list[ContentBlock] | None = None,
+        literal_tool: LiteralToolMatch | None = None,
     ) -> dict[str, CallToolRequest] | None:
         tool_calls: dict[str, CallToolRequest] = {}
         duplicate_call_ids: list[str] = []
@@ -351,7 +361,21 @@ class ResponsesOutputMixin:
             name = first_nonempty_string(getattr(item, "name", None)) or "tool"
             if self._provider_managed_function_type(name):
                 continue
-            arguments = self._tool_call_arguments(item, item_type=item_type)
+            literal_call = is_literal_call(name, literal_tool)
+            if literal_call and (
+                getattr(response, "status", None) == "incomplete"
+                or getattr(item, "status", None) in ("in_progress", "incomplete")
+                or (tool_kind == "custom" and hasattr(item, "arguments"))
+                or (tool_kind == "function" and hasattr(item, "input"))
+            ):
+                # A malformed envelope may still start with valid Python.
+                arguments = {}
+            elif literal_call and tool_kind == "function":
+                arguments = parse_literal_arguments(getattr(item, "arguments", None))
+            else:
+                arguments = self._tool_call_arguments(item, item_type=item_type)
+                if literal_call and invalid_literal_text(arguments):
+                    arguments = {}
             # Use call_id as the primary tool identifier.
             #
             # Streaming tool notifications (and tool results) use call_id, while id can

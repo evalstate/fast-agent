@@ -128,7 +128,7 @@ def from_json(json_str: str) -> list[PromptMessageExtended]:
     Returns:
         List of PromptMessageExtended objects
     """
-    return messages_from_dict(json.loads(json_str))
+    return messages_from_dict(json.loads(json_str, object_pairs_hook=unique_json_object))
 
 
 def messages_from_dict(result_dict: dict) -> list[PromptMessageExtended]:
@@ -216,7 +216,7 @@ def load_json(file_path: str) -> list[PromptMessageExtended]:
 
     try:
         return from_json(json_str)
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:
         raise AgentConfigError(
             f"Failed to parse JSON prompt file: {file_path}",
             str(exc),

@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from fast_agent.ptc.catalog import MAX_HELPER_NAMES, ToolRoute
 from fast_agent.ptc.definitions import definition_version
 from fast_agent.ptc.helper_history import HelperCell, HelperRevision, HelperSummary
-from fast_agent.ptc.helper_syntax import Declaration, parse_cell
+from fast_agent.ptc.helper_syntax import Declaration, literal_conflict, parse_cell
 from fast_agent.ptc.output import SHOW_HELPER, SLICE_FILE_HELPER
 from fast_agent.ptc.prompt import PREIMPORTED_MODULES, PTC_TOOL_NAME
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
@@ -123,6 +123,11 @@ class HelperEnvironment:
     prelude: frozenset[str]
     _tools: dict[str, str] = field(default_factory=dict, init=False)
 
+    def literal_problem(self, decl: Declaration) -> str | None:
+        if self.catalog.literal_blocks:
+            return literal_conflict(decl.name, decl.references)
+        return None
+
     def reserved(self, name: str) -> bool:
         return name in _RESERVED or name in self.prelude or name in self.catalog.functions
 
@@ -150,6 +155,8 @@ def _bind(
         raise ValueError("Helper dependency cycle: " + " → ".join(exc.args[1])) from None
     for name in order:
         decl = edits[name]
+        if problem := env.literal_problem(decl):
+            raise ValueError(problem)
         if env.reserved(name) or name in env.catalog.retired:
             raise ValueError(f"`{name}` is reserved. Choose a different helper name.")
         pins: dict[str, str] = {}
@@ -177,6 +184,9 @@ def _problems(definitions: dict[str, Definition], env: HelperEnvironment) -> dic
         if name in checked:
             return
         checked.add(name)
+        if problem := env.literal_problem(definitions[name].declaration):
+            problems[name] = "blocked: " + problem.removesuffix(".")
+            return
         for dep, pin in definitions[name].pins.items():
             if pin.startswith("helper:"):
                 if dep not in definitions or "helper:" + definitions[dep].revision != pin:

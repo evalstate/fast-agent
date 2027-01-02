@@ -187,6 +187,7 @@ class SandboxCellItem:
     agent_name: str = "agent"
     state: SandboxCellState = "streaming_code"
     code: str = ""
+    literal_rows: tuple[str, ...] = ()
     previous_code: str | None = None
     retry_of_cell_number: int | None = None
     retry_diff_lines: list[str] = field(default_factory=list)

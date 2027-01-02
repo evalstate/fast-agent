@@ -33,6 +33,7 @@ from fast_agent.ui.edit_file_preview import (
     build_partial_edit_file_preview,
     format_edit_file_preview,
 )
+from fast_agent.ui.sandbox_display import SandboxStream, is_sandbox_call, resolve_stream_metadata
 from fast_agent.ui.streaming.json_prefix import JsonPrefixFormatter
 from fast_agent.ui.syntax_highlighting import syntax_language_for_path
 from fast_agent.utils.reasoning_stream_parser import ReasoningSegment, ReasoningStreamParser
@@ -452,18 +453,51 @@ class ToolStreamState:
     decoder: LiteralNewlineDecoder = field(default_factory=LiteralNewlineDecoder)
     json_formatter: JsonPrefixFormatter | None = None
     json_formatter_length: int = 0
+    sandbox: SandboxStream | None = None
+    sandbox_chunks: list[str] = field(default_factory=list)
+    literal_rows: tuple[str, ...] = ()
 
     def append(self, chunk: str) -> None:
         if not chunk:
             return
-        self.raw_text += chunk
-        self.display_text += self.decoder.decode(chunk)
+        if self.sandbox or is_sandbox_call(
+            self.canonical_tool_name or self.tool_name, self.tool_metadata
+        ):
+            if self.sandbox is None:
+                self.sandbox = SandboxStream.for_tool(self.tool_metadata)
+            self.sandbox_chunks.append(chunk)
+            self.display_text += self.sandbox.feed(chunk)
+        else:
+            self.raw_text += chunk
+            self.display_text += self.decoder.decode(chunk)
+
+    def finish_sandbox(self) -> None:
+        assert self.sandbox is not None
+        display = self.sandbox.finish("".join(self.sandbox_chunks))
+        self.sandbox_chunks.clear()
+        self.display_text = display.code
+        self.literal_rows = display.rows
 
     def has_visible_content(self) -> bool:
-        return bool(self.raw_text or self.display_text or self.status_text or self.result_text)
+        return bool(
+            self.raw_text
+            or self.display_text
+            or self.status_text
+            or self.result_text
+            or self.sandbox
+        )
 
     def code_preview(self) -> "ToolCodePreview | None":
         tool_name = self.canonical_tool_name or self.tool_name
+        if self.sandbox:
+            if not self.display_text:
+                return None
+            return ToolCodePreview(
+                code=self.display_text,
+                language="python",
+                complete=self.completed or self.sandbox.done,
+                literal_rows=self.literal_rows,
+            )
         if is_write_text_file_tool_name(tool_name):
             content = extract_partial_json_string_field(self.raw_text, field_name="content")
             path_field = extract_partial_json_string_field(self.raw_text, field_name="path")
@@ -571,6 +605,8 @@ class ToolStreamState:
         display_name = self.tool_name or "tool"
         canonical_name = self.canonical_tool_name or display_name
         header = self._render_header(prefix=prefix, tool_name=display_name)
+        if self.sandbox:
+            return header + "\n".join((self.display_text, *self.literal_rows))
         args_text = self._render_args_text(tool_name=canonical_name)
 
         if self.preserve_details and not self.completed:
@@ -830,6 +866,7 @@ class ToolCodePreview:
     complete: bool
     variant: Literal["code", "shell"] = "code"
     path: str | None = None
+    literal_rows: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1146,10 +1183,7 @@ class StreamSegmentAssembler:
             return True
         if self._reasoning_parser.in_think or self._reasoning_parser.has_pending_text:
             return True
-        for state in self._tool_states.values():
-            if state.raw_text or state.display_text or state.status_text or state.result_text:
-                return True
-        return False
+        return any(state.has_visible_content() for state in self._tool_states.values())
 
     def handle_stream_chunk(self, chunk: StreamChunk) -> bool:
         if chunk.event == "rollback":
@@ -1342,7 +1376,11 @@ class StreamSegmentAssembler:
         if not chunk:
             return False
         state = self._ensure_context_tool_state(context)
+        before = len(state.display_text)
+        done = state.sandbox.done if state.sandbox else None
         state.append(chunk)
+        if state.sandbox and state.sandbox.done == done and len(state.display_text) == before:
+            return False
         self._update_tool_segment(state, pretty=False)
         return True
 
@@ -1365,6 +1403,8 @@ class StreamSegmentAssembler:
         if state is None:
             return False
         state.completed = True
+        if state.sandbox:
+            state.finish_sandbox()
         if not state.has_visible_content():
             self._remove_tool_state(context.tool_use_id)
             return False
@@ -1482,6 +1522,9 @@ class StreamSegmentAssembler:
         state.decoder = LiteralNewlineDecoder()
         state.json_formatter = None
         state.json_formatter_length = 0
+        state.sandbox = None
+        state.sandbox_chunks.clear()
+        state.literal_rows = ()
 
     @classmethod
     def _apply_replacement(cls, state: ToolStreamState, chunk: str) -> None:
@@ -1510,7 +1553,7 @@ class StreamSegmentAssembler:
                 return metadata
         if self._tool_metadata_resolver is None or not tool_name:
             return None
-        return self._tool_metadata_resolver(tool_name)
+        return resolve_stream_metadata(tool_name, self._tool_metadata_resolver)
 
     def _update_tool_segment(self, state: ToolStreamState, *, pretty: bool) -> None:
         if state.segment_index is None or state.segment_index >= len(self._buffer.segments):

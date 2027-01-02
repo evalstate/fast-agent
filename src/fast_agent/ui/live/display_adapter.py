@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -34,7 +34,6 @@ from fast_agent.ui.live.model import (
 )
 from fast_agent.ui.live.reducer import (
     ProjectedToolResult,
-    extract_sandbox_code_arg,
     project_tool_result_for_live,
 )
 from fast_agent.ui.live.styles import (
@@ -49,11 +48,12 @@ from fast_agent.ui.mermaid_utils import (
     detect_diagram_type,
     extract_mermaid_diagrams,
 )
+from fast_agent.ui.sandbox_display import is_sandbox_call, resolve_stream_metadata, sandbox_display
 from fast_agent.ui.tool_previews import read_regular_text_file
 from fast_agent.utils.tool_names import normalize_tool_name
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator
 
     from mcp.types import CallToolResult
     from rich.console import Group
@@ -243,7 +243,10 @@ class LiveStreamingHandle:
         agent_name: str = "agent",
         model: str | None = None,
         on_assistant_response: AssistantResponseCallback | None = None,
+        tool_metadata_resolver: Callable[[str], Mapping[str, Any] | None] | None = None,
     ) -> None:
+        self._tool_metadata_resolver = tool_metadata_resolver
+        self._sandbox_metadata: dict[str, Mapping[str, object] | None] = {}
         self._store = store
         self._reducer = reducer
         self._agent_name = agent_name
@@ -333,13 +336,23 @@ class LiveStreamingHandle:
 
         chunk = str(payload.get("chunk") or "")
 
-        if tool_name == PTC_TOOL_NAME:
+        if tool_name and is_sandbox_call(tool_name):
             if event_type in ("start", "delta", "replace"):
+                metadata = payload.get("tool_metadata")
+                if not isinstance(metadata, Mapping):
+                    if tool_name not in self._sandbox_metadata and self._tool_metadata_resolver:
+                        self._sandbox_metadata[tool_name] = resolve_stream_metadata(
+                            tool_name, self._tool_metadata_resolver
+                        )
+                    metadata = self._sandbox_metadata.get(tool_name)
+                if not is_sandbox_call(tool_name, metadata):
+                    return
                 cell = self._reducer.stream_sandbox_code_delta(
                     tool_use_id,
                     chunk,
                     agent_name=self._agent_name,
                     replace=(event_type == "replace"),
+                    metadata=metadata,
                 )
                 self._attempt_ids.add(cell.item_id)
             elif event_type == "stop":
@@ -613,12 +626,13 @@ class LiveDisplay(ConsoleDisplay):
         tool_metadata_resolver: Callable[[str], Mapping[str, Any] | None] | None = None,
         context_baseline: StreamContextBaseline | None = None,
     ) -> Generator[StreamingHandle]:
-        _ = (show_hook_indicator, tool_metadata_resolver, context_baseline)
+        _ = (show_hook_indicator, context_baseline)
         handle = LiveStreamingHandle(
             self.store,
             self.reducer,
             agent_name=name or self.store.world.agent_name,
             model=model,
+            tool_metadata_resolver=tool_metadata_resolver,
             on_assistant_response=self._on_assistant_response,
         )
         try:
@@ -640,9 +654,11 @@ class LiveDisplay(ConsoleDisplay):
     ) -> None:
         _ = request_count
         agent = request.name or self.store.world.agent_name
-        if request.tool_name == PTC_TOOL_NAME:
-            code = extract_sandbox_code_arg(request.tool_args)
-            self.reducer.start_sandbox_cell(request.tool_call_id, code=code, agent_name=agent)
+        if is_sandbox_call(request.tool_name, request.metadata):
+            display = sandbox_display(request.tool_args, request.metadata)
+            self.reducer.start_sandbox_cell(
+                request.tool_call_id, display.code, literal_rows=display.rows, agent_name=agent
+            )
             return
 
         if request.source_label == "PTC":
@@ -690,7 +706,9 @@ class LiveDisplay(ConsoleDisplay):
         )
         if not display_tools_enabled():
             return
-        if tool_name == PTC_TOOL_NAME:
+        if tool_name == PTC_TOOL_NAME or (
+            is_sandbox_call(tool_name) and self.reducer._active_sandbox_cell(tool_call_id)
+        ):
             proj = project_tool_result_for_live(result)
             meta = getattr(result, "meta", None)
             ptc_calls = meta.get(FAST_AGENT_PTC_CALLS) if isinstance(meta, dict) else None

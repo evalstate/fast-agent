@@ -6,11 +6,13 @@ the model sees readable in one place, while ``output.py`` holds the optional syn
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META, SHELL_NAME_META, shell_dialect
 from fast_agent.ptc.output import SLICE_FILE_NOTE, PtcOutputGuidance, shell_output_note
 from fast_agent.ptc.stubs import SANDBOX_MODULES
+from fast_agent.ptc.vocabulary import PTC_SHELL_FUNCTION
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
 from fast_agent.utils.tool_names import POLL_PROCESS_TOOL_NAME, PROCESS_TOOL_NAME
 
@@ -72,7 +74,7 @@ Call failures raise `RuntimeError`{shell_exit_note}.
 - Sandbox imports: {modules}. Partial APIs (no `pydantic.BaseModel`); no external packages. \
 `os.environ` and `os.getenv()` see only allowlisted variables{home}. Unsupported: \
 subclassing built-ins (except `object` and `type`), `async with`, `async for`, `except*`.
-- Use Python quotes, not backticks or nested triple quotes.
+{quoting_note}\
 {shell_python_note}\
 {create_note}\
 {io_note}\
@@ -120,8 +122,8 @@ _DIRECT_SHELL_PYTHON_NOTE = (
     "`python3` or the project's Python command using the `{tool}` tool.\n"
 )
 _SHARED_NOTE = (
-    "- {functions} can also be called directly as tools: directly for a one-off step, "
-    "especially with quotes, heredocs or source code; from code for several steps or to "
+    "- {functions} can also be called directly as tools: directly for a one-off step{quoting}; "
+    "from code for several steps or to "
     "process results.\n"
 )
 _IO_NOTE = "- Sandbox Python has no direct access to files, commands or the network.{how}\n"
@@ -273,6 +275,93 @@ def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool) -> str:
     )
 
 
+def literal_example(
+    writer: str | None, *, freeform: bool, shell: str | None = None, show: bool = False
+) -> str:
+    """One complete exec_sandbox input, also used to recover from a direct write."""
+    access = "literals['src']"
+    if shell:
+        call = f"await {shell}(command={access})"
+        program = f"print(show({call}))" if show else f"print({call})"
+        text = "printf '%s\\n' \"first line\"\nprintf '%s\\n' 'C:\\tmp\\demo'\n"
+    else:
+        program = (
+            f"await {writer}(path='/app/main.py', content={access})"
+            if writer
+            else f"text = {access}"
+        )
+        text = 'print("hello")\n'
+    if freeform:
+        return f"{program}\n# %% literal:src\n{text}"
+    return json.dumps({"code": program, "literals": {"src": text}}, separators=(",", ":"))
+
+
+def _input_note(catalog: PtcCatalog, *, freeform: bool, guidance: str, show: bool) -> str:
+    prefix = _FREEFORM_INPUT_NOTE if freeform else ""
+    if not catalog.literal_blocks:
+        return prefix
+    shell = catalog.shell_function
+    use_shell = (
+        guidance != "file"
+        and shell is not None
+        and shell.python_name == catalog.builtin_function_name(PTC_SHELL_FUNCTION)
+        and _shell_dialect(catalog) in {"bash", "sh", "dash", "ksh", "zsh"}
+    )
+    example = literal_example(
+        catalog.literal_writer,
+        freeform=freeform,
+        shell=shell.python_name if use_shell and shell else None,
+        show=show,
+    )
+    if guidance in ("multiline", "multiline_edit") and use_shell:
+        rule = "- For EVERY multiline argument, including shell commands, file contents and edits, use "
+        if freeform:
+            # The same value can arrive as native custom text or a function's input string.
+            return (
+                "Send one raw input string. Start with Python, not JSON or a Markdown fence.\n"
+                f"{rule}`literals['src']` in Python. Never embed multiline text in a Python string. "
+                "Keep short one-line arguments inline. Write all Python first. Put raw text last "
+                "under `# %% literal:src` at column zero, one block per name for this call only. "
+                "No wrapping quotes or fences. In data, add one extra leading backslash to lines "
+                "starting with zero or more backslashes then `# %% literal:`.\n"
+                f"{example}"
+            )
+        if guidance == "multiline_edit" and (
+            editor := catalog.builtin_function_name(EDIT_FILE_TOOL_NAME)
+        ):
+            edit = json.dumps(
+                {
+                    "code": (
+                        f"await {editor}(path='/app/site.ini', old_string=literals['before'], "
+                        "new_string=literals['after'])"
+                    ),
+                    "literals": {"before": "[site]\nport=8000", "after": "[site]\nport=8080"},
+                },
+                separators=(",", ":"),
+            )
+            example += f"\nEdit example arguments:\n{edit}"
+        return (
+            f"{rule}a named entry in `literals`. Do not put multiline text inside a Python string. "
+            "Read `literals['src']`, never bare `src`. Keep short one-line arguments inline. "
+            "Use JSON strings inside the map; do not stringify the map itself. Example arguments:\n"
+            f"{example}\n"
+        )
+    if freeform:
+        return (
+            f"{prefix}"
+            "- For files or scripts use `literals['src']` in Python. Put raw text LAST under "
+            "`# %% literal:src` at column zero, one block per name, for this call only. "
+            "No wrapping quotes or fences. In data, if a line starts with zero or more "
+            "backslashes then `# %% literal:`, add one extra leading backslash (removed).\n"
+            f"{example}"
+        )
+    return (
+        "- For files or scripts put text beside `code` in `literals` for this call only. "
+        "Read it as `literals['src']`, NOT `src`. Escape once for JSON:\n"
+        f"{example}\n"
+    )
+
+
 def render_instructions(
     catalog: PtcCatalog,
     *,
@@ -284,6 +373,7 @@ def render_instructions(
     canonical: bool,
     direct_shell_tool: str | None,
     type_check: bool,
+    literal_guidance: str = "file",
     session_helpers: bool = False,
 ) -> str:
     """Render the prose instructions section of ``exec_sandbox``."""
@@ -329,8 +419,23 @@ def render_instructions(
         ),
         shell_output_note=_shell_output_note(catalog, output_guidance=output_guidance),
         shell_batch_note=_SHELL_BATCH_NOTE.format(function=shell.python_name) if shell else "",
-        shared_note=_SHARED_NOTE.format(functions=shared) if shared else "",
-        input_note=_FREEFORM_INPUT_NOTE if freeform else "",
+        shared_note=_SHARED_NOTE.format(
+            functions=shared,
+            quoting=""
+            if catalog.literal_blocks
+            else ", especially with quotes, heredocs or source code",
+        )
+        if shared
+        else "",
+        input_note=_input_note(
+            catalog,
+            freeform=freeform,
+            guidance=literal_guidance,
+            show=output_guidance != "off",
+        ),
+        quoting_note=""
+        if catalog.literal_blocks
+        else "- Use Python quotes, not backticks or nested triple quotes.\n",
         persist_note=_PERSIST_NOTE if session_helpers else "",
         store_note=_SESSION_NOTE
         if session_helpers

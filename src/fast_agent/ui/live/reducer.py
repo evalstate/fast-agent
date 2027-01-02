@@ -11,7 +11,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
@@ -31,9 +31,6 @@ from fast_agent.mcp.background_wake import (
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.ptc.definitions import visible_signatures
 from fast_agent.ptc.search import SEARCH_FUNCTION_NAME
-from fast_agent.tools.apply_patch_tool import (
-    APPLY_PATCH_INPUT_FIELD as FREEFORM_TOOL_INPUT_FIELD,
-)
 from fast_agent.tools.invocation_context import outer_tool_call_id
 from fast_agent.ui.citation_display import split_citation_blocks
 from fast_agent.ui.live.hc_parser import parse_hc_shell_commands
@@ -73,6 +70,7 @@ from fast_agent.ui.live.queue_state import is_editable_queued_input, pop_queued_
 from fast_agent.ui.live.styles import (
     sanitize_rich_text_ansi16,
 )
+from fast_agent.ui.sandbox_display import SandboxStream, is_sandbox_call, sandbox_display
 from fast_agent.utils.links import normalize_link_target, parse_link_uri
 from fast_agent.utils.text import sanitize_display_text, strip_ansi
 
@@ -461,63 +459,9 @@ _MONTY_RESULT_TRAILER_RE = re.compile(
 _TRACEBACK_LINE_RE = re.compile(r'File\s+"<[^"]+>",\s+line\s+(\d{1,10})\b')
 _GENERIC_LINE_RE = re.compile(r"\bline\s+(\d{1,10})\b")
 _SKYBRIDGE_URI_RE = re.compile(r"""ui://[^\s\)\]"'>]+""")
-_CODE_KEY_RE = re.compile(r'"code"\s*:\s*"')
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
 
-_ESCAPES: dict[str, str] = {
-    "n": "\n",
-    "t": "\t",
-    "r": "\r",
-    '"': '"',
-    "\\": "\\",
-    "/": "/",
-    "b": "\b",
-    "f": "\f",
-}
 
-
-def _extract_streaming_code(raw_buf: str) -> str:
-    """Incrementally decode the ``"code"`` string from partial JSON or pass raw code through."""
-    stripped = raw_buf.lstrip()
-    if not stripped:
-        return ""
-    if not stripped.startswith("{"):
-        return raw_buf
-
-    match = _CODE_KEY_RE.search(stripped)
-    if match is None:
-        return ""
-
-    out: list[str] = []
-    i = match.end()
-    n = len(stripped)
-    while i < n:
-        ch = stripped[i]
-        if ch == "\\":
-            if i + 1 >= n:
-                break
-            nxt = stripped[i + 1]
-            if nxt == "u":
-                if i + 6 > n:
-                    break
-                hex_part = stripped[i + 2 : i + 6]
-                try:
-                    out.append(chr(int(hex_part, 16)))
-                except ValueError:
-                    out.append(stripped[i : i + 6])
-                i += 6
-                continue
-            out.append(_ESCAPES.get(nxt, nxt))
-            i += 2
-            continue
-        if ch == '"':
-            break
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-_JSON_STR_SPECIAL_RE = re.compile(r'[\\"]')
 _NEEDS_SANITIZE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 _INCOMPLETE_ANSI_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-?]*[ -/]*)?$")
 
@@ -552,9 +496,7 @@ def _sanitize_no_ansi(text: str, col: int) -> tuple[str, int]:
 class _SandboxCodeStreamDecoder:
     """O(delta) incremental JSON ``"code"`` extractor + display sanitizer."""
 
-    mode: Literal["leading_ws", "seeking_key", "in_string", "done", "raw"] = "leading_ws"
-    header_buf: str = ""
-    pending_escape: str = ""
+    source: SandboxStream = field(default_factory=SandboxStream)
     pending_cr: bool = False
     col: int = 0
     ansi_tail: str = ""
@@ -596,81 +538,8 @@ class _SandboxCodeStreamDecoder:
                 if clean:
                     self.committed += clean
 
-    def _decode_json_string_chunk(self, delta: str) -> None:
-        chunk = self.pending_escape + delta if self.pending_escape else delta
-        self.pending_escape = ""
-        n = len(chunk)
-        i = 0
-        parts: list[str] = []
-        while i < n:
-            match = _JSON_STR_SPECIAL_RE.search(chunk, i)
-            if match is None:
-                parts.append(chunk[i:])
-                break
-            pos = match.start()
-            if pos > i:
-                parts.append(chunk[i:pos])
-            ch = chunk[pos]
-            if ch == '"':
-                self.mode = "done"
-                break
-            if pos + 1 >= n:
-                self.pending_escape = "\\"
-                break
-            nxt = chunk[pos + 1]
-            if nxt == "u":
-                if pos + 6 > n:
-                    self.pending_escape = chunk[pos:]
-                    break
-                hex_part = chunk[pos + 2 : pos + 6]
-                try:
-                    parts.append(chr(int(hex_part, 16)))
-                except ValueError:
-                    parts.append(chunk[pos : pos + 6])
-                i = pos + 6
-                continue
-            parts.append(_ESCAPES.get(nxt, nxt))
-            i = pos + 2
-        if parts:
-            self._consume_decoded("".join(parts))
-
     def feed(self, delta: str) -> str:
-        if delta:
-            if self.mode == "in_string":
-                self._decode_json_string_chunk(delta)
-            elif self.mode == "raw":
-                self._consume_decoded(delta)
-            elif self.mode == "done":
-                pass
-            elif self.mode == "leading_ws":
-                self.header_buf += delta
-                stripped = self.header_buf.lstrip()
-                if stripped:
-                    if not stripped.startswith("{"):
-                        raw = self.header_buf
-                        self.header_buf = ""
-                        self.mode = "raw"
-                        self._consume_decoded(raw)
-                    else:
-                        self.header_buf = stripped
-                        self.mode = "seeking_key"
-                        match = _CODE_KEY_RE.search(self.header_buf)
-                        if match is not None:
-                            rem = self.header_buf[match.end() :]
-                            self.header_buf = ""
-                            self.mode = "in_string"
-                            if rem:
-                                self._decode_json_string_chunk(rem)
-            elif self.mode == "seeking_key":
-                self.header_buf += delta
-                match = _CODE_KEY_RE.search(self.header_buf)
-                if match is not None:
-                    rem = self.header_buf[match.end() :]
-                    self.header_buf = ""
-                    self.mode = "in_string"
-                    if rem:
-                        self._decode_json_string_chunk(rem)
-
+        self._consume_decoded(self.source.feed(delta))
         if self.ansi_tail:
             preview, _ = _sanitize_no_ansi(strip_ansi(self.ansi_tail), self.col)
             return self.committed + preview
@@ -731,17 +600,6 @@ def _reasoning_summary(text: str, *, max_len: int = 100) -> str:
         if (cleaned := line.replace("**", "").strip().strip("#*-•>_` ").strip())
     ]
     return " ".join(" ".join(parts).split())[:max_len]
-
-
-def extract_sandbox_code_arg(tool_args: dict[str, Any] | None) -> str:
-    """Extract Python source from ``exec_sandbox`` args (``code`` or freeform input field)."""
-    if not tool_args:
-        return ""
-    for key in ("code", FREEFORM_TOOL_INPUT_FIELD, "input", "__freeform__"):
-        val = tool_args.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return ""
 
 
 def _compact_val(val: Any, *, max_len: int = 48) -> str:
@@ -2587,6 +2445,7 @@ class ActivityReducer:
         *,
         agent_name: str = "agent",
         replace: bool = False,
+        metadata: Mapping[str, object] | None = None,
     ) -> SandboxCellItem:
         """Incrementally stream ``exec_sandbox`` Python code (decoding partial JSON safely)."""
         turn, cell = self._prepare_sandbox_turn_and_find_cell(tool_use_id, agent_name=agent_name)
@@ -2601,14 +2460,12 @@ class ActivityReducer:
             cell.tool_use_id = tool_use_id
             self._sandbox_by_tool_use_id[tool_use_id] = cell
 
-        if replace:
-            decoder = _SandboxCodeStreamDecoder()
+        decoder = self._sandbox_code_decoders.get(cell.item_id)
+        if replace or decoder is None:
+            decoder = _SandboxCodeStreamDecoder(SandboxStream.for_tool(metadata))
             self._sandbox_code_decoders[cell.item_id] = decoder
-        else:
-            decoder = self._sandbox_code_decoders.get(cell.item_id)
-            if decoder is None:
-                decoder = _SandboxCodeStreamDecoder()
-                self._sandbox_code_decoders[cell.item_id] = decoder
+        elif decoder.source.done:
+            return cell
         decoded = decoder.feed(raw_json_or_code_delta)
         if replace or decoded or not cell.code:
             cell.code = decoded
@@ -2622,6 +2479,7 @@ class ActivityReducer:
         code: str,
         *,
         agent_name: str = "agent",
+        literal_rows: tuple[str, ...] = (),
     ) -> SandboxCellItem:
         """Open or transition a ``SandboxCellItem`` to ``executing``, computing retry diffs."""
         code = sanitize_display_text(code, preserve_newlines=True)
@@ -2635,7 +2493,7 @@ class ActivityReducer:
                 code=code,
             )
         else:
-            if code:
+            if code or literal_rows:
                 cell.code = code
             if tool_use_id:
                 cell.tool_use_id = tool_use_id
@@ -2643,6 +2501,7 @@ class ActivityReducer:
             cell.state = "executing"
             self._sandbox_code_decoders.pop(cell.item_id, None)
 
+        cell.literal_rows = literal_rows
         prev_failed = self._find_previous_failed_sandbox(cell)
         if prev_failed is not None and cell.code and prev_failed.code != cell.code:
             cell.previous_code = prev_failed.code
@@ -4628,6 +4487,7 @@ class ActivityReducer:
             FAST_AGENT_PTC_CALLS,
             FAST_AGENT_TIMING,
             FAST_AGENT_TOOL_LOOP_MESSAGE,
+            FAST_AGENT_TOOL_METADATA,
             FAST_AGENT_TOOL_TIMING,
             REASONING,
         )
@@ -4636,6 +4496,7 @@ class ActivityReducer:
         from fast_agent.ptc.context_blocks import user_authored_text
         from fast_agent.ptc.transcript import SandboxResult
         from fast_agent.session.snapshot import SessionSnapshot
+        from fast_agent.session.trace_export_common import last_json_channel_object
         from fast_agent.ui.terminal_images import extract_image_render_items
 
         def _extract_clean_text(message: Any) -> tuple[str, list[str]]:
@@ -4966,15 +4827,30 @@ class ActivityReducer:
                         targs = getattr(params, "arguments", None) or {}
                         if raw_tname:
                             triggered_tools.append(raw_tname)
-                        if raw_tname == "exec_sandbox":
-                            # A new historical request is never a streaming update to an
-                            # earlier cell, even if the provider reused its call ID.
+                        # The paired result carries the display policy that was
+                        # in force for this call, independent of today's model.
+                        meta = None
+                        if is_sandbox_call(raw_tname) and msg_idx + 1 < len(messages):
+                            result_msg = messages[msg_idx + 1]
+                            if isinstance(result_msg, PromptMessageExtended):
+                                payload = last_json_channel_object(
+                                    result_msg, FAST_AGENT_TOOL_METADATA
+                                )
+                                value = (payload or {}).get(str(tid))
+                                if isinstance(value, dict):
+                                    meta = value
+                        if is_sandbox_call(raw_tname, meta):
+                            # A historical request is never a streaming update,
+                            # even if the provider reused a call ID.
                             self._sandbox_by_tool_use_id.pop(str(tid), None)
+                            display = sandbox_display(
+                                targs if isinstance(targs, dict) else None,
+                                meta,
+                            )
                             self.start_sandbox_cell(
                                 str(tid),
-                                extract_sandbox_code_arg(
-                                    targs if isinstance(targs, dict) else None
-                                ),
+                                display.code,
+                                literal_rows=display.rows,
                                 agent_name=agent_name,
                             )
                         elif raw_tname:

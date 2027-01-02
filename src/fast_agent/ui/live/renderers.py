@@ -851,6 +851,9 @@ def _render_sandbox_cell_parts(
                 RenderedBlockPart(kind="payload", text=highlighted, copy_artifact=script_artifact)
             )
 
+    for row in cell.literal_rows:
+        parts.append(RenderedBlockPart(kind="chrome", text=_fit_line(Text(row, style=muted), cols)))
+
     has_stdout = bool(cell.stdout_text.strip())
     # Use the same start-order numbers as fullscreen and the /copy picker.
     # Keep raw child bodies out of permanent scrollback unless the script

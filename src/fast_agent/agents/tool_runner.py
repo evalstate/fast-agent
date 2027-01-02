@@ -196,6 +196,7 @@ class ToolRunner:
         self._last_message: PromptMessageExtended | None = None
 
         self._pending_tool_request: PromptMessageExtended | None = None
+        self._dispatch_scope: AbstractContextManager[None] | None = None
         self._pending_tool_response: PromptMessageExtended | None = None
         self._staged_terminal_response: PromptMessageExtended | None = None
         self._pending_input_messages: list[PromptMessageExtended] = []
@@ -313,7 +314,11 @@ class ToolRunner:
         return self._tools
 
     async def _call_llm(self) -> PromptMessageExtended:
+        from fast_agent.llm.fastagent_llm import generated_tool_replies
+
         commit_count = self._agent._history_commit_count
+        generated: list[tuple[PromptMessageExtended, list[Tool]]] = []
+        token = generated_tool_replies.set(generated)
         try:
             tools = self._tools_for_next_llm_call()
             assistant_message = await self._agent._tool_runner_llm_step(
@@ -322,7 +327,15 @@ class ToolRunner:
                 tools=tools,
             )
             self._last_llm_tools = tools
+            self._dispatch_scope = None
+            if generated and generated[-1][0] is assistant_message:
+                from fast_agent.agents.tool_agent import ToolAgent
+
+                if isinstance(self._agent, ToolAgent):
+                    self._dispatch_scope = self._agent._fresh_tool_scope(*generated[-1])
         finally:
+            generated.clear()
+            generated_tool_replies.reset(token)
             self._turn_messages.extend(take_applied_steering(self._agent))
             # Rendering can fail or be cancelled after the LLM step commits history.
             # Those inputs (including any tool response) already belong to history,
@@ -731,6 +744,7 @@ class ToolRunner:
         if self._pending_tool_response is not None:
             return self._pending_tool_response
 
+        scope, self._dispatch_scope = self._dispatch_scope, None
         try:
             hook_phase = "before_tool_call"
             if self._hooks.before_tool_call is not None:
@@ -746,11 +760,12 @@ class ToolRunner:
                     catalog_owner=self._agent if self._listed_tools_for_step else None,
                 )
                 try:
-                    if turn := managed_turn(self._agent):
-                        turn.dispatch()
-                    tool_message = await self._agent.run_tools(
-                        self._pending_tool_request, request_params=self._request_params
-                    )
+                    with scope or nullcontext():
+                        if turn := managed_turn(self._agent):
+                            turn.dispatch()
+                        tool_message = await self._agent.run_tools(
+                            self._pending_tool_request, request_params=self._request_params
+                        )
                 finally:
                     reset_active_prepared_tool_tags(tag_token)
         except SessionClosedError:

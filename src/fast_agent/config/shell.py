@@ -435,6 +435,25 @@ class ProgrammaticToolCallingSettings(BaseModel):
     `freeform` sends raw Python as a Responses custom (grammar) tool, avoiding JSON escaping.
     `auto` uses the model's default (freeform for GPT-6)."""
 
+    literal_blocks: Literal["auto", "on", "off"] = "auto"
+    """Pass file or script text separately from the Python program, for this call only.
+    `auto` enables literals for canonical PTC except on Bedrock or if names conflict.
+    Set `"off"` for legacy input or `"on"` to require literals.
+    Does not enable PTC or change the tool format, permissions or persistence."""
+
+    literal_example: Literal["file", "shell", "multiline", "multiline_edit"] = "file"
+    """Experimental literal guidance. `shell` changes just the example; `multiline` also
+    asks for a literal for every multiline argument. `multiline_edit` adds a JSON edit
+    example when available. These modes do not enable tools or literals."""
+
+    @field_validator("literal_blocks", mode="before")
+    @classmethod
+    def _literal_mode(cls, value: object) -> object:
+        # YAML 1.1 loaders can decode unquoted on/off as booleans.
+        if isinstance(value, bool):
+            return "on" if value else "off"
+        return value
+
     inherit_env: list[str] = Field(default_factory=list)
     """Additional exact host variable names visible to sandbox Python with local shell access."""
 

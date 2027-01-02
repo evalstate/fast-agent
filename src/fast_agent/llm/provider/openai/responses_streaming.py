@@ -583,7 +583,13 @@ class ResponsesStreamingMixin(ResponsesStreamingBaseMixin):
         """Count one tool-input delta and raise once a single call exceeds ``limit``."""
         index = getattr(event, "output_index", None)
         item_id = responses_event_item_id(event)
-        key: object = item_id if item_id is not None else index
+        # Gateways can rotate or omit item IDs between deltas for the same output.
+        # If a delta omits its index, recover it from the registered item when possible.
+        if index is None and item_id is not None:
+            entry = tool_state.resolve_open(item_id=item_id)
+            if entry is not None:
+                index = entry.index
+        key: object = index if isinstance(index, int) else item_id
         delta = getattr(event, "delta", None)
         text = delta if isinstance(delta, str) else ""
         counts = counters.setdefault(key, [0, 0, 0])  # deltas, chars, whitespace-only

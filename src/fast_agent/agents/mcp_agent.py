@@ -12,9 +12,9 @@ import fnmatch
 import time
 from abc import ABC
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import (
@@ -115,11 +115,13 @@ from fast_agent.mcp.tool_result_truncation import (
     tool_result_budget_text,
 )
 from fast_agent.plugins.models import PluginToolContext, PluginToolSpec
+from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.ptc.catalog import (
     PtcBindings,
     ToolRoute,
     unavailable_tool_message,
 )
+from fast_agent.ptc.literals import LITERAL_PREFIX
 from fast_agent.ptc.store import SandboxStore  # noqa: TC001 - runtime type hints
 from fast_agent.ptc.vocabulary import is_builtin_function_metadata, is_builtin_tool
 from fast_agent.skills import SKILLS_DEFAULT, SkillManifest
@@ -177,6 +179,13 @@ TOOL_DISPLAY_NAMES: dict[str, str] = {
 }
 
 
+def _may_contain_ptc_literals(arguments: Mapping[str, object]) -> bool:
+    raw = arguments.get("input")
+    return "literals" in arguments or (
+        isinstance(raw, str) and (raw.startswith(LITERAL_PREFIX) or "\n" + LITERAL_PREFIX in raw)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class _ManagedMcpSetup:
     provider_state: ProviderManagedMCPState
@@ -185,6 +194,8 @@ class _ManagedMcpSetup:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from a2a.types import AgentCard, AgentSkill
     from fastmcp.tools import FunctionTool
     from rich.text import Text
@@ -301,6 +312,9 @@ class McpAgent(ABC, ToolAgent):
         # A task-local clock preserves call_tool overrides and isolates parallel invocations.
         self._planned_tool_start: ContextVar[tuple[str, float] | None] = ContextVar(
             "planned_tool_start", default=None
+        )
+        self._legacy_cells: ContextVar[dict[str, object] | None] = ContextVar(
+            "legacy_cells", default=None
         )
         self._ptc = McpPtcCoordinator(
             name=self._name,
@@ -2131,6 +2145,21 @@ class McpAgent(ABC, ToolAgent):
                 if display_request is not None:
                     self._show_tool_result_display_request(display_request)
 
+    def _unsafe_literal_replay(self, call: PlannedMcpToolCall, *, dispatch: bool = False) -> bool:
+        if call.execution_tool_name != PTC_TOOL_NAME:
+            return False
+        runtime = self._ptc.runtime()
+        if runtime is None or runtime.catalog.literal_blocks:
+            return False
+        # A raw block body can itself be valid Python. Only the exact live call
+        # may use legacy semantics, never a deserialized or copied request.
+        fresh = self._legacy_cells.get()
+        if fresh is not None and fresh.get(call.correlation_id) is call.tool_args:
+            if dispatch:
+                del fresh[call.correlation_id]
+            return False
+        return _may_contain_ptc_literals(call.tool_args)
+
     async def _execute_mcp_planned_tool_call(
         self,
         call: PlannedMcpToolCall,
@@ -2143,6 +2172,8 @@ class McpAgent(ABC, ToolAgent):
         # nested functions from the filtered tool list.
         if self._model_call_blocked(call.execution_tool_name):
             hint = f"Tool '{call.tool_name}' is not available."
+        elif self._unsafe_literal_replay(call, dispatch=True):
+            hint = "Cannot replay a sandbox call with possible literal data while literals are off."
         else:
             hint = self._unavailable_tool_hint(call.execution_tool_name)
 
@@ -2414,7 +2445,7 @@ class McpAgent(ABC, ToolAgent):
             display_name_overrides=TOOL_DISPLAY_NAMES,
         )
         active_namespaced = route.active_namespaced_tool
-        return PlannedMcpToolCall(
+        planned = PlannedMcpToolCall(
             correlation_id=call.correlation_id,
             route=route,
             tool_args=tool_args,
@@ -2431,6 +2462,11 @@ class McpAgent(ABC, ToolAgent):
             ),
             metadata=metadata,
         )
+        # Don't label a replay with today's legacy display policy: text from
+        # another session must not become copyable Python even if we refuse it.
+        if self._unsafe_literal_replay(planned):
+            return replace(planned, metadata=None)
+        return planned
 
     def _is_external_runtime_tool(self, tool_name: str) -> bool:
         return self._external_runtime is not None and tool_name == self._external_runtime.tool.name
@@ -2710,6 +2746,37 @@ class McpAgent(ABC, ToolAgent):
             request_params=request_params,
             tools=tools,
         )
+
+    def _fresh_tool_scope(
+        self, reply: PromptMessageExtended, tools: list[Tool]
+    ) -> AbstractContextManager[None] | None:
+        """Only fresh legacy replies may treat literal-looking blocks as Python."""
+        runtime = self._ptc.current_runtime
+        if runtime is None or runtime.catalog.literal_blocks:
+            return None
+        cells: dict[str, object] = {
+            cid: args
+            for cid, call in (reply.tool_calls or {}).items()
+            if call.params.name.casefold() == PTC_TOOL_NAME
+            and (args := call.params.arguments)
+            and _may_contain_ptc_literals(args)
+        }
+        if not cells:
+            return None
+        sandbox = next((tool for tool in tools if tool.name == PTC_TOOL_NAME), None)
+        if sandbox is None or (sandbox.meta or {}).get("literal_blocks"):
+            return None
+
+        @contextmanager
+        def scope() -> Generator[None]:
+            token = self._legacy_cells.set(cells)
+            try:
+                yield
+            finally:
+                cells.clear()  # Invalidate inherited task contexts too.
+                self._legacy_cells.reset(token)
+
+        return scope()
 
     def clear(self, *, clear_prompts: bool = False) -> None:
         super().clear(clear_prompts=clear_prompts)

@@ -980,6 +980,7 @@ class _SandboxBody:
             Text(), id="sbx-code-elision", classes="sandbox-elision step-body"
         )
         self.tail = PayloadStatic(Text(), id="sbx-code-tail", classes="sandbox-code-tail step-body")
+        self.literals = ChromeStatic(Text(), classes="step-body multiline-chrome")
         self.rows: list[SandboxChildWidget] = []
         self.calls = ChromeStatic(Text(), id="sbx-calls", classes="sandbox-calls step-body")
         self.stdout = SandboxStdoutWidget(cell)
@@ -998,6 +999,7 @@ class _SandboxBody:
             self.code,
             self.elision,
             self.tail,
+            self.literals,
             *self.rows,
             self.calls,
             self.stdout,
@@ -1069,6 +1071,7 @@ class SandboxCellWidget(ExpandableCard):
         item = self.item
         return bool(
             item.code.strip()
+            or item.literal_rows
             or item.calls
             or item.batches
             or item.stdout_text.strip()
@@ -1194,6 +1197,7 @@ class SandboxCellWidget(ExpandableCard):
             id(item.code),
             len(item.code),
             hash(item.code),
+            item.literal_rows,
             id(item.stdout_text),
             len(item.stdout_text),
             hash(item.stdout_text),
@@ -1284,6 +1288,10 @@ class SandboxCellWidget(ExpandableCard):
             _set_display(code_widget, False)
             _set_display(elision_widget, False)
             _set_display(tail_widget, False)
+
+        _set_display(body.literals, bool(item.literal_rows))
+        if item.literal_rows:
+            body.literals.update(Text("\n".join(item.literal_rows), style=resolve_style("muted")))
 
         # Distinct output payloads (stdout / return / error) — computed first so child call
         # tree branches know whether a closing `╰─ stdout` branch follows underneath.
@@ -3674,8 +3682,8 @@ class TurnDomBudget:
 
 
 def sandbox_body_nodes(cell: SandboxCellItem, disclosure: DisclosureLevel) -> int:
-    # Three code parts, calls, stdout (three nodes), result and error pairs, seal.
-    nodes = 12
+    # Three code parts, literal summaries, calls, stdout (three nodes), result/error pairs, seal.
+    nodes = 13
     if disclosure == "detail" or (cell.expanded and cell.auto_expanded_reason != "user"):
         calls = cell.calls[:_AUTO_CALL_ROWS]
         if any(call.has_result for call in calls):

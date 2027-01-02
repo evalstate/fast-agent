@@ -99,6 +99,12 @@ from fast_agent.llm.provider.anthropic.web_tools import (
     serialize_anthropic_block_payload,
 )
 from fast_agent.llm.provider.error_utils import build_stream_failure_response
+from fast_agent.llm.provider.ptc_arguments import (
+    LiteralToolMatch,
+    is_literal_call,
+    literal_tool_match,
+    parse_literal_arguments,
+)
 from fast_agent.llm.provider.request_images import (
     ImageBudget,
     ImageFitReport,
@@ -257,6 +263,7 @@ class _AnthropicProviderPayloads:
 
 @dataclass(slots=True)
 class _AnthropicStreamState:
+    literal_tool: LiteralToolMatch | None = None
     estimated_tokens: int = 0
     tool_tracker: ToolCallTracker = field(default_factory=ToolCallTracker)
     tool_input_buffers: dict[str, _AnthropicToolInputBuffer] = field(default_factory=dict)
@@ -1618,7 +1625,6 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             tool_state.tool_use_id,
             _AnthropicToolInputBuffer(),
         ).append(chunk)
-        preview = chunk if len(chunk) <= 80 else chunk[:77] + "..."
         self._notify_tool_stream_listeners(
             "delta",
             {
@@ -1628,6 +1634,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 "chunk": chunk,
             },
         )
+        if is_literal_call(tool_state.name, state.literal_tool):
+            return
+        preview = chunk if len(chunk) <= 80 else chunk[:77] + "..."
         self.logger.debug(
             "Streaming tool input delta",
             data={
@@ -1684,10 +1693,12 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         if tool_state is None:
             return
 
-        preview_raw = state.tool_input_buffers.get(
-            tool_state.tool_use_id, _AnthropicToolInputBuffer()
-        ).joined()
-        if preview_raw:
+        buffer = state.tool_input_buffers.get(tool_state.tool_use_id)
+        if (
+            buffer
+            and not is_literal_call(tool_state.name, state.literal_tool)
+            and (preview_raw := buffer.joined())
+        ):
             preview = preview_raw if len(preview_raw) <= 120 else preview_raw[:117] + "..."
             self.logger.debug(
                 "Completed tool input stream",
@@ -1859,9 +1870,11 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         stream: _AnthropicMessageStream,
         model: str,
         capture_filename: Path | None = None,
+        *,
+        literal_tool: LiteralToolMatch | None = None,
     ) -> tuple[BetaMessage, list[str], list[str]]:
         """Process the streaming response and display real-time token usage."""
-        state = _AnthropicStreamState()
+        state = _AnthropicStreamState(literal_tool=literal_tool)
         pending_status: str | None = "failed"
         message_started = False
         snapshot: BetaMessage | None = None
@@ -1900,6 +1913,15 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
             self._raise_for_incomplete_anthropic_thinking(model, state)
             message = await self._final_anthropic_stream_message(stream, model, state)
             self._raise_for_unfinished_anthropic_message(model, message)
+            # SDK snapshots may tolerate partial JSON or collapse duplicate members.
+            if literal_tool:
+                for block in message.content:
+                    if isinstance(block, BetaToolUseBlock) and is_literal_call(
+                        block.name, literal_tool
+                    ):
+                        buffer = state.tool_input_buffers.get(block.id)
+                        if buffer and buffer.chunks:
+                            block.input = parse_literal_arguments(buffer.joined())
             if message.usage:
                 logger.info(
                     f"Streaming complete - Model: {model}, Input tokens: {message.usage.input_tokens}, Output tokens: {message.usage.output_tokens}"
@@ -2345,6 +2367,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         model: str,
         capture_filename: Path | None,
         timeout_seconds: float | None,
+        literal_tool: LiteralToolMatch | None = None,
     ) -> tuple[BetaMessage, list[str], list[str]]:
         response: BetaMessage | None = None
         timed_stream: _IdleTimeoutAsyncStream[Any] | None = None
@@ -2385,7 +2408,9 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                     response,
                     thinking_segments,
                     streamed_text_segments,
-                ) = await self._process_stream(stream, model, capture_filename)
+                ) = await self._process_stream(
+                    stream, model, capture_filename, literal_tool=literal_tool
+                )
         except Exception as error:
             if isinstance(error, APIError) and not is_tls_verification_error(error):
                 logger.error(
@@ -3106,13 +3131,16 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
         capture_filename = _stream_capture_filename(self.chat_turn())
         _save_stream_request(capture_filename, arguments)
         self._record_image_fit(request.image_report, wire_format="messages")
+        execute_stream = self._execute_anthropic_stream
+        if literal_tool := literal_tool_match(tools):
+            execute_stream = partial(execute_stream, literal_tool=literal_tool)
 
         try:
             (
                 response,
                 thinking_segments,
                 streamed_text_segments,
-            ) = await self._execute_anthropic_stream(
+            ) = await execute_stream(
                 anthropic=request.client,
                 arguments=arguments,
                 model=model,
@@ -3159,7 +3187,7 @@ class AnthropicLLM(FastAgentLLM[BetaMessageParam, BetaMessage]):
                 response,
                 thinking_segments,
                 streamed_text_segments,
-            ) = await self._execute_anthropic_stream(
+            ) = await execute_stream(
                 anthropic=request.client,
                 arguments=arguments,
                 model=model,

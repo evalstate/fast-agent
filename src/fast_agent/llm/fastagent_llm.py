@@ -161,6 +161,12 @@ class AttemptObserver(Protocol):
 
 attempt_observer: ContextVar[AttemptObserver | None] = ContextVar("attempt_observer", default=None)
 
+# Per-step provenance, not part of history. A supplied assistant tail or
+# PlaybackLLM can return tool calls without an actual generation.
+generated_tool_replies: ContextVar[list[tuple[PromptMessageExtended, list[Tool]]] | None] = (
+    ContextVar("generated_tool_replies", default=None)
+)
+
 
 # Context variable for storing MCP metadata
 _mcp_metadata_var: ContextVar[dict[str, Any] | None] = ContextVar("mcp_metadata", default=None)
@@ -1417,6 +1423,12 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
                     # Providers may simply return a supplied assistant message.
                     trace.note("model.replay")
                     return None
+                if (
+                    tools
+                    and response.tool_calls
+                    and (replies := generated_tool_replies.get()) is not None
+                ):
+                    replies.append((response, tools))
                 turn = request.current_turn
                 if turn is not None:
                     turn.tool_calls = message_tool_call_count(response)
