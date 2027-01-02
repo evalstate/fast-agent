@@ -10,7 +10,7 @@ import json
 from typing import TYPE_CHECKING
 
 from fast_agent.ptc.builtin_docs import MEDIA_FORMATS_META, SHELL_NAME_META, shell_dialect
-from fast_agent.ptc.output import SLICE_FILE_NOTE, PtcOutputGuidance, shell_output_note
+from fast_agent.ptc.output import SLICE_FILE_NOTE, PtcOutputGuidance, shell_output_note, show_note
 from fast_agent.ptc.stubs import SANDBOX_MODULES
 from fast_agent.ptc.vocabulary import PTC_SHELL_FUNCTION
 from fast_agent.tools.edit_file_tool import EDIT_FILE_TOOL_NAME
@@ -56,14 +56,11 @@ async def settle(awaitable):
 # checked against Monty: models act on it literally.
 _INSTRUCTIONS = """\
 Run code in Monty, a restricted Python 3.15 interpreter separate from the machine's Python. \
-`print()` and the final expression share about {output_limit}. \
-Long output loses its middle; summarize.{final_call_note}
+{output_note}
 {input_note}\
 {functions_note}\
 {search_note}\
-- Gather independent calls: `a, b = await asyncio.gather(f(x=1), g(y=2))`. Collect \
-exceptions with predefined `settle`: `await asyncio.gather(*[settle(f(x=x)) for x in xs])` \
-(`return_exceptions=` is unsupported).
+- Gather independent calls: `a, b = await asyncio.gather(f(x=1), g(y=2))`.{settle_note}
 {shell_batch_note}\
 {shell_output_note}\
 - Use structured results directly. Text is `str` unless it parses as a JSON object or array. \
@@ -84,6 +81,19 @@ subclassing built-ins (except `object` and `type`), `async with`, `async for`, `
 Printing handles does not attach them. Structured results with media look like \
 `{{"structured_content": ..., "content": [...]}}`.
 - {store_note}{type_check_note} Runtime errors leave earlier side effects intact; don't repeat them.{persist_note}
+{helpers}\
+"""
+
+_OUTPUT_NOTE = (
+    "Output is limited to about {output_limit}, including `print()` and the final expression. "
+    "Long output is truncated in the middle. Assign results to variables to suppress output."
+)
+_HELPERS = """
+Predefined helpers:
+{show_note}\
+{slice_note}\
+- `await settle(awaitable)` returns the result or exception. To collect all results, use \
+`await asyncio.gather(*[settle(f(x=x)) for x in xs])` (`return_exceptions=` is unsupported).
 """
 
 _FUNCTIONS_BLOCK = """
@@ -159,6 +169,18 @@ _PERSIST_NOTE = (
     "async helpers. Re-declare to replace; skip one-offs."
 )
 # ptc-vocab-v0: keep the profile comparison arm unchanged.
+_PROFILE_OUTPUT_NOTE = (
+    "`print()` and the final expression share about {output_limit}. "
+    "Long output loses its middle; summarize."
+)
+_PROFILE_SETTLE_NOTE = (
+    " Collect exceptions with predefined `settle`: "
+    "`await asyncio.gather(*[settle(f(x=x)) for x in xs])` (`return_exceptions=` is unsupported)."
+)
+_PROFILE_SLICE_NOTE = (
+    " `print(slice_file(path, start=1, end=None))` (predefined, no `await`) shows numbered lines "
+    "(1-based, inclusive) with a header."
+)
 _PROFILE_STORE_NOTE = (
     "Each run starts in a fresh sandbox; variables, functions and imports do not carry over. "
     'Use `await store("rows", rows)` then `rows = await load("rows")` in a later run. '
@@ -183,6 +205,7 @@ def _shell_output_note(
     catalog: PtcCatalog,
     *,
     output_guidance: PtcOutputGuidance,
+    canonical: bool,
 ) -> str:
     shell = catalog.shell_function
     if output_guidance == "off" or shell is None:
@@ -200,7 +223,7 @@ def _shell_output_note(
             wait = f"await {function.python_name}(process_id=r['process_id'])"
             break
     return shell_output_note(
-        output_guidance,
+        profile_guidance=None if canonical else output_guidance,
         call=shell.example_call(),
         wait=wait,
         read=read,
@@ -232,7 +255,7 @@ def _shell_python_note(
     return ""
 
 
-def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool) -> str:
+def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool, canonical: bool) -> str:
     shell = catalog.shell_function
     if not (file_read or file_write):
         if shell:
@@ -251,7 +274,7 @@ def _io_note(catalog: PtcCatalog, *, file_read: bool, file_write: bool) -> str:
         access = "reading only" if file_read else "writing only"
     note = _FILES_NOTE.format(
         access=access,
-        slice_note=SLICE_FILE_NOTE if file_read else "",
+        slice_note=_PROFILE_SLICE_NOTE if file_read and not canonical else "",
         commands=_COMMANDS_NOTE if shell else "",
     )
     if not file_read:
@@ -357,7 +380,7 @@ def _input_note(catalog: PtcCatalog, *, freeform: bool, guidance: str, show: boo
         )
     return (
         "- For files or scripts put text beside `code` in `literals` for this call only. "
-        "Read it as `literals['src']`, NOT `src`. Escape once for JSON:\n"
+        "Read it as `literals['src']`, NOT `src`:\n"
         f"{example}\n"
     )
 
@@ -386,11 +409,10 @@ def render_instructions(
         modules=", ".join(sorted(SANDBOX_MODULES | {"os.path"})),
         preimports=_PREIMPORTS if canonical else _PROFILE_PREIMPORTS,
         home=" and `HOME`" if file_read else "",
-        final_call_note=(
-            " Assign the final call's result to a variable to suppress its output."
-            if canonical
-            else ""
+        output_note=(_OUTPUT_NOTE if canonical else _PROFILE_OUTPUT_NOTE).format(
+            output_limit=f"{max(1, round(result_byte_limit / 1000))} KB",
         ),
+        settle_note="" if canonical else _PROFILE_SETTLE_NOTE,
         attach_media_note=(
             f"- Inside `{PTC_TOOL_NAME}`, `await {attach}(source=...)` automatically stages media "
             "for your next turn. It returns a receipt, not a media handle. No need to print or "
@@ -400,14 +422,13 @@ def render_instructions(
             not in (catalog.tools[catalog.functions[attach].tool_name].meta or {})
             else ""
         ),
-        output_limit=f"{max(1, round(result_byte_limit / 1000))} KB",
         shell_exit_note=_SHELL_EXIT_NOTE if shell else "",
         functions_note=_functions_note(catalog),
         search_note=_SEARCH_NOTE if catalog.search_active else "",
         create_note=_CREATE_NOTE.format(editor=editor)
         if file_write and editor in upfront_names
         else "",
-        io_note=_io_note(catalog, file_read=file_read, file_write=file_write),
+        io_note=_io_note(catalog, file_read=file_read, file_write=file_write, canonical=canonical),
         iteration_note=(
             "- Keep file I/O out of generator expressions. Use `f.readlines()` before "
             "`enumerate` or `zip`.\n"
@@ -417,7 +438,15 @@ def render_instructions(
         shell_python_note=_shell_python_note(
             catalog, direct_shell_tool=direct_shell_tool, canonical=canonical
         ),
-        shell_output_note=_shell_output_note(catalog, output_guidance=output_guidance),
+        shell_output_note=_shell_output_note(
+            catalog, output_guidance=output_guidance, canonical=canonical
+        ),
+        helpers=_HELPERS.format(
+            show_note=show_note(output_guidance) if shell else "",
+            slice_note=SLICE_FILE_NOTE if file_read else "",
+        )
+        if canonical
+        else "",
         shell_batch_note=_SHELL_BATCH_NOTE.format(function=shell.python_name) if shell else "",
         shared_note=_SHARED_NOTE.format(
             functions=shared,

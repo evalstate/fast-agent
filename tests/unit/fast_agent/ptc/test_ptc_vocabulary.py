@@ -133,11 +133,11 @@ async def test_catalog_ptc_contract(model: str, profile: ShellToolProfile) -> No
         assert surface.programmatic.vocabulary == PTC_VOCABULARY_VERSION == 1
         instructions = surface.programmatic.instructions
         assert ".- " not in instructions
-        assert all(
-            line.startswith("- ")
-            for line in instructions[instructions.index("- Sandbox") :].splitlines()
-            if line.strip()
-        )
+        notes, heading, helpers = instructions.partition("\nPredefined helpers:\n")
+        assert heading
+        assert "show(r)" in helpers and "slice_file(" in helpers and "await settle(" in helpers
+        for section in (notes[notes.index("- Sandbox") :], helpers):
+            assert all(line.startswith("- ") for line in section.splitlines() if line.strip())
         # Ignore f/g placeholders in the generic gather example.
         called = set(re.findall(r"await (\w+)\(", surface.programmatic.instructions))
         assert called <= functions.keys() | {"name", "store", "load", "stored", "settle"}
@@ -207,7 +207,7 @@ async def test_compact_help_retains_argument_semantics_and_single_staging_rule()
         assert description.count('`open(path, "x")`') == 1
         assert description.index("For create-if-absent") < description.index("- Files are")
         assert "non-overlapping matches" in description
-        assert "Assign the final call's result to a variable to suppress its output." in description
+        assert "Assign results to variables to suppress output." in description
         assert "Suppresses normal auto-yield" in description
         assert "combined text in `content`" in description
         assert description.count("receipt, not a media handle") == 1

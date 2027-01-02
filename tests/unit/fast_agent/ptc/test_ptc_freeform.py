@@ -46,6 +46,8 @@ async def _listed_code_tool(model: str, **ptc: Any) -> Tool:
         ("codexresponses.gpt-6.3-astra", {}, True),
         ("codexresponses.gpt-6.2-sol", {}, True),
         ("gpt-6-luna", {}, True),
+        ("terra", {}, True),
+        ("luna", {}, True),
         ("gpt-5.6", {}, False),
         ("gpt-5.6", {"tool_format": "freeform"}, True),
         ("gpt-6-astra", {"tool_format": "json"}, False),

@@ -128,7 +128,7 @@ def test_output_guidance_resolution(
 @pytest.mark.parametrize("profile", ["minimal_process", "luna_exec", "native"])
 @pytest.mark.parametrize("guidance", ["print", "helpers"])
 @pytest.mark.parametrize("tool_format", ["json", "freeform"])
-def test_guidance_only_adds_its_note(
+def test_shell_and_helper_guidance_follow_capabilities(
     tmp_path: Path,
     profile: ShellToolProfile,
     guidance: PtcOutputGuidance,
@@ -144,18 +144,18 @@ def test_guidance_only_adds_its_note(
     )
     shell = _shell_function(runtime)
     note = on[on.index("- Shell:") :].partition("\n- ")[0]
-    # Turning guidance off removes only its note.
-    assert on.replace(note + "\n", "", 1) == off
-    assert "- Shell:" not in off
-    assert (PRINT_MARKER in note) is (guidance == "print")
-    assert (HELPERS_MARKER in note) is (guidance == "helpers")
+    helpers = on.split("Predefined helpers:")[1].split("Available functions:")[0]
+    assert "- Shell:" not in off and "show(r)" not in off
+    assert (PRINT_MARKER in helpers) is (guidance == "print")
+    assert (HELPERS_MARKER in helpers) is (guidance == "helpers")
+    assert "await settle(" in helpers and "slice_file(" not in helpers
     assert f"`r = {shell.example_call()}`" in note
     assert on.count("about 33 KB") == 1
-    assert "print(show(r))" in note
+    assert "print(show(r))" in helpers
     assert "r['truncated']" in note and "1M" in note
-    assert "pattern='error|fail'" in note and "{label: r}" in note
+    assert "pattern='error|fail'" in helpers and "{label: r}" in helpers
     assert "recheck status" in note and "'running'" in note
-    assert "stdout" in note and "stderr" in note
+    assert "stdout" in helpers and "stderr" in helpers
     assert 'await store("r", r)' in note
     if profile == "native":
         assert "r = await poll_process(process_id=r['process_id']); print(show(r))" in note

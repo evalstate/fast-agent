@@ -987,7 +987,10 @@ class ProgrammaticToolRuntime:
         if self._catalog.literal_blocks and not freeform:
             properties["literals"] = {
                 "type": "object",
-                "description": "Text for this call. Read as literals['src']; keys are not variables.",
+                "description": (
+                    "File contents, scripts or other multiline text. "
+                    "Read as literals['src']; keys are not variables."
+                ),
                 "additionalProperties": {"type": "string"},
             }
         return Tool(

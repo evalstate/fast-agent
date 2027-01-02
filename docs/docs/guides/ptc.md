@@ -112,8 +112,8 @@ existing `write_text_file` function, when available. In both formats,
 `literals` is a call-local `dict[str, str]`. Read `literals["src"]` in
 Python. Looking up a key doesn't call a tool.
 
-**Freeform tools (Astra and Sol).** Write all the Python first. Put the
-text last, under a `# %% literal:name` header starting in column zero:
+**Freeform tools (Astra, Sol, Terra and Luna).** Write all the Python first.
+Put the text last, under a `# %% literal:name` header starting in column zero:
 
 ```python
 await write_text_file(path="/app/main.py", content=literals["src"])
