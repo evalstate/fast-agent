@@ -240,6 +240,25 @@ async def test_disposable_or_untrusted_file_is_a_read_only_miss(
     assert restored.view.title == "original"
 
 
+async def test_large_checkpoint_is_compact_and_still_bounded_on_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with Journal.create(tmp_path) as writer:
+        repeated = Ref.of(b"data")
+        root = Root(values=tuple(Value(key=f"entry-{i}", data=repeated) for i in range(6000)))
+        initial = Initialized(agent="a", revision="base", root=root)
+        await writer.commit(Batch(instance=writer.view.instance, events=(initial,)), (b"data",))
+
+    path = writer.snapshot.path
+    assert (path / checkpoint.NAME).stat().st_size < 64 * 1024
+    restored = read_session(tmp_path, writer.session_id)
+    assert restored.cached_sequence == 1 and restored == writer.snapshot
+    # The file still fits, but the decoded image does not. Ignore the cache.
+    monkeypatch.setattr(checkpoint, "MAX_BYTES", 64 * 1024)
+    restored = read_session(tmp_path, writer.session_id)
+    assert restored.cached_sequence == 0 and restored == writer.snapshot
+
+
 async def test_invalid_key_directory_cannot_leak_a_descriptor_on_each_read(tmp_path: Path) -> None:
     expected = await saved(tmp_path)
     key = tmp_path / "state" / "fast-agent" / "journal-checkpoint.key"

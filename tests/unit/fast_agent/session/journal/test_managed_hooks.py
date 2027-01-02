@@ -60,6 +60,43 @@ def _configure(agent: McpAgent, session: Session, monkeypatch: pytest.MonkeyPatc
     _apply_tool_hooks(agent, agent.config, enable_session_history=True)
 
 
+async def test_metered_replies_publish_usage_without_an_extra_save(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.session.journal import application
+
+    async with scripted_agent(None, "1 + 1", None) as (agent, llm):
+        _configure(agent, session, monkeypatch)
+        await agent.send("warm up")
+        assert session.journal is not None
+        start = session.journal.view.sequence
+        await agent.send("calculate")
+        # Two model calls: each admission and reply must remain separate.
+        # The stock hooks have no further changes to publish here.
+        assert session.journal.view.sequence - start == 4
+        saved = application.read_profile(session.directory)
+        assert saved.analysis.usage_summary is not None
+        assert saved.analysis.usage_summary.provider_attempts == llm.calls == 3
+        assert saved.analysis.context_state[agent.name].context_tokens == 12
+        assert len(application.read_snapshot(session.directory).view.attempts) == 3
+
+
+async def test_usage_preview_failure_does_not_block_receipt(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.session.journal import application, managed_turn
+
+    def unavailable(*args: object, **kwargs: object) -> None:
+        raise ValueError("no preview")
+
+    monkeypatch.setattr(managed_turn, "capture_usage_summary", unavailable)
+    async with scripted_agent(None, enabled=False) as (agent, _):
+        _configure(agent, session, monkeypatch)
+        assert await agent.send("C") == "done"
+        [attempt] = application.read_snapshot(session.directory).view.attempts.values()
+        assert attempt.usage is not None
+
+
 async def _check_restart(session: Session, agent: McpAgent, calls: int) -> None:
     """No extra save: the next invocation must not be needed to repair the selected tip."""
     assert session.journal is not None

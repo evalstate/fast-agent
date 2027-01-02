@@ -9,6 +9,7 @@ Every segment and object must still be verified by the reader.
 from __future__ import annotations
 
 import hmac
+import zlib
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -42,6 +43,9 @@ if TYPE_CHECKING:
 NAME = "checkpoint"
 MIN_COMMITS = 64
 MAX_BYTES = 16 * 1024 * 1024
+# Optional envelope around the existing JSON image. Older readers see a
+# disposable cache miss. Never compress an admission or a receipt on this path.
+_DEFLATE = b"z1:"
 PAGE_COMMITS = packing.WIDTH
 MAX_PAGE_BYTES = 64 * 1024
 # Bound construction too, before materializing the packed index.
@@ -222,6 +226,10 @@ def encode(snapshot: Snapshot) -> bytes | None:
     body = image.model_dump_json().encode()
     if len(body) + 32 > MAX_BYTES:
         return None
+    if len(body) >= 64 * 1024:
+        compressed = _DEFLATE + zlib.compress(body, level=1)
+        if len(compressed) < len(body):
+            body = compressed
     return hmac.digest(checkpoint_key("journal", create=True), body, "sha256") + body
 
 
@@ -238,6 +246,15 @@ def decode(data: bytes, manifest: wire.Manifest, *, key: bytes | None = None) ->
     expected = hmac.digest(key, body, "sha256")
     if not hmac.compare_digest(tag, expected):
         return None
+    if body.startswith(_DEFLATE):
+        # Authenticate first, then enforce the same limit as the raw image.
+        stream = zlib.decompressobj()
+        try:
+            body = stream.decompress(body[len(_DEFLATE) :], MAX_BYTES)
+        except zlib.error:
+            return None
+        if not stream.eof or stream.unused_data or len(body) + 32 > MAX_BYTES:
+            return None
     image = _Image.model_validate_json(body)
     source = image.manifest
     if (

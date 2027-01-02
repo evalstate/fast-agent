@@ -6,7 +6,7 @@ root, so navigation cannot accidentally replay a tool, helper or displaced delta
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -76,6 +76,20 @@ class Agent:
     forks: MappingProxyType[str, Rewind] = field(default_factory=_empty)
     next_branch: int = 2
     source: Cursor | SnapshotSource | None = None
+    _known_floor_turns: InitVar[frozenset[str] | None] = None
+    _floor_turns: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self, _known_floor_turns: frozenset[str] | None) -> None:
+        # Retention can sever a revision's parent without discarding its turn.
+        # Derive the index whenever a history is rebuilt (including dataclasses.replace
+        # in retention). Ordinary transitions never add a new typed floor.
+        if _known_floor_turns is None:
+            _known_floor_turns = frozenset(
+                rev.turn
+                for rev in self.revisions.values()
+                if rev.parent is None and rev.turn is not None
+            )
+        object.__setattr__(self, "_floor_turns", _known_floor_turns)
 
     @classmethod
     def initial(cls, event: Initialized) -> Agent:
@@ -138,6 +152,7 @@ class Agent:
                 selected=branch,
                 generation=self.generation + 1,
                 next_branch=self.next_branch + 1,
+                _known_floor_turns=self._floor_turns,
             )
         if isinstance(event, Rewind):
             target = event.base
@@ -150,6 +165,7 @@ class Agent:
                 tips=_put(self.tips, branch, target),
                 forks=_put(self.forks, branch, event),
                 next_branch=self.next_branch + 1,
+                _known_floor_turns=self._floor_turns,
             )
         else:
             target = event.tip
@@ -159,7 +175,12 @@ class Agent:
                 return self
         if self.revisions[target].root.registry == "unavailable":
             raise Conflict("target has unavailable helpers")
-        return replace(agent, selected=branch, generation=self.generation + 1)
+        return replace(
+            agent,
+            selected=branch,
+            generation=self.generation + 1,
+            _known_floor_turns=self._floor_turns,
+        )
 
     def advance(self, event: Revised) -> Agent:
         if event.revision in self.revisions:
@@ -203,12 +224,7 @@ class Agent:
         ):
             raise Conflict("cannot continue without the previous helpers")
         elif event.cause == "prompt":
-            if (
-                busy
-                or event.turn is None
-                or event.turn in bases
-                or any(r.parent is None and r.turn == event.turn for r in self.revisions.values())
-            ):
+            if busy or event.turn is None or event.turn in bases or event.turn in self._floor_turns:
                 raise Conflict("expected a new typed turn while idle")
             bases = _put(bases, event.turn, event.cursor.tip)
             busy = True
@@ -241,6 +257,7 @@ class Agent:
             revisions=_put(self.revisions, event.revision, revision),
             bases=bases,
             output_index=max(self.output_index, event.root.output_index),
+            _known_floor_turns=self._floor_turns,
         )
 
 

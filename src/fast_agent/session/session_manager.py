@@ -432,18 +432,20 @@ def _read_profile(
         return load_session_snapshot(json.load(handle))
 
 
-def _is_directory_user_visible(session_dir: pathlib.Path) -> bool:
+def _is_directory_user_visible(
+    session_dir: pathlib.Path, *, listed_snapshot: SessionSnapshot | None = None
+) -> bool:
     """Evaluate whether a session directory contains user-visible content on disk."""
     if not session_dir.is_dir():
         return False
-    metadata_file = session_dir / "session.json"
-    if metadata_file.is_file():
+    snapshot = listed_snapshot
+    if snapshot is None and (session_dir / "session.json").is_file():
         try:
             snapshot = _read_profile(session_dir)
         except Exception:
             return True
-        if not snapshot.is_empty:
-            return True
+    if snapshot is not None and not snapshot.is_empty:
+        return True
     trajectory_dir = session_dir / TRAJECTORIES_DIR
     if trajectory_dir.is_dir() and any(trajectory_dir.iterdir()):
         return True
@@ -2248,7 +2250,7 @@ class SessionManager:
             if (
                 not include_empty
                 and snapshot.is_empty
-                and not _is_directory_user_visible(session_dir)
+                and not _is_directory_user_visible(session_dir, listed_snapshot=snapshot)
             ):
                 continue
             sessions.append(stored)
@@ -2826,7 +2828,7 @@ class SessionManager:
 
         # A lease permits verification, not activation. In particular, rejecting a
         # helper must not redirect the next turn or release an existing tab's lease.
-        session_name = self._resolve_session_name(name)
+        session_name = self.resolve_session_name(name)
         previous = self._current_session if activate else None
         with self._map_lock:
             retained = tuple(self._owned_by_dir.values())
@@ -2989,7 +2991,7 @@ class SessionManager:
         if isinstance(source, (Session, StoredSession, pathlib.Path)):
             source_dir = self._validate_target(source)
         elif isinstance(source, str):
-            resolved_name = self._resolve_session_name(source)
+            resolved_name = self.resolve_session_name(source)
             source_dir = self._resolve_target_dir(resolved_name) if resolved_name else None
         elif self._current_session is not None:
             source_dir = self._current_session.directory
@@ -3156,11 +3158,17 @@ class SessionManager:
                 continue
             self.delete_session(stored.session_id)
 
-    def _resolve_session_name(self, name: str | None) -> str | None:
-        """Resolve a CLI selector; only an omitted name means resume latest."""
+    def resolve_session_selection(
+        self, name: str | None
+    ) -> tuple[str | None, StoredSession | None]:
+        """Resolve a selector and return the unleased profile if resolution read one.
+
+        Exact IDs may resolve without reading metadata. Only an omitted name
+        means resume latest. Owning or hydrating still requires a fresh load.
+        """
         session_name = strip_to_none(name)
         if not session_name:
-            return None
+            return None, None
         if session_name.isdigit():
             try:
                 ordinal = int(session_name)
@@ -3170,7 +3178,8 @@ class SessionManager:
             if ordinal > 0:
                 sessions = apply_session_window(self.list_sessions(include_empty=False))
                 if ordinal <= len(sessions):
-                    return sessions[ordinal - 1].session_id
+                    selected = sessions[ordinal - 1]
+                    return selected.session_id, selected
         prefix = journal_selector_prefix(session_name) if self.format_version == 9 else None
         if prefix:
             # Count names before reading any profiles. Unreadable sessions must
@@ -3182,41 +3191,42 @@ class SessionManager:
                 ]
                 if session_name in names or len(candidates) != 1:
                     # None would resume latest rather than fail the requested lookup.
-                    return session_name
+                    return session_name, None
                 stored = self.read_session(candidates[0])
             except (OSError, ValueError):
-                return session_name
+                return session_name, None
             if stored is None or stored.snapshot.execution.child_link is not None:
-                return session_name
-            return stored.session_id
+                return session_name, None
+            return stored.session_id, stored
         if (
             self.format_version == 9
             and _normalize_explicit_session_id(session_name) == session_name
         ):
             try:
                 if (self.base_dir / session_name).exists(follow_symlinks=False):
-                    return session_name
+                    return session_name, None
             except OSError:
-                return session_name
+                return session_name, None
         sessions = self.list_sessions()
-        if any(session.session_id == session_name for session in sessions):
-            return session_name
+        for session in sessions:
+            if session.session_id == session_name:
+                return session_name, session
         matches = [
-            session.session_id
+            session
             for session in sessions
             if session.session_id.endswith(f"-{session_name}")
             and SESSION_ID_PATTERN.match(session.session_id)
         ]
         if len(matches) == 1:
-            return matches[0]
+            return matches[0].session_id, matches[0]
         for session in sessions:
             if session.snapshot.continuation.lineage.acp_session_id == session_name:
-                return session.session_id
-        return session_name
+                return session.session_id, session
+        return session_name, None
 
     def resolve_session_name(self, name: str | None) -> str | None:
         """Public wrapper to resolve a session identifier or ordinal index."""
-        return self._resolve_session_name(name)
+        return self.resolve_session_selection(name)[0]
 
     def generate_session_id(self) -> str:
         """Generate a unique session identifier without creating a session."""

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 _MAX_MESSAGES = 8
 _TARGET_BYTES = 512 * 1024
+_MAX_CHECKS = 512
 
 
 class _Chunk(TypedDict):
@@ -73,7 +74,8 @@ def _stored_result(result: CallToolResult) -> CallToolResult:
         type(result) is SandboxResult and not result.transcript and not result.section_lengths
     ):
         result = CallToolResult.model_validate(dict(result), strict=True)
-    return result.model_copy(update={"meta": tool_result_metadata_for_comparison(result)})
+    metadata = tool_result_metadata_for_comparison(result)
+    return result if metadata is result.meta else result.model_copy(update={"meta": metadata})
 
 
 def _stored_message(message: PromptMessageExtended) -> PromptMessageExtended:
@@ -86,9 +88,14 @@ def _stored_message(message: PromptMessageExtended) -> PromptMessageExtended:
         # Channel blocks may be tuples; JSON arrays always load as lists.
         channels = {k: list(v) if isinstance(v, tuple) else v for k, v in message.channels.items()}
         message = message.model_copy(update={"channels": channels})
-    if message.tool_results:
-        results = {k: _stored_result(v) for k, v in message.tool_results.items()}
-        message = message.model_copy(update={"tool_results": results})
+    if results := message.tool_results:
+        stored = {
+            key: normalized
+            for key, result in results.items()
+            if (normalized := _stored_result(result)) is not result
+        }
+        if stored or type(results) is not dict:
+            message = message.model_copy(update={"tool_results": {**results, **stored}})
     return message
 
 
@@ -119,6 +126,11 @@ class Stamp(NamedTuple):
 class _Checked:
     def __init__(self, ref: Ref, messages: list[PromptMessageExtended]) -> None:
         self.messages = messages
+        self.has_sandbox = any(
+            isinstance(result, SandboxResult)
+            for message in messages
+            for result in (message.tool_results or {}).values()
+        )
         # Compare individual canonical records across chunk boundaries. Model
         # equality alone treats distinct JSON values (true, 1, 1.0) as equal.
         self.digests = (
@@ -126,6 +138,15 @@ class _Checked:
             if len(messages) == 1
             else tuple(sha256(_dump([message])).hexdigest() for message in messages)
         )
+
+    def checked_dump(self, ref: Ref, group: Sequence[PromptMessageExtended]) -> bytes | None:
+        batch = [_stored_message(message) for message in group]
+        # Reject lossy mutations and avoid bulk serialization of enlarged
+        # inputs. The digest still distinguishes JSON values that compare equal.
+        if self.messages != batch:
+            return None
+        data = _dump(batch)
+        return data if ref.matches(data) else None
 
 
 class MessageChecks:
@@ -139,6 +160,7 @@ class MessageChecks:
     def __init__(self) -> None:
         self._chunks: OrderedDict[Ref, _Checked] = OrderedDict()
         self._size = 0
+        self._packing = Stamp()
         self._lock = Lock()  # capture and the previous save's worker can overlap
 
     def _get(self, ref: Ref) -> _Checked | None:
@@ -156,7 +178,7 @@ class MessageChecks:
             if ref not in self._chunks:
                 self._chunks[ref] = chunk
                 self._size += ref.size
-                while self._size > 4 * 1024 * 1024 or len(self._chunks) > 512:
+                while self._size > 4 * 1024 * 1024 or len(self._chunks) > _MAX_CHECKS:
                     old, _ = self._chunks.popitem(last=False)
                     self._size -= old.size
         return chunk
@@ -171,7 +193,33 @@ class MessageChecks:
     def capture(
         self, history: Sequence[PromptMessageExtended], put: Callable[[bytes], Ref] = Ref.of
     ) -> Stamp:
-        return _encode(history, put, self)
+        # Reuse packing, not live messages or their identities. For an ordinary
+        # full chunk, matching decoded messages and canonical bytes also proves
+        # each message has the same encoding and size as before. Partial chunks
+        # can grow, and sandbox display metadata depends on chunk boundaries,
+        # so resume the usual per-message sizing at either of those.
+        hint = self._packing
+        refs: list[Ref] = []
+        offset = 0
+        for ref, width in zip(hint.refs, hint.counts, strict=True):
+            if width != _MAX_MESSAGES or offset + width > len(history):
+                break
+            chunk = self._get(ref)
+            if chunk is None or chunk.has_sandbox:
+                break
+            data = chunk.checked_dump(ref, history[offset : offset + width])
+            if data is None:
+                break
+            refs.append(put(data))
+            offset += width
+        tail = _encode(history[offset:] if offset else history, put, self)
+        return self._remember_packing(
+            Stamp(tuple(refs) + tail.refs, (_MAX_MESSAGES,) * len(refs) + tail.counts)
+        )
+
+    def _remember_packing(self, stamp: Stamp) -> Stamp:
+        self._packing = Stamp(stamp.refs[:_MAX_CHECKS], stamp.counts[:_MAX_CHECKS])
+        return stamp
 
     def matches(self, stamp: Stamp, history: Sequence[PromptMessageExtended]) -> bool:
         """Verify one chunk at a time, including on a partial cache miss."""
@@ -186,11 +234,7 @@ class MessageChecks:
                 if encode_messages(group, Ref.of) != (ref,):
                     return False
                 continue
-            batch = [_stored_message(m) for m in group]
-            # Check decoded input first: reject lossy mutations and avoid
-            # bulk serialization of enlarged inputs. The digest still
-            # distinguishes JSON values that compare equal (true and 1).
-            if chunk.messages != batch or not ref.matches(_dump(batch)):
+            if chunk.checked_dump(ref, group) is None:
                 return False
         return offset == len(history)
 
@@ -200,8 +244,10 @@ class MessageChecks:
         if end and stamp.counts[-1] < _MAX_MESSAGES and stamp.refs[-1].size <= _TARGET_BYTES:
             length -= stamp.counts[-1]
             end -= 1
-        tail = self.capture(history[length:])
-        return Stamp(stamp.refs[:end] + tail.refs, stamp.counts[:end] + tail.counts)
+        tail = _encode(history[length:], Ref.of, self)
+        return self._remember_packing(
+            Stamp(stamp.refs[:end] + tail.refs, stamp.counts[:end] + tail.counts)
+        )
 
     def same(
         self,

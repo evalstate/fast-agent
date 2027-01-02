@@ -9,8 +9,10 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from fast_agent.agents.mcp_agent import McpAgent
+from fast_agent.core.logging.logger import get_logger
 from fast_agent.history.turns import is_hc_prompt, is_mcp_events_prompt, is_user_prompt
 from fast_agent.session.locking import SessionClosedError
+from fast_agent.session.snapshot import capture_context_state, capture_usage_summary
 from fast_agent.trace import runtime as trace
 
 from . import application
@@ -153,6 +155,20 @@ class Managed:
         before = self.cursor
         operation = uuid4().hex
         capture = trace.journal_capture(compacted=False)
+        # Publish the display summary with the receipt. Otherwise every metered
+        # tool-loop step gets a second, profile-only commit from the save hook.
+        # Capture on the agent task, never in the writer thread.
+        analysis = None
+        if any(isinstance(e, AttemptObserved) and e.usage is not None for e in events):
+            try:
+                registry = self.agent.agent_registry
+                analysis = (
+                    capture_usage_summary(self.agent, agent_registry=registry),
+                    capture_context_state(self.agent, agent_registry=registry),
+                )
+            except Exception:
+                # Advisory metadata must never prevent an actual receipt being saved.
+                get_logger(__name__).warning("Could not refresh the session usage preview")
 
         def commit() -> None:
             from fast_agent.session.session_manager import _first_user_preview, _last_user_prompt
@@ -164,6 +180,8 @@ class Managed:
                     raise Conflict("conversation changed before dispatch")
                 saved = application.profile(journal.snapshot)
                 saved.continuation.active_agent = self.name
+                if analysis is not None:
+                    saved.analysis.usage_summary, saved.analysis.context_state = analysis
                 if prompt is not None:
                     saved.metadata.first_user_preview = (
                         saved.metadata.first_user_preview or _first_user_preview([prompt])

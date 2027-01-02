@@ -699,8 +699,8 @@ def capture_save_stage1(
         saved_agent_snapshot=saved_agent_snapshot,
         sibling_agent_snapshots=sibling_agent_snapshots,
         explicit_resolved_prompts=explicit_prompts,
-        analysis_usage_summary=_capture_usage_summary(active_agent, agent_registry=agent_registry),
-        analysis_context_state=_capture_context_state(active_agent, agent_registry=agent_registry),
+        analysis_usage_summary=capture_usage_summary(active_agent, agent_registry=agent_registry),
+        analysis_context_state=capture_context_state(active_agent, agent_registry=agent_registry),
         receipt_watermark=session_receipt_watermark(session),
         session_cwd=session_cwd,
         git_capture_cwd=git_capture_cwd,
@@ -982,7 +982,7 @@ def set_session_receipt_watermark(session: Any, watermark: Mapping[str, int]) ->
     setattr(session, _RECEIPT_WATERMARK_ATTR, dict(watermark))
 
 
-def _capture_context_state(
+def capture_context_state(
     agent: "AgentProtocol",
     *,
     agent_registry: Mapping[str, "AgentProtocol"] | None = None,
@@ -1533,7 +1533,7 @@ def _capture_model_overlay_refs(agent: "AgentProtocol") -> list[SessionModelOver
     return [ref]
 
 
-def _capture_usage_summary(
+def capture_usage_summary(
     agent: "AgentProtocol",
     *,
     agent_registry: Mapping[str, "AgentProtocol"] | None = None,

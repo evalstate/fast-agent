@@ -237,6 +237,7 @@ def _resolve_harness_resume_session(
 
     if request.resume is None:
         return None
+    stored = None
     if request.resume_instance is not None:
         # A pin names an exact journal, never an ordinal, alias or a new "latest".
         if manager.format_version != 9:
@@ -246,11 +247,15 @@ def _resolve_harness_resume_session(
         requested_id = resume_session_id(request)
         if requested_id is None:
             return latest_resumable_session(manager)
-        session_id = manager.resolve_session_name(requested_id)
+        session_id, selection = manager.resolve_session_selection(requested_id)
+        if manager.format_version == 9:
+            # Bind model bootstrap to the journal the selector actually found.
+            stored = selection
     if session_id is None or HARNESS_SESSION_ID_PATTERN.fullmatch(session_id) is None:
         return None
     try:
-        stored = manager.read_session(session_id)
+        if stored is None:
+            stored = manager.read_session(session_id)
     except FileNotFoundError:
         return None
     except Conflict as exc:

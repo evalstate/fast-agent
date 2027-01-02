@@ -480,9 +480,10 @@ class Journal:
         commit_id = uuid4().hex
         try:
             batch = Batch.model_validate_json(batch.encoded())
-            candidate = self.view.apply(batch)
+            lines, fingerprint = wire._encode_request(batch)
+            candidate = self.view._apply_batch(batch, fingerprint)
             if candidate is self.view:
-                self._noops[batch.operation] = (batch.fingerprint(), candidate.sequence)
+                self._noops[batch.operation] = (fingerprint, candidate.sequence)
                 return candidate.sequence
             references = set(batch.references())
             new = references.difference(self._snapshot.reachable)
@@ -491,7 +492,10 @@ class Journal:
                 raise ValueError("missing or unrelated object bytes")
             if any(ref.size > wire.MAX_OBJECT for ref in new):
                 raise ValueError("oversized journal object")
-            manifest, data = wire.encode(self._snapshot.manifest, commit_id, batch)
+            manifest, data = wire._encode(
+                self._snapshot.manifest, commit_id, batch, lines, fingerprint
+            )
+            del lines  # Only the assembled segment is needed during I/O.
         except ValueError as exc:
             raise Conflict(str(exc)) from exc
         retained = self._snapshot.retained + len(data) + sum(ref.size for ref in new)

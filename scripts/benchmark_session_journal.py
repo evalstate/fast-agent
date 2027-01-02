@@ -3,9 +3,16 @@
     uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py
     uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py --turns 8 --reads 2 --creates 2 --live 2
     uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py --managed --turns 8 --reads 2
+    uv run --no-sync python -m scripts.benchmark_session_journal --io --turns 64
 
 All sessions, local keys and state live in a fresh private temporary directory.
-No provider, credentials, tool execution, helper activation or user configuration.
+No provider, credentials, external tools, helper activation or user configuration.
+--io requires Linux and the repo test fixtures. It measures a warmed v9 session
+using offline scripted model replies, with and without two local sandbox calls
+per turn. Reports real file/directory fsync calls and /proc/self/io deltas for
+the host process, not hardware writes. rchar includes the counter read itself;
+wchar also counts pipes and terminal output. read_bytes/write_bytes reflect
+kernel storage accounting, not filesystem metadata, journal traffic or SSD wear.
 Chat uses two 1 KiB texts per turn. Mixed cycles through 128–1024 byte user
 and 512–4096 byte assistant texts, adding an 8/16 KiB synthetic tool exchange
 every fourth turn. Its store holds a stable 64 KiB string and a 4 KiB string
@@ -37,7 +44,14 @@ import math
 import os
 import sys
 import tempfile
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, chdir, closing
+from contextlib import (
+    AsyncExitStack,
+    ExitStack,
+    asynccontextmanager,
+    chdir,
+    closing,
+    contextmanager,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
@@ -46,7 +60,7 @@ from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Generator
 
     from fast_agent.agents.mcp_agent import McpAgent
     from fast_agent.interfaces import AgentProtocol
@@ -450,8 +464,105 @@ async def _run_managed(workspace: Path, turns: int, reads: int) -> None:
         _report(f"{workspace.name}-resume-v{version}", pairs=reads, total=_stats(trial.resumes))
 
 
+def _io_counters() -> dict[str, int]:
+    return {
+        key: int(value)
+        for line in Path("/proc/self/io").read_text().splitlines()
+        for key, value in [line.split(":")]
+    }
+
+
+@contextmanager
+def _io_phase(name: str) -> Generator[None]:
+    import stat
+    from threading import Lock
+
+    fsync = os.fsync
+    counts = {"file_sync": 0, "dir_sync": 0}
+    lock = Lock()
+
+    def sync(fd: int) -> None:
+        kind = "dir_sync" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file_sync"
+        with lock:
+            counts[kind] += 1
+        fsync(fd)
+
+    before = _io_counters()
+    start = perf_counter_ns()
+    cpu = process_time_ns()
+    with patch.object(os, "fsync", sync):
+        yield
+    wall_ms = _ms(start)
+    cpu_ms = (process_time_ns() - cpu) / 1e6
+    io = {key: value - before[key] for key, value in _io_counters().items()}
+    _report(name, wall_ms=round(wall_ms, 1), cpu_ms=round(cpu_ms, 1), **counts, **io)
+
+
+async def _run_io(root: Path, turns: int, *, tools: bool) -> None:
+    from fast_agent.core.direct_factory import _apply_session_history_hook
+    from fast_agent.session.journal import local
+    from tests.support.journal import Reply, scripted_agent
+
+    label = "tools" if tools else "chat"
+    workspace = root / label
+    workspace.mkdir()
+    replies: list[Reply] = ['await store("stable", "a"*65536)', None] if tools else [None]
+    for i in range(turns):
+        if tools:
+            replies.extend([f'await store("n",{i})\nlen(await load("stable"))', 'print("x"*4096)'])
+        replies.append(None)
+    with closing(_manager(workspace, 9)) as manager:
+        async with scripted_agent(*replies, enabled=tools) as (agent, llm):
+            context = agent.context
+            assert context is not None and context.config is not None
+            context.session_manager = manager
+            context.config.session_history = True
+            context.config.logger.show_chat = context.config.logger.show_tools = False
+            agent.set_session_history_persistence_enabled(True)
+            _apply_session_history_hook(agent)
+            session = manager.create_session()
+            journal = session.journal
+            assert journal is not None
+            await agent.send("warm up")
+            with _io_phase(f"{label}-idle"):
+                await asyncio.sleep(1)
+            start = journal.view.sequence
+            times = []
+            with _io_phase(f"{label}-active"):
+                for i in range(turns):
+                    t = perf_counter_ns()
+                    assert await agent.send(f"Question {i}".ljust(1024, "u")) == "done"
+                    times.append(_ms(t))
+            assert llm.calls == len(replies)
+            if tools:
+                store = agent.ptc_store
+                assert store is not None
+                load = store.functions()["load"]
+                assert await load("stable") == "a" * 65536
+                assert await load("n") == turns - 1
+            _report(
+                label,
+                turns=turns,
+                commits=journal.view.sequence - start,
+                send=_stats(times),
+                retained=journal.snapshot.retained,
+            )
+            with _io_phase(f"{label}-close"):
+                await session.close_cleanly()
+            with _io_phase(f"{label}-recover"):
+                warm = local.recover(session.directory)
+            with _io_phase(f"{label}-uncached"):
+                cold = local.recover(session.directory, use_checkpoint=False)
+            assert warm == cold == journal.snapshot
+            assert len(warm.view.attempts) == llm.calls
+
+
 async def _benchmark(root: Path, args: argparse.Namespace) -> None:
     _report("setup", python=sys.version, **vars(args))
+    if args.io:
+        for tools in (False, True):
+            await _run_io(root, args.turns, tools=tools)
+        return
     if args.managed:
         await _run_managed(root / "warmup-managed", 8, 1)
         await _run_managed(root / "managed", args.turns, args.reads)
@@ -467,7 +578,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--io", action="store_true", help="profile v9 process I/O on Linux")
+    modes.add_argument(
         "--managed", action="store_true", help="benchmark only real offline agent chat"
     )
     parser.add_argument("--turns", type=int, default=200, help="turns per history (200)")
@@ -475,6 +588,8 @@ def main() -> None:
     parser.add_argument("--creates", type=int, default=32, help="creation pairs (32)")
     parser.add_argument("--live", type=int, default=20, help="mixed live read pairs (20; 0 skips)")
     args = parser.parse_args()
+    if args.io and not Path("/proc/self/io").is_file():
+        parser.error("--io needs Linux process I/O accounting")
     if os.name != "posix" or not __debug__:
         parser.error("use a POSIX system with Python assertions enabled")
     if min(args.turns, args.reads, args.creates) < 1 or args.live < 0:

@@ -1430,3 +1430,63 @@ longer apply.
   in-memory requests are not themselves crash-durable. Keep physical
   space for staging, manifest replacement and cleanup even without a
   session-wide quota.
+
+### J6.2: disk activity and hot-path CPU · 2027-01-02
+
+Run from the repository root on Linux with the test dependencies installed:
+
+```sh
+uv run --no-sync python -m scripts.benchmark_session_journal --io --turns 64
+uv run --no-sync python -m scripts.benchmark_session_journal --managed --turns 200 --reads 2
+```
+
+The I/O probe warms a private session, then measures idle, sends, close and
+recovery separately. The scripted provider reports usage on every call.
+Chat makes one call per turn. Tools makes three, with two local sandbox
+steps, a stable 64 KiB value, an updated key and 4 KiB of output. Cached
+and uncached recovery must agree with the writer. No real inference.
+
+**Active phase, 64 turns.** CPython 3.15.1, WSL2 local ext4, alternating
+`ccc9386e3` / candidate / candidate / `ccc9386e3` with the same probe.
+Means across the two runs of each version; MiB are binary.
+
+| Workload | Commits | File + directory fsync calls | Linux write_bytes | Wall time |
+|---|---:|---:|---:|---:|
+| Chat, before | 192 | 717 + 576 | 3.10 MiB | 2.75 s |
+| Chat, after | 128 | 523 + 384 | 2.34 MiB | 2.26 s |
+| Tools, before | 576 | 2,286 + 1,728 | 11.12 MiB | 13.45 s |
+| Tools, after | 384 | 1,711 + 1,152 | 8.85 MiB | 12.47 s |
+
+- The usage preview now travels with the receipt. The ordinary save hook
+  still publishes real metadata changes, but no longer needs a separate
+  commit just for that preview. Admissions and replies remain separate.
+  Each required publication keeps its original syncs. Unchanged reachable
+  object bodies are not staged again; each revision still writes its
+  ordered references, so long histories are not constant-cost.
+- Profile selection reuses the result of a single discovery pass, not a
+  cached ownership check. Live commit preparation shares canonical event
+  bytes and the request digest. A bounded packing hint checks both detached
+  equality and exact bytes before reusing a full chunk boundary; mutable
+  history still needs inspection. A derived index avoids searching all
+  revisions for a retained floor's turn ID on each new prompt.
+- Large disposable close-time checkpoints use a compressed envelope only
+  when smaller. Authenticate before expanding, keep the original size
+  bound, and accept old raw images. An older reader can replay without
+  this cache. One private 731-commit copy produced an 8.48 MB raw versus
+  1.07 MB compressed image. Compression costs CPU and **does not** remove
+  verification of any authoritative file. This copy retained 164 MB;
+  reopening it with its original partial cache read 176 MB logically,
+  despite zero storage reads charged on a warm filesystem.
+- Idle reported zero writes or syncs. A separate syscall trace found no
+  journal activity in a warmed 6.2 s idle Live view, 3.2 s of spinner
+  updates or 20 F5 builds. Listing/completion and child usage accounting
+  are explicit reads, not free: a full world sync can replay each worker
+  journal. Active durable shell supervisors independently publish status
+  heartbeats roughly once per second. These are not journal commits.
+
+`/proc/self/io` describes the host process, not the device. `wchar` includes
+sandbox pipes; `write_bytes` is kernel storage accounting, not SSD wear or
+all filesystem metadata. Real subprocesses and remote filesystems need
+separate measurement. Latency varied: tool-turn p95 did not consistently
+improve, and the 200-turn unmetered passthrough control showed no clear
+end-to-end speedup (median send 39.7–44.2 ms before, 39.4–46.1 ms after).

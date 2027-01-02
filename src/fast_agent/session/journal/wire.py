@@ -197,8 +197,20 @@ class _Header(_Frozen):
 
 
 def encode(manifest: Manifest, commit_id: str, batch: Batch) -> tuple[Manifest, bytes]:
-    previous = manifest.tip
+    lines, fingerprint = _encode_request(batch)
+    return _encode(manifest, commit_id, batch, lines, fingerprint)
+
+
+def _encode_request(batch: Batch) -> tuple[list[bytes], bytes]:
+    """Share canonical record bytes and operation identity with live projection."""
     lines = [event.encoded() for event in batch.events]
+    return lines, _request_digest(batch, lines)
+
+
+def _encode(
+    manifest: Manifest, commit_id: str, batch: Batch, lines: list[bytes], fingerprint: bytes
+) -> tuple[Manifest, bytes]:
+    previous = manifest.tip
     header = _Header(
         version=1,
         instance=batch.instance,
@@ -206,7 +218,7 @@ def encode(manifest: Manifest, commit_id: str, batch: Batch) -> tuple[Manifest, 
         commit_id=commit_id,
         previous=previous,
         operation=batch.operation,
-        request_digest=_request_digest(batch, lines),
+        request_digest=fingerprint.hex(),
         at=datetime.now(UTC),
         count=len(batch.events),
     )
@@ -234,14 +246,14 @@ def encode(manifest: Manifest, commit_id: str, batch: Batch) -> tuple[Manifest, 
     return updated, segment
 
 
-def _request_digest(batch: Batch, lines: list[bytes]) -> str:
+def _request_digest(batch: Batch, lines: list[bytes]) -> bytes:
     # Reproduce Batch.encoded() in sorted key order, reusing the canonical records.
     suffix = _canonical({"instance": batch.instance, "operation": batch.operation})
     digest = sha256(b'{"events":[')
     digest.update(b",".join(lines))
     digest.update(b"],")
     digest.update(suffix[1:])  # The opening brace was supplied before "events".
-    return digest.hexdigest()
+    return digest.digest()
 
 
 def _framed(manifest: Manifest, tip: Tip, data: bytes) -> tuple[_Header, bytes]:
@@ -275,6 +287,7 @@ def decode(manifest: Manifest, tip: Tip, data: bytes) -> tuple[Tip | None, Batch
     if any(event.encoded() != line for event, line in zip(events, lines, strict=True)):
         raise ValueError("noncanonical journal record")
     batch = Batch(instance=header.instance, operation=header.operation, events=events)
-    if _request_digest(batch, lines) != header.request_digest:
+    fingerprint = _request_digest(batch, lines)
+    if fingerprint.hex() != header.request_digest:
         raise ValueError("operation digest mismatch")
-    return header.previous, batch, bytes.fromhex(header.request_digest)
+    return header.previous, batch, fingerprint

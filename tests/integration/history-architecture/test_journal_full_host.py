@@ -225,6 +225,9 @@ async def test_committed_prompt_request_and_receipt_precede_their_effects(worksp
 
         async def after_turn(runner: ToolRunner, message: PromptMessageExtended) -> None:
             completed.append(_cold(session))
+            # Usage is already durable with the reply. Give the hook an actual
+            # metadata change to save, independent of the transcript.
+            agent.set_instruction("Updated by the completion hook")
             await session_history.save_session_history(
                 HookContext(runner, agent, message, hook_type="after_turn_complete")
             )
@@ -258,6 +261,10 @@ async def test_committed_prompt_request_and_receipt_precede_their_effects(worksp
         # The stock save hook can update the profile, not turn the reply into an edit.
         saved = _replay(session, agent, 2)
         assert saved.snapshot.view.sequence > closed.snapshot.view.sequence
+        profile = application.profile(saved.snapshot)
+        assert profile.continuation.agents[agent.name].resolved_prompt == agent.instruction
+        closed_summary = application.profile(closed.snapshot).analysis.usage_summary
+        assert closed_summary is not None and closed_summary.provider_attempts == 2
         assert saved.history == closed.history and saved.history.head().cause == "completed"
         assert saved.history.turns() == first.history.turns()
         assert saved.prompts() == ["write"]
