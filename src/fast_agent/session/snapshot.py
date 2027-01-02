@@ -236,7 +236,7 @@ class SessionAgentSnapshot(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    shell_enabled: bool | None = None
+    shell_enabled: bool | None = Field(default=None, strict=True)
     history_file: str | None = None
     journal: bool = Field(False, exclude_if=lambda value: not value)
     # Legacy sandbox checkpoint used only when importing an older session.
@@ -984,6 +984,9 @@ def clone_session_snapshot_for_fork(
     cloned.execution = SessionExecutionSnapshot()
 
     for agent_snapshot in cloned.continuation.agents.values():
+        # Clearing ACP lineage must not turn client authorization into a local grant.
+        if snapshot.continuation.lineage.acp_session_id is not None:
+            agent_snapshot.shell_enabled = None
         # Never share live bearer MCP task IDs across forked sessions.
         agent_snapshot.mcp_tasks = []
 

@@ -589,10 +589,14 @@ class SessionHydrator:
             context is not None and context.acp is not None
         ):
             reason = "ACP sessions require current client authorization"
-        elif (
-            isinstance(session, StoredSession)
-            or (saved_cwd := snapshot.continuation.cwd) is None
-            or Path(saved_cwd).expanduser().resolve() != session.manager.workspace_dir
+        # Owned journals already passed check_workspace() on the manifest.
+        # CLI profiles can omit cwd, but an explicit mismatch still vetoes access.
+        elif isinstance(session, StoredSession) or (
+            (saved_cwd := snapshot.continuation.cwd) is not None
+            and (
+                not saved_cwd
+                or Path(saved_cwd).expanduser().resolve() != session.manager.workspace_dir
+            )
         ):
             reason = "the saved workspace does not match the current workspace"
         else:

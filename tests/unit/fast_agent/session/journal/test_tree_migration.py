@@ -50,6 +50,7 @@ async def test_migrate_nested_workers_and_subagents_once(tmp_path: Path) -> None
         )
         meta = source / "session.json"
         saved = json.loads(meta.read_text())
+        saved["continuation"]["agents"]["agent"]["shell_enabled"] = True
         saved["analysis"] = {"usage_summary": {"provider_attempts": 1, "prompt_tokens": 10}}
         meta.write_text(json.dumps(saved))
     before = _payloads(parent)
@@ -64,12 +65,14 @@ async def test_migrate_nested_workers_and_subagents_once(tmp_path: Path) -> None
             assert [s.session_id for s in manager.list_sessions()] == [parent.name]
             live = manager.load_session(parent.name)
             assert live is not None
+            assert live.snapshot.continuation.agents["agent"].shell_enabled is True
             children = {s.session_id: s for s in manager.list_child_sessions(live)}
             assert children.keys() == {worker.name, helper.name}
             [leaf] = manager.list_child_sessions(children[worker.name])
             assert leaf.session_id == nested.name
             assert len({s.instance for s in [*children.values(), leaf]}) == 3
             for child in [*children.values(), leaf]:
+                assert child.snapshot.continuation.agents["agent"].shell_enabled is None
                 assert not child.snapshot.execution.resumable
                 assert child.snapshot.execution.terminal_attachment is None
                 assert "untrusted_extra" not in child.snapshot.metadata.extras
@@ -136,6 +139,52 @@ async def test_bad_grandchild_blocks_whole_tree_and_is_retryable(
         if path.read_bytes() != data:
             path.write_bytes(data)
     assert (await _one(tmp_path)).children == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "origin", ["acp", "shared-home", "same-git-workspace", "other-git-workspace", "import"]
+)
+async def test_migration_only_inherits_shell_for_local_resume(tmp_path: Path, origin: str) -> None:
+    home = tmp_path / ".fast-agent" if origin == "other-git-workspace" else tmp_path
+    root = write_legacy_session(home, tmp_path, "root")
+    meta = root / "session.json"
+    saved = json.loads(meta.read_text())
+    continuation = saved["continuation"]
+    continuation["agents"]["agent"]["shell_enabled"] = True
+    if origin == "acp":
+        continuation["lineage"] = {"acp_session_id": "editor"}
+    elif origin != "import":
+        continuation["cwd"] = None
+        saved["metadata"]["extras"] = {"harness_session_id": root.name}
+        if origin != "shared-home":
+            cwd = tmp_path if origin == "same-git-workspace" else tmp_path / "elsewhere"
+            continuation["git"] = {
+                "current": {
+                    "cwd": str(cwd.resolve()),
+                    "repository_root": str(tmp_path),
+                    "commit": "a" * 40,
+                    "captured_at": saved["created_at"],
+                }
+            }
+    meta.write_text(json.dumps(saved))
+    manifest = await import_checkpoint(
+        home, root.name, workspace=tmp_path, migration=None if origin == "import" else "apply"
+    )
+    profile = application.read_profile(home / "sessions-v9" / manifest.session_id)
+    expected = True if origin == "same-git-workspace" else None
+    assert profile.continuation.agents["agent"].shell_enabled is expected
+
+
+@pytest.mark.asyncio
+async def test_migration_rejects_non_boolean_shell_grant(tmp_path: Path) -> None:
+    root = write_legacy_session(tmp_path, tmp_path, "root")
+    meta = root / "session.json"
+    saved = json.loads(meta.read_text())
+    saved["continuation"]["agents"]["agent"]["shell_enabled"] = "yes"
+    meta.write_text(json.dumps(saved))
+    assert (await _one(tmp_path)).skipped
+    assert not (tmp_path / "sessions-v9" / root.name).exists()
 
 
 @pytest.mark.asyncio

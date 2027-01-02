@@ -50,8 +50,9 @@ def migrate(
         verb = "Copied" if apply else "Would copy"
         typer.echo(
             "Migration keeps supported model and PTC startup hints when available. "
+            "Saved shell access resumes only in the same local workspace; use --no-shell to disable it. "
             "It does not restore saved agent instructions, sampling settings (such as temperature), "
-            "shell settings, tool permissions, credentials, or endpoint configuration. "
+            "other shell settings, tool permissions, credentials, or endpoint configuration. "
             "Other model query options are omitted."
         )
         async for result in migrate_sessions(home, workspace=workspace, apply=apply):

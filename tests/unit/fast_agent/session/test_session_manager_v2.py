@@ -1266,6 +1266,7 @@ async def test_fork_current_session_clones_multi_agent_snapshot_and_journal_root
         source = manager.create_session(metadata={"acp_session_id": "acp-123"})
         saved_foo = _StubAgent("foo", [Prompt.user("hello foo"), Prompt.assistant("done foo")])
         saved_foo.instruction = "Stored foo prompt"
+        saved_foo.shell_runtime_enabled = True
         saved_bar = _StubAgent("bar", [Prompt.user("hello bar"), Prompt.assistant("done bar")])
         saved_bar.instruction = "Stored bar prompt"
         registry = cast("dict[str, AgentProtocol]", {"foo": saved_foo, "bar": saved_bar})
@@ -1283,6 +1284,8 @@ async def test_fork_current_session_clones_multi_agent_snapshot_and_journal_root
         assert forked_snapshot.continuation.active_agent == "bar"
         assert forked_snapshot.continuation.lineage.forked_from == source.session_id
         assert forked_snapshot.continuation.lineage.acp_session_id is None
+        assert source.load_snapshot().continuation.agents["foo"].shell_enabled is True
+        assert forked_snapshot.continuation.agents["foo"].shell_enabled is None
         assert set(forked_snapshot.continuation.agents) == {"foo", "bar"}
         assert forked_snapshot.continuation.agents["foo"].resolved_prompt == "Stored foo prompt"
         assert forked_snapshot.continuation.agents["bar"].resolved_prompt == "Stored bar prompt"

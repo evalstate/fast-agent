@@ -52,8 +52,17 @@ when there is none. It compares saved activity times, not folder names or
 modification times. A v1–3 checkpoint with a valid ID and timestamp can
 be ordered this way, but only v4–8 checkpoints can be imported. If the
 latest checkpoint can't be migrated, fast-agent stops rather than opening
-an older conversation. For a missing workspace, run
+an older conversation. If the workspace can't be determined, run
 `fast-agent --resume FULL_ID` from the intended workspace.
+
+If you saved the session with shell access enabled, `--resume` keeps it
+in the same local workspace. You don't need to repeat `-x`. Pass
+`--no-shell` to turn it off. This applies to automatic and bulk migration,
+not to separate `session journal import` copies, ACP sessions, or sessions
+whose original workspace can't be determined. For older CLI saves without a
+working directory, fast-agent checks the saved Git working directory. If
+that's also absent, only the workspace's own `.fast-agent` harness store
+qualifies, not a shared home.
 
 If the session is **busy**, check for another fast-agent process, including
 in a detached terminal. When available, the error shows its local PID.
@@ -144,7 +153,7 @@ multi-agent sessions, use explicit import with `--name AGENT`. Use
 Migration and same-home imports keep supported model and PTC startup hints
 when possible, including valid `context_window` and `compact_at` options.
 Unsupported model options are omitted. These copies do not restore saved
-agent instructions, sampling settings (such as temperature), shell settings,
+agent instructions, sampling settings (such as temperature), other shell settings,
 tool permissions, credentials or endpoint configuration. Imports from
 `--source-home` do not carry startup hints, and older checkpoints may not
 have saved model information. If no model is saved, resume uses your

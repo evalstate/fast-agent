@@ -279,6 +279,20 @@ def _eligible(saved: SessionSnapshot, workspace: Path) -> None:
         raise MigrationSkipped("empty or missing agent history")
 
 
+def _workspace_scoped(saved: SessionSnapshot, directory: Path, workspace: Path) -> bool:
+    """After _eligible, distinguish a local continuation from an unscoped copy."""
+    if saved.continuation.cwd is not None:
+        return bool(saved.continuation.cwd)
+    # Older CLI harnesses omitted cwd. Prefer recorded Git provenance, otherwise
+    # only accept the workspace's own harness store, never a shared home.
+    if saved.metadata.extras.get("harness_session_id") != saved.session_id:
+        return False
+    git = saved.continuation.git
+    if git and (state := git.current or git.started):
+        return bool(state.cwd) and matches_workspace(state.cwd, workspace)
+    return directory.parent.parent == workspace / ".fast-agent"
+
+
 def _display_text(text: object) -> str | None:
     if isinstance(text, str) and text and len(text) <= 4096 and text.isprintable():
         return text
@@ -292,6 +306,8 @@ def _with_profile(
     agent: str,
     bootstrap: SnapshotBootstrap | None,
     watermark: dict[str, int],
+    *,
+    local_root: bool,
 ) -> Request:
     """Publish a minimal application profile in the same commit as its history."""
     from fast_agent.session.snapshot import SessionAgentSnapshot, SessionSnapshot
@@ -309,8 +325,12 @@ def _with_profile(
         last_activity=saved.last_activity,
     )
     value.continuation.active_agent = agent
+    # Never put shell access in bootstrap: it also feeds separate imports.
+    inherit_shell = local_root and saved.continuation.lineage.acp_session_id is None
     value.continuation.agents[agent] = SessionAgentSnapshot(
-        journal=True, **(bootstrap.model_dump() if bootstrap else {})
+        journal=True,
+        shell_enabled=saved.continuation.agents[agent].shell_enabled if inherit_shell else None,
+        **(bootstrap.model_dump() if bootstrap else {}),
     )
     value.metadata.pinned = saved.metadata.pinned
     for field in ("title", "label", "first_user_preview"):
@@ -629,6 +649,7 @@ def _prepare_tree(
     sources: dict[Path, Source] = {}
     observed: dict[Path, dict[str, str]] = {}
     directory = next(iter(nodes))
+    root_scoped = False
     for path, before in nodes.items():
         relative = path.relative_to(directory)
         with _source_errors(child=relative != ROOT):
@@ -638,7 +659,8 @@ def _prepare_tree(
             saved = source.snapshot
             if relative == ROOT:
                 _eligible(saved, workspace)
-                if require_recorded_workspace and not saved.continuation.cwd:
+                root_scoped = _workspace_scoped(saved, directory, workspace)
+                if require_recorded_workspace and not root_scoped:
                     raise MigrationSkipped(
                         "latest legacy session has no recorded workspace; "
                         "run --resume with its full ID in the intended workspace"
@@ -710,7 +732,15 @@ def _prepare_tree(
             watermark = watermarks.setdefault(relative, {})
             profiles[relative] = (
                 manifest,
-                _with_profile(manifest, request, saved, agent, bootstrap, watermark),
+                _with_profile(
+                    manifest,
+                    request,
+                    saved,
+                    agent,
+                    bootstrap,
+                    watermark,
+                    local_root=relative == ROOT and root_scoped,
+                ),
             )
             if (link := saved.execution.child_link) is not None and link.tool_name == "hc":
                 parent_watermark = watermarks.setdefault(relative.parent.parent, {})

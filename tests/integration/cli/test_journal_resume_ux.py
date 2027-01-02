@@ -133,6 +133,41 @@ def test_find_session_directory_without_resuming(cli: _Cli, legacy: Path) -> Non
     assert listing.index(f"{old_label}  {copied}") < listing.index(folder.name)
 
 
+@pytest.mark.parametrize("start", ["native", "legacy", "legacy-harness", "bulk"])
+def test_resume_restores_saved_shell_without_repeating_x(
+    cli: _Cli, legacy: Path, start: str
+) -> None:
+    if start == "native":
+        _run(cli, "--model", "passthrough", "-x", "-m", "first")
+        sid = _only_journal(cli).snapshot.manifest.session_id
+    else:
+        metadata = legacy / "session.json"
+        saved = json.loads(metadata.read_text(encoding="utf-8"))
+        saved["continuation"]["agents"]["agent"]["shell_enabled"] = True
+        if start == "legacy-harness":
+            # 0.11.9 CLI sessions could have no profile cwd outside Git.
+            saved["continuation"]["cwd"] = None
+            saved["metadata"]["extras"] = {"harness_session_id": legacy.name}
+        metadata.write_text(json.dumps(saved), encoding="utf-8")
+        sid = legacy.name
+        if start == "bulk":
+            _run(cli, "session", "migrate", "--apply")
+
+    notice = "Shell access active for resumed agent"
+    for selector in ([], [sid]):
+        result = _invoke(cli, "--resume", *selector, "-m", "again")
+        assert result.returncode == 0, result.stderr
+        assert notice in result.stderr
+        profile = application.profile(_only_journal(cli).snapshot)
+        assert profile.continuation.agents["agent"].shell_enabled is True
+
+    denied = _invoke(cli, "--no-shell", "--resume", sid, "-m", "off")
+    assert denied.returncode == 0, denied.stderr
+    assert notice not in denied.stderr
+    profile = application.profile(_only_journal(cli).snapshot)
+    assert profile.continuation.agents["agent"].shell_enabled is False
+
+
 @pytest.mark.parametrize("selector", ["full", "suffix", "latest"])
 def test_resume_copies_once_without_changing_legacy(cli: _Cli, legacy: Path, selector: str) -> None:
     before = _contents(legacy)
