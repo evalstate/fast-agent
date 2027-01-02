@@ -149,7 +149,7 @@ from fast_agent.tools.invocation_context import model_output_budget
 from fast_agent.tools.mcp_skills_tool import McpSkillsToolRuntime
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.tools.tasks_tool import TasksToolRuntime
-from fast_agent.tools.tool_sources import ACP_TERMINAL_TOOL_SOURCE
+from fast_agent.tools.tool_sources import ACP_TERMINAL_TOOL_SOURCE, MCP_TOOL_SOURCE
 from fast_agent.tools.tool_surface import SurfaceTool, ToolContextCounts, ToolSurface
 from fast_agent.types import (
     PromptMessageExtended,
@@ -1454,6 +1454,11 @@ class McpAgent(ABC, ToolAgent):
 
         for runtime in self._extension_tool_runtimes():
             if runtime.owns_tool(name) and (builtin_only or name not in self._execution_tools):
+                denial = await self._local_permission_denial(
+                    name, MCP_TOOL_SOURCE, arguments, tool_use_id, request_params
+                )
+                if denial is not None:
+                    return denial
                 return await runtime.call_tool(name, arguments)
 
         if name == HUMAN_INPUT_TOOL_NAME:
