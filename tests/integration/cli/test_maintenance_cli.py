@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import socket
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -82,7 +83,7 @@ def test_repair_resumes_without_replaying_pending_tools(home: Path) -> None:
 
     sid = "public-session"
     args = ("repair", sid, "--agent", "coder")
-    manager = SessionManager(cwd=home.parent, home_override=home, session_format=9)
+    manager = SessionManager(cwd=home.parent, home_override=home)
 
     async def seed() -> None:
         session = manager.create_session_with_id(sid)
@@ -128,7 +129,7 @@ def test_repair_resumes_without_replaying_pending_tools(home: Path) -> None:
 
 
 def test_stats_works_while_an_ordinary_named_session_is_owned(home: Path) -> None:
-    manager = SessionManager(cwd=home.parent, home_override=home, session_format=9)
+    manager = SessionManager(cwd=home.parent, home_override=home)
     sid = "Run-2027.01_02"
     try:
         manager.create_session_with_id(sid, activate=False)
@@ -214,7 +215,11 @@ def test_pipes_do_not_confirm_and_tty_decline_does_not_publish(
         ("drop-branch", sid, "b1"),
     ):
         assert "--yes" in _run(*args, stdin="yes\n", code=1)
-    monkeypatch.setattr(journal, "sys", SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True)))
+    monkeypatch.setattr(
+        journal,
+        "sys",
+        SimpleNamespace(platform=sys.platform, stdin=SimpleNamespace(isatty=lambda: True)),
+    )
     review = _run("purge", sid, stdin="n\n", code=1)
     assert "Dry run" in review and "not secure erasure" in review
     assert catalog.read(home, sid).snapshot == source.snapshot
@@ -235,7 +240,11 @@ def test_confirmation_never_applies_to_a_newer_generation(
         _commit(home, sid, Titled(title="changed during review"))
         return True
 
-    monkeypatch.setattr(journal, "sys", SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True)))
+    monkeypatch.setattr(
+        journal,
+        "sys",
+        SimpleNamespace(platform=sys.platform, stdin=SimpleNamespace(isatty=lambda: True)),
+    )
     monkeypatch.setattr(journal.typer, "confirm", confirm)
     assert "stale" in _run("drop-branch", sid, "b1", code=1)
     after = catalog.read(home, sid)

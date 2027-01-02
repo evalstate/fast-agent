@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -30,6 +29,7 @@ from fast_agent.session.snapshot import (
     SessionSnapshot,
     _capture_model_overlay_refs,
 )
+from tests.support.legacy_session import write_legacy_session
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -103,25 +103,25 @@ def resume(home: Path, *args: str, command: str = "go"):
     return CliRunner().invoke(app, ["--home", str(home), command, "--resume", SESSION, *args])
 
 
-@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
 @pytest.mark.parametrize("options", [(), ("--base-url", "https://new.test")])
-def test_missing_journal_resume_explains_legacy_store_without_fallback(
+def test_invalid_legacy_checkpoint_does_not_probe_the_endpoint(
     tmp_path, probes, monkeypatch, options
 ):
-    legacy = SessionManager(home_override=tmp_path, session_format=8)
-    session = legacy.create_session_with_id(SESSION, metadata={"title": "Legacy"})
-    manifest = session.directory / "session.json"
-    legacy.close()
-    before = manifest.read_bytes()
+    monkeypatch.chdir(tmp_path)
+    source = write_legacy_session(tmp_path, tmp_path, SESSION)
+    history = source / "history_agent.json"
+    history.write_bytes(b"not JSON")
+    before = (source / "session.json").read_bytes()
 
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     result = resume(tmp_path, *options)
 
     assert result.exit_code == 1
-    assert f"Session not found: {SESSION!r}" in result.output
+    assert f"Cannot upgrade legacy session {SESSION!r}" in " ".join(result.output.split())
+    assert "invalid checkpoint" in result.output
     assert "session migrate" in " ".join(result.output.split())
     assert not probes
-    assert manifest.read_bytes() == before
+    assert (source / "session.json").read_bytes() == before
+    assert history.read_bytes() == b"not JSON"
     assert not list((tmp_path / "sessions-v9").glob("*/session.json"))
 
 
@@ -322,9 +322,7 @@ def test_implicit_endpoint_credentials_withdraw_terminal_resume(
     monkeypatch.setattr(
         herdr_session,
         "report_program_resume_session",
-        lambda session_id, *, session_format=None, session_instance=None: published.append(
-            session_id
-        ),
+        lambda session_id, *, session_instance=None: published.append(session_id),
     )
     seed(tmp_path, SessionModelOverlayRef(ref="<local>"))
     manager = SessionManager(home_override=tmp_path)

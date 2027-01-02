@@ -10,6 +10,7 @@ import pytest
 from acp.schema import ClientCapabilities, FileSystemCapabilities, Implementation, TextContentBlock
 from acp.stdio import spawn_agent_process
 
+from fast_agent.session.journal import application, local
 from tests.support.acp_helpers import (
     get_session_update_type as _get_session_update_type,
 )
@@ -99,7 +100,7 @@ def card_path(tmp_path: Path) -> Path:
 
 @asynccontextmanager
 async def _serve_cards(
-    tmp_path: Path, card_path: Path, *, reload: bool = True, legacy: bool = False
+    tmp_path: Path, card_path: Path, *, reload: bool = True
 ) -> AsyncGenerator[tuple[ClientSideConnection, TestClient]]:
     client = TestClient()
     cmd = [
@@ -124,8 +125,7 @@ async def _serve_cards(
     if reload:
         cmd.append("--reload")
 
-    env = {"FAST_AGENT_SESSION_FORMAT": "8"} if legacy else None
-    async with spawn_agent_process(lambda _: client, *cmd, cwd=tmp_path, env=env) as (
+    async with spawn_agent_process(lambda _: client, *cmd, cwd=tmp_path) as (
         connection,
         _process,
     ):
@@ -141,12 +141,19 @@ async def _serve_cards(
         yield connection, client
 
 
+def _transcript_object(tmp_path: Path, address: str) -> Path:
+    session_id = address.split("/")[2]
+    journal = local.read_session(tmp_path / "home", session_id)
+    ref = journal.view.agents["reload-test"].head().root.messages[0]
+    return journal.path / "objects" / ref.digest
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("corrupt_history", [False, True])
 async def test_acp_reload_agent_cards(
     tmp_path: Path, card_path: Path, corrupt_history: bool
 ) -> None:
-    async with _serve_cards(tmp_path, card_path, legacy=True) as (connection, client):
+    async with _serve_cards(tmp_path, card_path) as (connection, client):
         session_id = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
         await _expect_response(
             connection, client, session_id, "/reload", "No AgentCard changes detected."
@@ -154,11 +161,10 @@ async def test_acp_reload_agent_cards(
 
         original = "A turn to keep across reload"
         await connection.prompt(session_id=session_id, prompt=[TextContentBlock(text=original)])
-        session_dir = tmp_path / "home" / "sessions" / session_id
         if corrupt_history:
-            [transcript] = session_dir.glob("history*.json")
+            transcript = _transcript_object(tmp_path, session_id)
             saved_transcript = transcript.read_bytes()
-            transcript.write_text("{ invalid json")
+            transcript.write_bytes(b"damaged transcript")
 
         _write_card(card_path, "You are a reloaded assistant.")
         await _expect_response(
@@ -189,11 +195,9 @@ async def test_acp_reload_agent_cards(
         after_reload = "Another turn after reload"
         await connection.prompt(session_id=session_id, prompt=[TextContentBlock(text=after_reload)])
 
-    assert any(
-        original in payload and after_reload in payload
-        for path in session_dir.glob("history*.json")
-        if (payload := path.read_text())
-    )
+    session_dir = tmp_path / "home" / "sessions-v9" / session_id.split("/")[2]
+    turns = [m.first_text() for m in application.read_messages(session_dir, "reload-test")]
+    assert original in turns and after_reload in turns
 
 
 @pytest.mark.integration
@@ -225,12 +229,12 @@ async def test_acp_agent_tool_changes_retry_after_failed_replacement(
     (card_path.parent / "tool.yaml").write_text(
         "name: helper\ninstruction: Help the parent agent.\n", encoding="utf-8"
     )
-    async with _serve_cards(tmp_path, card_path, reload=False, legacy=True) as (connection, client):
+    async with _serve_cards(tmp_path, card_path, reload=False) as (connection, client):
         session_id = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
         await connection.prompt(
             session_id=session_id, prompt=[TextContentBlock(text="Save a checkpoint")]
         )
-        [transcript] = (tmp_path / "home" / "sessions" / session_id).glob("history*.json")
+        transcript = _transcript_object(tmp_path, session_id)
         saved_transcript = transcript.read_bytes()
         tools_query = "/tools agent__helper"
         absent = "Tool not found: agent__helper"
@@ -241,7 +245,7 @@ async def test_acp_agent_tool_changes_retry_after_failed_replacement(
             ("remove", "detach", "detached", present, absent),
         ):
             command = f"/agent tool {action} helper"
-            transcript.write_text("{ invalid json")
+            transcript.write_bytes(b"damaged transcript")
             await _expect_response(
                 connection, client, session_id, command, f"Agent tool {failure} failed:"
             )

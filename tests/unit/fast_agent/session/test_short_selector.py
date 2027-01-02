@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
-from fast_agent.mcp.prompt import Prompt
 from fast_agent.session import (
     SessionManager,
     display_session_name,
@@ -20,6 +18,7 @@ from fast_agent.session.journal.migrate import import_session
 from fast_agent.tools.codex_web_search import CodexWebSearchAdapter
 from fast_agent.ui.prompt.completer import CompletionEngine
 from tests.support.journal import scripted_agent
+from tests.support.legacy_session import write_legacy_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -27,15 +26,13 @@ if TYPE_CHECKING:
 
     from fast_agent.acp.acp_context import ACPContext
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX journal")
-
 
 @pytest.fixture
 def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SessionManager]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent", session_format=9)
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     try:
         yield manager
     finally:
@@ -47,16 +44,11 @@ async def test_imported_label_completes_and_resumes_the_original_transcript(
     manager: SessionManager,
 ) -> None:
     home, workspace = manager.home_dir, manager.workspace_dir
-    legacy = SessionManager(cwd=workspace, home_override=home, session_format=8)
-    async with scripted_agent(enabled=False) as (agent, llm):
-        source = legacy.create_session_with_id("cafe1234" + "0" * 24)
-        agent.load_message_history([Prompt.user("imported message")])
-        await source.save_history(agent)
-        await source.close_cleanly()
-        assert source.session_id in format_session_reference(source)
-        assert legacy.resolve_session_name("jcafe1234") != source.session_id
-
-        imported = await import_session(home, source.session_id, workspace=workspace)
+    source_id = "cafe1234" + "0" * 24
+    write_legacy_session(home, workspace, source_id)
+    assert manager.resolve_session_name("jcafe1234") != source_id
+    async with scripted_agent(name="agent", enabled=False) as (agent, llm):
+        imported = await import_session(home, source_id, workspace=workspace)
         label = f"j{imported[:6]}"
         [stored] = manager.list_sessions()
         assert label in format_session_reference(stored)
@@ -72,7 +64,10 @@ async def test_imported_label_completes_and_resumes_the_original_transcript(
         agent.load_message_history([])
         result = await manager.resume_session_agents_async({agent.name: agent}, label.upper())
         assert result is not None and result.session.session_id == imported
-        assert [msg.first_text() for msg in agent.message_history] == ["imported message"]
+        assert [msg.first_text() for msg in agent.message_history] == [
+            "imported message",
+            "imported message",
+        ]
         assert not llm.calls
 
 
@@ -144,7 +139,7 @@ def test_unreadable_names_cannot_redirect_an_alias(manager: SessionManager) -> N
 def test_prefix_cannot_select_a_foreign_workspace(manager: SessionManager) -> None:
     other = manager.workspace_dir / "other"
     other.mkdir()
-    foreign = SessionManager(cwd=other, home_override=manager.home_dir, session_format=9)
+    foreign = SessionManager(cwd=other, home_override=manager.home_dir)
     try:
         saved = foreign.create_session()
         label = display_session_name(saved.session_id)

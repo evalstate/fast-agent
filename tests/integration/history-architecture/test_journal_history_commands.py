@@ -52,9 +52,7 @@ async def chat(workspace: Path) -> AsyncGenerator[Chat]:
             sid = live.session_id
         # Exercise the normal CLI's manager and command dispatch over the same store.
         with closing(
-            SessionManager(
-                cwd=workspace, home_override=home, session_format=9, retain_multiple=True
-            )
+            SessionManager(cwd=workspace, home_override=home, retain_multiple=True)
         ) as manager:
             session = manager.load_session(sid)
             assert session is not None and session.journal is not None
@@ -280,9 +278,7 @@ async def test_resume_menu_shortens_the_label_but_inserts_full_id(workspace: Pat
         completion_frame,
     )
 
-    with closing(
-        SessionManager(cwd=workspace, home_override=workspace / ".fast-agent", session_format=9)
-    ) as manager:
+    with closing(SessionManager(cwd=workspace, home_override=workspace / ".fast-agent")) as manager:
         title = "Comparing the context and sandbox across the two conversations"
         sid = manager.create_session(metadata={"title": title}).session_id
         manager.create_session()

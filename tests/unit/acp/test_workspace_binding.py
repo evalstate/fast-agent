@@ -169,7 +169,9 @@ async def test_replacement_uses_the_session_directory(tmp_path: Path) -> None:
             ),
         )
         return AgentInstance(
-            app=AgentApp({"main": agent}), agents={"main": agent}, registry_version=0
+            app=AgentApp({"main": agent}, no_home_mode=True),
+            agents={"main": agent},
+            registry_version=0,
         )
 
     async def create_instance() -> AgentInstance:
@@ -186,9 +188,9 @@ async def test_replacement_uses_the_session_directory(tmp_path: Path) -> None:
         dispose_instance=dispose_instance,
         permissions_enabled=False,
     )
-    state = (
-        await server._initialize_session_state("test-session", cwd=str(session), mcp_servers=[])
-    ).session_state
+    await server.initialize(protocol_version=1)
+    response = await server.new_session(cwd=str(session))
+    state = server._session_state[response.session_id]
     replacement = await server._replace_instance_for_session(state, dispose_error_name="test")
     try:
         agent = replacement.instance.agents["main"]

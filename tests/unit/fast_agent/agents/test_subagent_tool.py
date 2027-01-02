@@ -86,7 +86,6 @@ if TYPE_CHECKING:
 
     from fast_agent.mcp.app_integrations import AppServerConfig
     from fast_agent.session import StoredSession
-    from fast_agent.session.format import SessionVersion
     from fast_agent.tools.execution_environment import ShellEnvironment
     from fast_agent.ui.terminal_images.renderer import ImageRenderItem
 
@@ -1559,16 +1558,12 @@ async def test_subagent_persists_nested_child_with_call_correlation(tmp_path) ->
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_format", [None, 8], ids=["default", "legacy"])
-async def test_subagent_persists_last_turn_when_history_is_disabled(
-    tmp_path: Path, session_format: "SessionVersion | None"
-) -> None:
+async def test_subagent_persists_last_turn_when_history_is_disabled(tmp_path: Path) -> None:
     created: list[InspectingLLM] = []
     manager = SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=session_format,
     )
     parent_session = manager.create_session()
 
@@ -1617,16 +1612,8 @@ async def test_subagent_persists_last_turn_when_history_is_disabled(
             parent_session_dir=parent_session.directory,
         )
     )
-    if manager.format_version == 9:
-        # A reused call ID cannot establish branch ancestry for a live journal export.
-        assert trajectory.subagent_trajectories is None
-        return
-    assert trajectory.subagent_trajectories is not None
-    assert len(trajectory.subagent_trajectories) == 1
-    assert any(
-        "persist transient child turn" in str(step.message)
-        for step in trajectory.subagent_trajectories[0].steps
-    )
+    # A reused call ID cannot establish branch ancestry for a live journal export.
+    assert trajectory.subagent_trajectories is None
 
 
 @pytest.mark.unit

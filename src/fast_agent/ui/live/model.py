@@ -36,7 +36,6 @@ if TYPE_CHECKING:
     from fast_agent.mcp.background_wake import BackgroundWake
     from fast_agent.mcp.stdio_startup import StdioStartupProgress
     from fast_agent.ptc.helper_history import HelperSummary
-    from fast_agent.session.format import SessionVersion
     from fast_agent.ui.live.keymap_spec import InspectorTab
 
 type SteeringChoice = Literal["steer", "queue"]
@@ -764,7 +763,6 @@ class WorldStateSnapshot:
     web_fetch_enabled: bool = False
     capability_mode: str | None = None
     session_id: str | None = None
-    session_format: SessionVersion = 9
     session_title: str | None = None
     herdr_terminal_id: str | None = None
     phase: LivePhase = "idle"
@@ -818,7 +816,7 @@ class WorldStateSnapshot:
 
         from fast_agent.session import display_session_name
 
-        return display_session_name(self.session_id, session_format=self.session_format)
+        return display_session_name(self.session_id)
 
     @property
     def running_processes(self) -> int:

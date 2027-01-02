@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -50,7 +51,9 @@ def _settings(workspace: Path, home: Path | None) -> tuple[Settings, Path]:
     # and require the same opt-in for helper persistence as the rest of the app.
     policy = settings.ptc
     settings.ptc = ProgrammaticToolCallingSettings(
-        enabled=policy.enabled is not False,
+        # The local sandbox has no Windows filesystem adapter. Do not
+        # implicitly request it; an explicit request still fails closed.
+        enabled=policy.enabled if policy.enabled is not None else os.name == "posix",
         function_persistence=policy.function_persistence,
     )
     settings.logger = LoggerSettings(

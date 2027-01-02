@@ -700,7 +700,7 @@ class LiveCommandIO:
         if self._suppress_history_overview:
             return
         body = format_history_overview_markdown(agent_name, history, usage)
-        if getattr(self._session_manager, "format_version", None) == 9:
+        if self._session_manager is not None:
             body += (
                 "\n\nVisible rows can differ from typed turns. See `/history` for rewind numbers."
             )

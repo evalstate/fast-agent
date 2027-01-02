@@ -8,7 +8,6 @@ whether to resume the interrupted session bound to this terminal or start fresh.
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -131,9 +130,7 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
                 children=None,
             )
         explicit_resume_target = (
-            display_session_name(target_id, session_format=manager.format_version)
-            if target_id
-            else request.resume or "latest"
+            display_session_name(target_id) if target_id else request.resume or "latest"
         )
         return HcRecoveryPlan(
             terminal_id=env.terminal_id,
@@ -152,6 +149,13 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
             attachment = interrupted.snapshot.execution.terminal_attachment
             if attachment is not None:
                 interrupted_updated_at = attachment.updated_at
+    if core_id:
+        from fast_agent.paths import resolve_home_dir
+        from fast_agent.session.terminal_pointers import read_terminal_pointer
+
+        home = resolve_home_dir(cwd=request.workspace, override=request.home)
+        # Diagnose an old binding before offering any actions on its workers.
+        read_terminal_pointer(core_id, env.terminal_id, legacy_home=home)
     return HcRecoveryPlan(
         terminal_id=env.terminal_id,
         core_id=core_id,
@@ -216,9 +220,7 @@ def _render_recovery_summary(plan: HcRecoveryPlan) -> None:
 
     if plan.interrupted_session is not None:
         stored = plan.interrupted_session
-        short_id = display_session_name(
-            stored.session_id, session_format=stored.snapshot.schema_version
-        )
+        short_id = display_session_name(stored.session_id)
         title = stored.snapshot.display_title
         preview = f' — "{title[:72]}"' if title else ""
         age = _format_age(stored.snapshot.last_activity)
@@ -249,9 +251,7 @@ def _prompt_recovery_choice(plan: HcRecoveryPlan) -> HcRecoveryAction:
     console.print()
     if plan.interrupted_session is not None:
         stored = plan.interrupted_session
-        short_id = display_session_name(
-            stored.session_id, session_format=stored.snapshot.schema_version
-        )
+        short_id = display_session_name(stored.session_id)
         suffix = " [dim](default)[/dim]" if default_key == "r" else ""
         console.print(
             rf"  [bold]\[r][/bold] Resume [cyan]{escape(short_id)}[/cyan] "
@@ -356,7 +356,6 @@ def _retire_declined_session(
     manager = SessionManager(
         cwd=request.workspace,
         home_override=request.home,
-        session_format=interrupted.snapshot.schema_version,
     )
     manager.retire_terminal_binding(
         interrupted.session_id,
@@ -374,6 +373,7 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
     process is not a fresh interactive ``hc`` child, its parent is on another
     machine, its parent is not a live ``fast-agent`` session, or the pointer
     cannot be verified against the parent session's owner lease and attachment.
+    A legacy binding for this home is reported rather than silently bypassed.
     """
     if (
         request.mode != "interactive"
@@ -399,36 +399,26 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
         read_terminal_pointer,
     )
 
-    pointer = read_terminal_pointer(core_id, self_info.parent)
+    home = resolve_home_dir(cwd=request.workspace, override=request.home)
+    pointer = read_terminal_pointer(core_id, self_info.parent, legacy_home=home)
     if pointer is None:
         return None
 
     try:
-        home = resolve_home_dir(cwd=request.workspace, override=request.home)
         root = pointer.store_root(home)
         locks = SessionLockStore(root)
         if not locks.is_owned(pointer.session_dir):
             return None
-        if pointer.owner_digest is not None and not owner_matches(
-            locks, pointer.session_dir, pointer.owner_digest
-        ):
+        if not owner_matches(locks, pointer.session_dir, pointer.owner_digest):
             return None
-        if pointer.format_version == 9:
-            from fast_agent.session.journal.application import inspect_profile
+        from fast_agent.session.journal.application import inspect_profile
 
-            # hc workers can start in another cwd. This is parent metadata,
-            # never a request to hydrate a conversation into the child.
-            stored = inspect_profile(pointer.session_dir)
-            if stored.instance != pointer.instance:
-                return None
-            snapshot = stored.snapshot
-        else:
-            from fast_agent.session.snapshot import load_session_snapshot
-
-            metadata_file = pointer.session_dir / "session.json"
-            if metadata_file.is_symlink() or not metadata_file.is_file():
-                return None
-            snapshot = load_session_snapshot(json.loads(metadata_file.read_text(encoding="utf-8")))
+        # hc workers can start in another cwd. This is parent metadata,
+        # never a request to hydrate a conversation into the child.
+        stored = inspect_profile(pointer.session_dir)
+        if stored.instance != pointer.instance:
+            return None
+        snapshot = stored.snapshot
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -444,7 +434,7 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
     ):
         return None
 
-    if read_terminal_pointer(core_id, self_info.parent) != pointer:
+    if read_terminal_pointer(core_id, self_info.parent, legacy_home=home) != pointer:
         return None
 
     from fast_agent.cli.runtime.harness_startup import snapshot_model_spec
@@ -461,7 +451,6 @@ def resolve_hc_parent_session(request: AgentRunRequest) -> HcParentSessionTarget
         core_id=core_id,
         parent_model=snapshot_model_spec(snapshot),
         trace_context=pointer.trace_context,
-        format_version=pointer.format_version,
         instance=pointer.instance,
         owner_digest=pointer.owner_digest,
     )

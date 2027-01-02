@@ -149,12 +149,6 @@ class AgentRunRequest:
             # A terminal record must never degrade to a bare ID or legacy lookup.
             from typer import BadParameter
 
-            from fast_agent.session.format import session_version
-
-            if session_version() != 9:
-                raise BadParameter(
-                    "Journal resume requires session format 9.", param_hint="--resume"
-                )
             from fast_agent.session.journal import application, wire
 
             _, _, target = self.resume.partition("/")
@@ -278,6 +272,9 @@ class AgentRunRequest:
 
     def to_agent_setup_kwargs(self) -> dict[str, Any]:
         """Convert to the legacy kwargs shape used by `_run_agent` wrappers."""
+        resume = self.resume
+        if self.resume_instance is not None:
+            resume = f"journal-v9/{self.resume_instance}/{resume or ''}"
         return {
             "name": self.name,
             "instruction": self.instruction,
@@ -298,7 +295,7 @@ class AgentRunRequest:
             "atif2_with_session": self.atif2_with_session,
             "atif2_exclude_tool_errors": self.atif2_exclude_tool_errors,
             "trajectory_format": self.trajectory_format,
-            "resume": self.resume,
+            "resume": resume,
             "startup_mcp_servers": self.startup_mcp_servers,
             "mcp_startup_notices": self.mcp_startup_notices,
             "agent_name": self.agent_name,

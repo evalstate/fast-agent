@@ -5,115 +5,83 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+from mcp_types import TextContent
 
-def _write_history(
-    path: Path,
-    *,
-    turns: list[dict[str, object]],
-) -> None:
-    messages: list[dict[str, object]] = []
-    for turn in turns:
-        messages.append({"role": "user", "content": [{"type": "text", "text": "hi"}]})
-        usage_payload = {
-            "turn": {
-                "input_tokens": turn["input_tokens"],
-                "effective_input_tokens": turn["effective_input_tokens"],
-                "output_tokens": turn["output_tokens"],
-                "total_tokens": turn["total_tokens"],
-                "reasoning_tokens": turn["reasoning_tokens"],
-                "tool_calls": turn["tool_calls"],
-                "cache_usage": {
-                    "cache_hit_tokens": turn["cache_hit_tokens"],
-                },
-            }
-        }
-        diag_payload = {
-            "transport": "websocket",
-            "websocket_request_mode": turn["request_mode"],
-            "websocket_turn_outcome": turn["turn_outcome"],
-        }
-        messages.append(
-            {
-                "role": "assistant",
-                "content": [{"type": "text", "text": "ok"}],
-                "channels": {
-                    "fast-agent-usage": [{"type": "text", "text": json.dumps(usage_payload)}],
-                    "fast-agent-provider-diagnostics": [
-                        {"type": "text", "text": json.dumps(diag_payload)}
-                    ],
-                },
-            }
-        )
-
-    path.write_text(json.dumps({"messages": messages}), encoding="utf-8")
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.llm_agent import LlmAgent
+from fast_agent.constants import FAST_AGENT_USAGE
+from fast_agent.llm.provider_types import Provider
+from fast_agent.llm.usage_tracking import (
+    CompletionTokenUsage,
+    PromptTokenUsage,
+    TurnUsage,
+    UsageReport,
+    UsageSchema,
+)
+from fast_agent.mcp.prompt import Prompt
+from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.session.session_manager import SessionManager
 
 
-def _write_session(session_dir: Path, *, turns: list[dict[str, object]]) -> None:
-    session_dir.mkdir(parents=True)
-    (session_dir / "session.json").write_text(
-        json.dumps(
-            {
-                "name": session_dir.name,
-                "history_files": ["history_dev.json"],
-                "metadata": {"agent_name": "dev"},
-            }
+def _exchange(
+    input_tokens: int, output_tokens: int, cached_tokens: int, *, reused: bool = False
+) -> list[PromptMessageExtended]:
+    usage = UsageReport(
+        provider_attempts=[
+            TurnUsage(
+                provider=Provider.OPENAI,
+                usage_schema=UsageSchema.OPENAI_RESPONSES,
+                model="synthetic",
+                prompt=PromptTokenUsage(total=input_tokens, cache_read=cached_tokens),
+                completion=CompletionTokenUsage(total=output_tokens),
+            )
+        ]
+    )
+    diagnostics = {
+        "transport": "websocket",
+        "websocket_request_mode": "continuation" if reused else "create",
+        "websocket_turn_outcome": "reused" if reused else "fresh",
+    }
+    return [
+        Prompt.user("hi"),
+        PromptMessageExtended(
+            role="assistant",
+            content=[TextContent(type="text", text="ok")],
+            channels={
+                FAST_AGENT_USAGE: [TextContent(type="text", text=json.dumps(usage.to_payload()))],
+                "fast-agent-provider-diagnostics": [
+                    TextContent(type="text", text=json.dumps(diagnostics))
+                ],
+            },
         ),
-        encoding="utf-8",
-    )
-    _write_history(session_dir / "history_dev.json", turns=turns)
+    ]
 
 
-def test_session_usage_bounce_script_summarizes_recent_sessions(tmp_path: Path) -> None:
-    sessions_root = tmp_path / "sessions"
-    _write_session(
-        sessions_root / "2603222229-AAAAAA",
-        turns=[
-            {
-                "input_tokens": 2000,
-                "effective_input_tokens": 2000,
-                "output_tokens": 300,
-                "total_tokens": 2300,
-                "reasoning_tokens": 100,
-                "tool_calls": 2,
-                "cache_hit_tokens": 0,
-                "request_mode": "create",
-                "turn_outcome": "fresh",
-            },
-            {
-                "input_tokens": 18000,
-                "effective_input_tokens": 800,
-                "output_tokens": 80,
-                "total_tokens": 18080,
-                "reasoning_tokens": 10,
-                "tool_calls": 1,
-                "cache_hit_tokens": 17200,
-                "request_mode": "continuation",
-                "turn_outcome": "reused",
-            },
-        ],
-    )
-    _write_session(
-        sessions_root / "2603222230-BBBBBB",
-        turns=[
-            {
-                "input_tokens": 2500,
-                "effective_input_tokens": 2500,
-                "output_tokens": 450,
-                "total_tokens": 2950,
-                "reasoning_tokens": 75,
-                "tool_calls": 0,
-                "cache_hit_tokens": 0,
-                "request_mode": "create",
-                "turn_outcome": "fresh",
-            }
-        ],
-    )
+@pytest.mark.asyncio
+async def test_session_usage_bounce_script_summarizes_recent_sessions(tmp_path: Path) -> None:
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".cdx")
+    try:
+        first = manager.create_session()
+        agent = LlmAgent(AgentConfig("agent", model="passthrough"))
+        agent.load_message_history(
+            _exchange(2000, 300, 0) + _exchange(18000, 80, 17200, reused=True)
+        )
+        assert await first.save_history(agent)
+        await first.close_cleanly()
+
+        second = manager.create_session()
+        agent.load_message_history(_exchange(2500, 450, 0))
+        assert await second.save_history(agent)
+        await second.close_cleanly()
+    finally:
+        manager.close()
 
     completed = subprocess.run(
         [
             sys.executable,
             "scripts/session_usage_bounce.py",
-            str(sessions_root),
+            str(manager.base_dir),
             "--last",
             "2",
             "--top-fields",
@@ -129,8 +97,9 @@ def test_session_usage_bounce_script_summarizes_recent_sessions(tmp_path: Path) 
     assert "Session overview" in stdout
     assert "Fresh vs reused websocket effect (averages)" in stdout
     assert "Accounting consistency checks" in stdout
-    assert "2603222230-BBBBBB" in stdout
-    assert "2603222229-AAAAAA" in stdout
+    assert second.session_id in stdout
+    assert first.session_id in stdout
+    assert stdout.index(second.session_id) < stdout.index(first.session_id)
     assert "reused_cache_hit" in stdout
     assert "0/2" in stdout
     assert "output_tokens" in stdout or "effective_input_tokens" in stdout

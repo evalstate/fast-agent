@@ -1,0 +1,7 @@
+{
+  "schema_version": 8,
+  "session_id": "2607151200-accounting",
+  "created_at": "2026-07-15T12:00:00Z",
+  "last_activity": "2026-07-15T12:01:00Z",
+  "continuation": {"agents": {"agent": {"history_file": "history_agent.json"}}}
+}

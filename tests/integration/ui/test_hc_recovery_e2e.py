@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.session.journal.application import read_snapshot
 from fast_agent.session.journal.catalog import Pinned
 from fast_agent.session.session_manager import SessionManager
@@ -126,10 +125,7 @@ class IsolatedHcRecoveryHarness:
             "--quiet",
         )
         # Set this inside the pane: the core supplies its own login environment.
-        return (
-            f"FAST_AGENT_SESSION_FORMAT={self.manager.format_version} "
-            f"FAST_AGENT_DISABLE_PROGRAM_RESUME={int(not report_resume)} {shlex.join(argv)}"
-        )
+        return f"FAST_AGENT_DISABLE_PROGRAM_RESUME={int(not report_resume)} {shlex.join(argv)}"
 
     def send_keys(self, address: str, text: str) -> None:
         # Use `hc send --raw` (or plain `hc send` when terminal is in raw/shell mode)
@@ -173,18 +169,12 @@ class IsolatedHcRecoveryHarness:
         """Poll completed turns only: v9 admits the input before the reply."""
         result: dict[str, list[dict[str, Any]]] = {}
         for session in self.manager.list_sessions():
-            if self.manager.format_version == 9:
-                snapshot = read_snapshot(session.directory, workspace=ROOT)
-                histories = (
-                    Pinned(snapshot, name).messages()
-                    for name, agent in snapshot.view.agents.items()
-                    if not agent.head().in_progress
-                )
-            else:
-                histories = (
-                    load_messages(str(session.directory / name))
-                    for name in session.snapshot.history_files
-                )
+            snapshot = read_snapshot(session.directory, workspace=ROOT)
+            histories = (
+                Pinned(snapshot, name).messages()
+                for name, agent in snapshot.view.agents.items()
+                if not agent.head().in_progress
+            )
             for messages in histories:
                 if messages and messages[-1].role == "assistant" and not messages[-1].tool_calls:
                     result[session.session_id] = [msg.model_dump(mode="json") for msg in messages]

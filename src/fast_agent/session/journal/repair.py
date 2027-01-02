@@ -34,15 +34,11 @@ def repair(home: Path, workspace: Path, expected: Manifest, name: str) -> None:
     """Require the reviewed generation under a fresh, exclusive writer lease."""
     from fast_agent.session.session_manager import SessionManager
 
-    with closing(SessionManager(cwd=workspace, home_override=home, session_format=9)) as manager:
+    with closing(SessionManager(cwd=workspace, home_override=home)) as manager:
         session = manager.load_session(
             expected.session_id, activate=False, expected_instance=expected.instance
         )
-        if (
-            session is None
-            or session.journal is None
-            or session.journal.snapshot.manifest != expected
-        ):
+        if session is None or session.journal.snapshot.manifest != expected:
             raise Conflict("session changed; review the interrupted turn again")
         journal = session.journal
         _close_turn(journal, workspace, name)
@@ -138,7 +134,6 @@ async def recover_live(session: Session, agent: AgentProtocol) -> None:
     from .managed import checkout
 
     journal = session.journal
-    assert journal is not None
     async with checkout(session, agent) as target:
         name = agent.name
         workspace = session.manager.workspace_dir

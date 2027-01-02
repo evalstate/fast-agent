@@ -28,12 +28,18 @@ class SandboxScope:
     agent: str
     instance: str
     revision: str
+    create_key: bool = True
 
     def helpers(self) -> HelperScope:
         # Opaque IDs can contain delimiters. Keep the v8 paths and give this
         # protocol its own realm, with an unambiguous tuple in the agent slot.
         identity = json.dumps([self.agent, self.instance, self.revision])
-        return HelperScope(self.workspace, self.directory, "journal-v9:ptc-v1:" + identity)
+        return HelperScope(
+            self.workspace,
+            self.directory,
+            "journal-v9:ptc-v1:" + identity,
+            create_key=self.create_key,
+        )
 
 
 class _Bindings(_Frozen):

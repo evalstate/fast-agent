@@ -45,6 +45,7 @@ class HelperScope:
     workspace: Path
     directory: Path
     agent: str
+    create_key: bool = True
 
     def _tag(self, state: str, *, create: bool) -> str:
         context = json.dumps([str(self.workspace), str(self.directory), self.agent])
@@ -54,7 +55,7 @@ class HelperScope:
     def seal(self, values: str, state: str) -> str | None:
         """Attach the registry without re-encoding a potentially large data store."""
         try:
-            tag = self._tag(state, create=True)
+            tag = self._tag(state, create=self.create_key)
         except (OSError, ValueError, RuntimeError):
             # A raised worker error cancels the entire session save, including data.
             return None

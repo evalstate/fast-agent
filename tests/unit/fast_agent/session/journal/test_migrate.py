@@ -33,7 +33,7 @@ from fast_agent.session.journal import catalog, wire
 from fast_agent.session.journal.conversation import read_revision
 from fast_agent.session.journal.legacy import read_baseline
 from fast_agent.session.journal.messages import decode_messages
-from fast_agent.session.journal.migrate import import_session
+from fast_agent.session.journal.migrate import import_checkpoint, import_session
 from fast_agent.session.journal.records import Ref, SnapshotSource
 from fast_agent.session.locking import (
     SessionBusyError,
@@ -75,7 +75,9 @@ def _source(home: Path, *, sid: str = _ID, version: int = 8, **fields: object) -
         "continuation": {"agents": {"dev": {"history_file": _HISTORY, **fields}}},
     }
     (directory / "session.json").write_text(json.dumps(payload))
-    (directory / _HISTORY).write_bytes(to_json_bytes([Prompt.user("selected")]))
+    (directory / _HISTORY).write_bytes(
+        b'{"messages":[{"role":"user","content":[{"type":"text","text":"selected"}]}]}'
+    )
     return directory
 
 
@@ -619,4 +621,20 @@ async def test_invalid_archive_never_downgrades_to_visible_only(tmp_path: Path, 
     (directory / _HISTORY).write_bytes(to_json_bytes(messages))
     with pytest.raises((ValueError, OSError)):
         await import_session(tmp_path, _ID, workspace=tmp_path, data_only=True)
+    assert not (tmp_path / "sessions-v9").exists()
+
+
+async def test_preview_never_creates_a_key_while_preflighting_verified_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory, _ = _sealed(tmp_path)
+    tag = HelperScope._tag
+
+    def read_existing(self: HelperScope, state: str, *, create: bool) -> str:
+        assert create is False
+        return tag(self, state, create=create)
+
+    monkeypatch.setattr(HelperScope, "_tag", read_existing)
+    await import_checkpoint(tmp_path, directory.name, workspace=tmp_path, migration="preview")
+    assert not (directory.parent / ".locks").exists()
     assert not (tmp_path / "sessions-v9").exists()

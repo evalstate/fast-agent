@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -13,7 +15,7 @@ from . import wire
 from .migrate import MigrationSkipped, ReceiptError, import_checkpoint
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Generator
     from pathlib import Path
 
 
@@ -23,22 +25,16 @@ class MigrationResult:
     skipped: str | None = None
 
 
-async def migrate_sessions(
-    home: Path, *, workspace: Path, apply: bool = False
-) -> AsyncGenerator[MigrationResult]:
-    """Preflight or copy one top-level checkpoint at a time, never following links."""
-    if os.name != "posix":
-        raise NotImplementedError("session migration requires local POSIX storage")
+@contextmanager
+def _scan(root: Path, *, apply: bool) -> Generator[list[str]]:
+    if sys.platform == "win32":
+        from . import _windows_legacy
+
+        with _windows_legacy.scan(root, apply=apply) as names:
+            yield names
+        return
     import fcntl
 
-    home = home.expanduser().resolve()
-    root = home / "sessions"
-    try:
-        source = root.lstat()
-    except FileNotFoundError:
-        return
-    if not stat.S_ISDIR(source.st_mode):
-        raise ValueError("unsafe legacy sessions directory")
     folder = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if apply:
@@ -48,12 +44,36 @@ async def migrate_sessions(
                 fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise ValueError("another migration is in progress") from exc
-        for name in sorted(os.listdir(folder)):
+        yield os.listdir(folder)
+    finally:
+        os.close(folder)
+
+
+async def migrate_sessions(
+    home: Path, *, workspace: Path, apply: bool = False
+) -> AsyncGenerator[MigrationResult]:
+    """Preflight or copy one top-level checkpoint at a time, never following links."""
+    if os.name != "posix" and sys.platform != "win32":
+        raise NotImplementedError("session migration requires local journal storage")
+    home = home.expanduser().resolve()
+    root = home / "sessions"
+    try:
+        source = root.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(source.st_mode):
+        raise ValueError("unsafe legacy sessions directory")
+    with _scan(root, apply=apply) as names:
+        for name in sorted(names):
             if name.startswith("."):
                 continue
             try:
                 wire.SESSION_ID.validate_python(name, strict=True)
-                if name.casefold() == "latest":
+                if sys.platform == "win32":
+                    from . import _windows
+
+                    _windows.validate_id(name)
+                if name.casefold() in ("latest", "sessions-v9"):
                     raise ValueError("reserved selector")
             except ValueError:
                 yield MigrationResult(name, "unsafe or unsupported ID")
@@ -69,7 +89,7 @@ async def migrate_sessions(
             except (SessionBusyError, SessionCheckpointBusyError):
                 yield MigrationResult(name, "busy; close the session and retry")
             except ReceiptError as exc:
-                raise ValueError(f"{name}: {exc}; check before deleting the v9 copy") from exc
+                raise ValueError(f"{name}: {exc}") from exc
             except Exception as exc:
                 # No payloads, paths or provider details. A publication error
                 # can be ambiguous: stop rather than reporting a safe skip.
@@ -79,5 +99,3 @@ async def migrate_sessions(
                 ) from exc
             else:
                 yield MigrationResult(name)
-    finally:
-        os.close(folder)

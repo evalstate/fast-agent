@@ -42,9 +42,7 @@ def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv(key, str(path))
     monkeypatch.setenv("FAST_AGENT_DISABLE_PROGRAM_STATUS", "1")
     with closing(
-        SessionManager(
-            cwd=tmp_path, home_override=home, respect_env_override=False, session_format=9
-        )
+        SessionManager(cwd=tmp_path, home_override=home, respect_env_override=False)
     ) as mgr:
         yield mgr
 
@@ -112,7 +110,7 @@ async def test_cli_selectors_use_the_observed_profile_and_pins_still_revalidate(
         assert stored.instance is not None
         assert [call.args[1] for call in read_manifest.call_args_list] == [SESSION_ID]
 
-    pinned = harness_startup._bind_harness_resume_session(request, manager, stored)
+    pinned = harness_startup._bind_harness_resume_session(request, stored)
     assert pinned is not None and pinned.instance is not None
     assert manager.delete_session(SESSION_ID)
     replacement = manager.create_session_with_id(SESSION_ID, metadata_id_key=None)

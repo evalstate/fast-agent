@@ -16,7 +16,6 @@ from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompts.prompt_load import load_prompt
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 
@@ -491,11 +490,9 @@ async def test_resume_preserves_completed_tool_result_after_followup_llm_failure
         session = manager.current_session
         assert session is not None
 
-        history_path = session.latest_history_path(agent.name)
-        assert history_path is not None
-        assert history_path.exists()
+        from fast_agent.session.inspection import inspect_session
 
-        saved_messages = load_prompt(history_path)
+        saved_messages = inspect_session(session.directory).messages(agent.name)
         assert saved_messages
         assert saved_messages[-1].role == "user"
         assert saved_messages[-1].tool_results is not None

@@ -11,7 +11,6 @@ Testing notes:
 
 from __future__ import annotations
 
-import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -198,40 +197,41 @@ async def test_startup_model_selection_uses_resumed_session_model(
     assert request.model == model_spec
 
 
-@pytest.mark.skipif(os.name != "posix", reason="local journal")
 @pytest.mark.asyncio
-async def test_resume_does_not_probe_busy_or_ambiguous_legacy_sessions(
+async def test_resume_rejects_busy_or_ambiguous_legacy_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from fast_agent.session.locking import SessionLockStore
+    from tests.support.legacy_session import write_legacy_session
+
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("FAST_AGENT_SESSION_FORMAT", raising=False)
     first, second = "2701011000-abc123", "2701011010-abc123"
-    legacy = SessionManager(home_override=tmp_path, session_format=8)
+    legacy = write_legacy_session(tmp_path, tmp_path, first)
+    lease = SessionLockStore(legacy.parent).acquire_owner(
+        legacy, started_at="2026-01-01T00:00:00Z", surface="test", token="old-process"
+    )
     try:
-        legacy.create_session_with_id(first)
-        with pytest.raises(AgentConfigError, match="session migrate"):
+        with pytest.raises(AgentConfigError, match="busy; close the session"):
             await _select_startup_model_if_needed(_make_request(home=tmp_path, resume="abc123"))
-        legacy.create_session_with_id(second)
     finally:
-        legacy.close()
-    with pytest.raises(AgentConfigError, match="session migrate"):
+        lease.release()
+    write_legacy_session(tmp_path, tmp_path, second)
+    with pytest.raises(AgentConfigError, match="ambiguous legacy session label"):
         await _select_startup_model_if_needed(_make_request(home=tmp_path, resume="abc123"))
     reserved = tmp_path / "sessions-v9" / first
     reserved.mkdir()
     before = reserved.stat()
-    with pytest.raises(AgentConfigError, match="Session not found"):
+    with pytest.raises(AgentConfigError, match="selector conflicts with the v9 store"):
         await _select_startup_model_if_needed(_make_request(home=tmp_path, resume=first))
     assert reserved.stat().st_ino == before.st_ino
     assert not list(reserved.parent.glob("*/session.json"))
 
 
-@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
 @pytest.mark.asyncio
 async def test_journal_resume_binds_latest_before_model_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     request = _make_request(resume="latest", home=tmp_path)
     with pytest.raises(AgentConfigError, match="Session not found"):
         await _select_startup_model_if_needed(request)
@@ -255,14 +255,12 @@ async def test_journal_resume_binds_latest_before_model_selection(
         manager.close()
 
 
-@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["replacement", "alias", "foreign-replacement"])
 async def test_journal_resume_verifies_supplied_pin_before_binding_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     await _seed_session_model(tmp_path, "original", "first-model")
     manager = SessionManager(home_override=tmp_path)
     try:
@@ -614,14 +612,12 @@ async def test_startup_picker_resume_uses_displayed_session_not_latest_or_last_u
     assert _read_saved_last_used(config) == "playback"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("all_sessions", [False, True], ids=["recent", "all-sessions"])
 async def test_startup_picker_rejects_replacement_of_displayed_journal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, all_sessions: bool
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     _set_tty(monkeypatch, is_tty=True)
     await _seed_session_model(tmp_path, "displayed", "first-model")
     request = _make_request(home=tmp_path, force_model_picker=True)
@@ -643,23 +639,21 @@ async def test_startup_picker_rejects_replacement_of_displayed_journal(
     assert request.model is None
 
 
-@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("from_menu", [False, True])
 async def test_import_without_a_model_keeps_the_target_while_picking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, from_menu: bool
 ) -> None:
     from fast_agent.session.journal.migrate import import_session
+    from tests.support.legacy_session import write_legacy_session
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config_module, "_settings", None)
     monkeypatch.delenv("FAST_AGENT_MODEL", raising=False)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
-    await _seed_session_model(tmp_path, "old", "passthrough")
+    write_legacy_session(tmp_path, tmp_path, "old")
     # Like journals created before saved routes, cross-home imports have no model.
     home = tmp_path / "new"
     sid = await import_session(home, "old", workspace=tmp_path, source_home=tmp_path)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     _set_tty(monkeypatch, is_tty=True)
     request = _make_request(
         home=home, resume=None if from_menu else f"j{sid[:8]}", force_model_picker=from_menu

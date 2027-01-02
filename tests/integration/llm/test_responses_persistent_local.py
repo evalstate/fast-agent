@@ -274,7 +274,7 @@ async def test_live_f6_changes_first_request_after_cli_resume(endpoint, cli) -> 
         run_turn, "--model", f"responses.{MODEL}?reasoning=max&transport=sse", change_effort=True
     )
     assert seen[0]["reasoning"]["effort"] == "max"
-    (snapshot,) = (home / "sessions").glob("*/session.json")
+    (snapshot,) = (home / "sessions-v9").glob("*/session.json")
     await asyncio.to_thread(run_turn, "--resume", snapshot.parent.name, change_effort=False)
     assert len(seen) == 2
     assert_persistent(seen[1])

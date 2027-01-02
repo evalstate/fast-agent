@@ -88,7 +88,7 @@ def _unpack(blob: bytes) -> bytes:
 class Reader:
     """Verify physical representations in either replay direction, one pack at a time."""
 
-    def __init__(self, directory: int, manifest: wire.Manifest) -> None:
+    def __init__(self, directory: local.Directory, manifest: wire.Manifest) -> None:
         self._directory = directory
         self._offset = manifest.offset
         self._enabled = manifest.layout is not None

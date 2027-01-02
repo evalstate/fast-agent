@@ -447,7 +447,7 @@ def _startup_session(home: Path | None) -> StartupSession | None:
         if stored is None:
             return None
         sid = stored.session_id
-        label = display_session_name(sid, session_format=stored.snapshot.schema_version)
+        label = display_session_name(sid)
         if label != sid and manager.resolve_session_name(label) != sid:
             label = sid
         return _startup_session_choice(stored, label=label)

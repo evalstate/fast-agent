@@ -15,6 +15,10 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from mcp_types import TextContent
+
+from fast_agent.constants import CONTROL_MESSAGE_SAVE_HISTORY
+from fast_agent.history.turns import is_user_prompt
 from fast_agent.mcp.prompt_serialization import (
     multipart_messages_to_delimited_format,
     to_json_bytes,
@@ -24,6 +28,22 @@ from fast_agent.utils.text import strip_casefold
 
 if TYPE_CHECKING:
     from fast_agent.interfaces import AgentProtocol
+    from fast_agent.types import PromptMessageExtended
+
+
+def history_export_target(message: PromptMessageExtended) -> str | None:
+    """Recognize the legacy export command only in a plain user prompt."""
+    if (
+        not is_user_prompt(message)
+        or message.is_template
+        or message.tool_calls
+        or message.tool_results
+        or len(message.content) != 1
+        or not isinstance(block := message.content[0], TextContent)
+    ):
+        return None
+    command, _, target = block.text.partition(" ")
+    return target.strip() if command == CONTROL_MESSAGE_SAVE_HISTORY else None
 
 
 class HistoryExporter:

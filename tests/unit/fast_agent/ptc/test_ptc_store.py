@@ -249,7 +249,6 @@ def _agent(*, ptc: bool = True, session_manager: SessionManager | None = None) -
 @pytest.mark.asyncio
 async def test_stored_values_are_saved_forked_and_resumed_with_the_session(tmp_path: Path) -> None:
     manager = SessionManager(
-        session_format=8,
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
@@ -277,12 +276,11 @@ async def test_stored_values_are_saved_forked_and_resumed_with_the_session(tmp_p
     finally:
         await original.shutdown()
 
-    filename = "ptc_store_coder.json"
     saved = session.load_snapshot().continuation.agents["coder"]
-    assert saved.ptc_store_file == filename
+    assert saved.journal and saved.ptc_store_file is None
     assert saved.ptc_enabled is True
     fork = manager.fork_session(session.session_id)
-    assert fork is not None and (fork.directory / filename).is_file()
+    assert fork is not None
 
     # A resumed session keeps its own PTC setting, not the one the agent started with.
     resumed, started_without_ptc, unservable = _agent(), _agent(ptc=False), _agent(ptc=False)
@@ -290,7 +288,7 @@ async def test_stored_values_are_saved_forked_and_resumed_with_the_session(tmp_p
     loaded: list[CallToolResult] = []
     try:
         hydrations = []
-        for agent in (resumed, started_without_ptc, unservable):
+        for agent in (resumed, started_without_ptc):
             hydrations.append(
                 await SessionHydrator().hydrate_session(
                     session=fork, agents={"coder": agent}, fallback_agent_name="coder"
@@ -304,15 +302,18 @@ async def test_stored_values_are_saved_forked_and_resumed_with_the_session(tmp_p
             loaded.append(
                 await agent.call_tool(PTC_TOOL_NAME, {"code": "await load('rows') == [(1, b'x')]"})
             )
+        unservable.load_message_history([Prompt.user("untouched")])
+        with pytest.raises(ValueError, match="this session contains saved PTC values"):
+            await SessionHydrator().hydrate_session(
+                session=fork, agents={"coder": unservable}, fallback_agent_name="coder"
+            )
+        assert [message.first_text() for message in unservable.message_history] == ["untouched"]
     finally:
+        manager.close()
         for agent in (resumed, started_without_ptc, unservable):
             await agent.shutdown()
 
-    assert [[warning.code for warning in h.warnings] for h in hydrations] == [
-        [],
-        [],
-        ["ptc-restore-fallback", "ptc-store-restore-skipped"],
-    ]
+    assert all(not h.warnings for h in hydrations)
     assert not unservable.ptc_enabled
     for result in loaded:
         block = result.content[0]

@@ -50,7 +50,7 @@ pytestmark = [
 def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SessionManager]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent", session_format=9)
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     try:
         yield manager
     finally:

@@ -220,9 +220,8 @@ async def test_native_checkpoint_inherits_effective_timeout(params: RequestParam
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout", ["automatic", None, 45.0, 150.0])
-@pytest.mark.parametrize("legacy", [False, True])
 async def test_session_round_trip_preserves_timeout_policy(
-    tmp_path: Path, timeout: str | float | None, legacy: bool
+    tmp_path: Path, timeout: str | float | None
 ) -> None:
     params = None if timeout == "automatic" else RequestParams(streaming_timeout=timeout)
     agent = await _agent("responses.gpt-5.5?reasoning=high", params)
@@ -231,7 +230,6 @@ async def test_session_round_trip_preserves_timeout_policy(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=8 if legacy else None,
     )
     try:
         session = manager.create_session()
@@ -240,21 +238,13 @@ async def test_session_round_trip_preserves_timeout_policy(
         snapshot = session.load_snapshot().continuation.agents["test"].request_settings
         assert snapshot is not None
         assert snapshot.streaming_timeout_configured is (timeout != "automatic")
-        if legacy:
-            # Old snapshots cannot distinguish automatic values from explicit overrides.
-            path = session.directory / "session.json"
-            payload = json.loads(path.read_text())
-            del payload["continuation"]["agents"]["test"]["request_settings"][
-                "streaming_timeout_configured"
-            ]
-            path.write_text(json.dumps(payload))
         restored = await _agent("responses.gpt-5.5", RequestParams(streaming_timeout=75))
         await SessionHydrator().hydrate_session(
             session=session, agents={"test": restored}, fallback_agent_name="test"
         )
         assert restored.llm is not None
         assert restored.llm.get_request_params().streaming_timeout == (
-            (150.0 if legacy else 300.0) if timeout == "automatic" else timeout
+            300.0 if timeout == "automatic" else timeout
         )
         restored.llm.set_reasoning_effort(ReasoningEffortSetting(kind="effort", value="low"))
         assert restored.llm.get_request_params().streaming_timeout == (
@@ -263,7 +253,7 @@ async def test_session_round_trip_preserves_timeout_policy(
         await restored.set_model("responses.gpt-5.5?reasoning=high")
         assert restored.llm is not None
         assert restored.llm.get_request_params().streaming_timeout == (
-            (150.0 if legacy else 300.0) if timeout == "automatic" else timeout
+            300.0 if timeout == "automatic" else timeout
         )
     finally:
         manager.close()

@@ -116,11 +116,9 @@ def _assert_spend(agent: McpAgent, attempts: int, tools: int) -> None:
     assert [t.cost_usd for t in usage.turns] == [0.01] * attempts
 
 
-async def _v8(home: Path, workspace: Path) -> dict[str, _Snapshot]:
+async def _application_saves(home: Path, workspace: Path) -> dict[str, _Snapshot]:
     def manager() -> SessionManager:
-        return SessionManager(
-            cwd=workspace, home_override=home, respect_env_override=False, session_format=8
-        )
+        return SessionManager(cwd=workspace, home_override=home, respect_env_override=False)
 
     expected = {}
     with closing(manager()) as first:
@@ -162,11 +160,13 @@ async def _v8(home: Path, workspace: Path) -> dict[str, _Snapshot]:
     return expected
 
 
-async def test_local_session_matches_v8_through_compaction_and_resume(workspace: Path) -> None:
+async def test_local_session_matches_application_saves_through_compaction_and_resume(
+    workspace: Path,
+) -> None:
     from fast_agent.session.journal.runtime import LocalSession
 
     home = workspace / ".fast-agent"
-    expected = await _v8(home, workspace)
+    expected = await _application_saves(home, workspace)
     async with (
         _agent(_TWICE + _A, None, _FAILED_EDIT, None, None) as (agent, llm),
         LocalSession.create(home, agent, workspace=workspace) as live,
@@ -189,7 +189,7 @@ async def test_local_session_matches_v8_through_compaction_and_resume(workspace:
     ):
         assert _snapshot(agent) == compacted
         assert llm.usage_accumulator.current_context_tokens == compacted_tokens
-        # v8 rehydrates just the retained transcript. J2 owes A and the summary too.
+        # The ledger retains the spend from A and the summary, even after compaction.
         _assert_spend(agent, 5, 2)
         assert (await live.send("D")).first_text() == "done"
         assert _snapshot(agent, differential=True) == expected["D"]

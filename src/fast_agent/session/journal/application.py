@@ -41,7 +41,11 @@ def read_snapshot(path: Path, *, workspace: Path | None = None) -> local.Snapsho
 
 def _decode(manifest: wire.Manifest, data: bytes) -> SessionSnapshot:
     value = SessionSnapshot.model_validate_json(data)
-    if value.schema_version != 9 or value.session_id != manifest.session_id:
+    if (
+        "schema_version" not in value.model_fields_set
+        or value.schema_version != 9
+        or value.session_id != manifest.session_id
+    ):
         raise local.CorruptJournal("foreign journal profile")
     for saved in value.continuation.agents.values():
         if saved.history_file is not None or saved.ptc_store_file is not None:

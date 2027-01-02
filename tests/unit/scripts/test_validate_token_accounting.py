@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from typing import TYPE_CHECKING
 
 import pytest
@@ -12,20 +11,19 @@ from mcp_types import (
     TextContent,
 )
 
+from fast_agent.agents.agent_types import AgentConfig
+from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.constants import FAST_AGENT_USAGE
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_serialization import save_json
-from fast_agent.session import (
-    SessionAgentSnapshot,
-    SessionContinuationSnapshot,
-    SessionSnapshot,
-    SessionTraceExporter,
-)
+from fast_agent.session import SessionTraceExporter
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.trace_export_models import ExportRequest
+from scripts.run_token_accounting_harbor import _export_session
+from scripts.run_token_accounting_live import _latest_session
 from scripts.token_accounting_validation import (
     ArtifactValidationError,
     validate_artifacts,
+    validate_session,
 )
 
 if TYPE_CHECKING:
@@ -38,10 +36,6 @@ def _usage(
     output_tokens: int,
     cached_tokens: int,
     reasoning_tokens: int,
-    cumulative_input: int,
-    cumulative_output: int,
-    cumulative_cached: int,
-    cumulative_reasoning: int,
 ) -> TextContent:
     return TextContent(
         type="text",
@@ -81,16 +75,12 @@ def _usage(
     )
 
 
-def _write_session(tmp_path: Path) -> tuple[SessionManager, Path]:
+async def _write_session(tmp_path: Path) -> tuple[SessionManager, Path]:
     manager = SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=8,
     )
-    session_id = "2607151200-accounting"
-    session_dir = manager.base_dir / session_id
-    session_dir.mkdir(parents=True)
     call_id = "call-1"
     messages = [
         PromptMessageExtended(
@@ -115,10 +105,6 @@ def _write_session(tmp_path: Path) -> tuple[SessionManager, Path]:
                         output_tokens=20,
                         cached_tokens=10,
                         reasoning_tokens=5,
-                        cumulative_input=100,
-                        cumulative_output=20,
-                        cumulative_cached=10,
-                        cumulative_reasoning=5,
                     )
                 ]
             },
@@ -142,37 +128,17 @@ def _write_session(tmp_path: Path) -> tuple[SessionManager, Path]:
                         output_tokens=10,
                         cached_tokens=20,
                         reasoning_tokens=0,
-                        cumulative_input=250,
-                        cumulative_output=30,
-                        cumulative_cached=30,
-                        cumulative_reasoning=5,
                     )
                 ]
             },
         ),
     ]
-    save_json(messages, str(session_dir / "history_agent.json"))
-    snapshot = SessionSnapshot(
-        session_id=session_id,
-        created_at=datetime(2026, 7, 15, 12, 0),
-        last_activity=datetime(2026, 7, 15, 12, 1),
-        continuation=SessionContinuationSnapshot(
-            active_agent="agent",
-            agents={
-                "agent": SessionAgentSnapshot(
-                    history_file="history_agent.json",
-                    model="gpt-5.6",
-                    model_spec="codexresponses.gpt-5.6?reasoning=low",
-                    provider="openai",
-                )
-            },
-        ),
-    )
-    (session_dir / "session.json").write_text(
-        json.dumps(snapshot.model_dump(mode="json"), indent=2),
-        encoding="utf-8",
-    )
-    return manager, session_dir
+    session = manager.create_session()
+    agent = LlmAgent(AgentConfig("agent", model="passthrough"))
+    agent.load_message_history(messages)
+    assert await session.save_history(agent)
+    await session.close_cleanly()
+    return manager, session.directory
 
 
 def _export(
@@ -191,8 +157,9 @@ def _export(
     )
 
 
-def test_validate_token_accounting_artifacts(tmp_path: Path) -> None:
-    manager, session_dir = _write_session(tmp_path)
+@pytest.mark.asyncio
+async def test_validate_token_accounting_artifacts(tmp_path: Path) -> None:
+    manager, session_dir = await _write_session(tmp_path)
     codex_path = tmp_path / "trace.jsonl"
     atif_path = tmp_path / "trace.json"
     _export(manager, session_dir, codex_path, "codex")
@@ -213,10 +180,11 @@ def test_validate_token_accounting_artifacts(tmp_path: Path) -> None:
     assert report.atif.cached_tokens == 30
 
 
-def test_validate_token_accounting_accepts_unicode_line_separators_in_codex_records(
+@pytest.mark.asyncio
+async def test_validate_token_accounting_accepts_unicode_line_separators_in_codex_records(
     tmp_path: Path,
 ) -> None:
-    manager, session_dir = _write_session(tmp_path)
+    manager, session_dir = await _write_session(tmp_path)
     codex_path = tmp_path / "trace.jsonl"
     atif_path = tmp_path / "trace.json"
     _export(manager, session_dir, codex_path, "codex")
@@ -237,8 +205,9 @@ def test_validate_token_accounting_accepts_unicode_line_separators_in_codex_reco
     assert report.codex.token_records == 2
 
 
-def test_validate_token_accounting_rejects_incorrect_codex_total(tmp_path: Path) -> None:
-    manager, session_dir = _write_session(tmp_path)
+@pytest.mark.asyncio
+async def test_validate_token_accounting_rejects_incorrect_codex_total(tmp_path: Path) -> None:
+    manager, session_dir = await _write_session(tmp_path)
     codex_path = tmp_path / "trace.jsonl"
     atif_path = tmp_path / "trace.json"
     _export(manager, session_dir, codex_path, "codex")
@@ -262,6 +231,47 @@ def test_validate_token_accounting_rejects_incorrect_codex_total(tmp_path: Path)
             codex_path=codex_path,
             atif_path=atif_path,
         )
+
+
+@pytest.mark.asyncio
+async def test_validate_token_accounting_can_export_a_relocated_harbor_session(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "container"
+    source.mkdir()
+    manager, session_dir = await _write_session(source)
+    manager.close()
+    assert _latest_session(manager.home_dir) == session_dir
+
+    # A Harbor artifact has no local equivalent of the producing workspace.
+    # Move instead of copying to preserve the NTFS journal ACLs where applicable.
+    bundle = manager.home_dir.rename(tmp_path / "fast-agent-home")
+    relocated = _latest_session(bundle)
+    codex_path = tmp_path / "copied.jsonl"
+    atif_path = tmp_path / "copied.json"
+    _export_session(session_dir=relocated, output=codex_path, export_format="codex")
+    _export_session(session_dir=relocated, output=atif_path, export_format="atif")
+
+    report = validate_artifacts(
+        session_dir=relocated,
+        codex_path=codex_path,
+        atif_path=atif_path,
+        require_tool=True,
+    )
+    assert (
+        report.session.usage_records == report.codex.token_records == report.atif.metric_steps == 2
+    )
+
+
+def test_validate_session_can_read_frozen_v8_accounting_report() -> None:
+    from pathlib import Path
+
+    directory = Path(__file__).with_name("fixtures") / "legacy_accounting"
+    report, signatures = validate_session(directory)
+
+    assert report.session_id == "2607151200-accounting"
+    assert report.messages == 2
+    assert signatures == [(100, 20, 10, 5)]
 
 
 def _metric_trajectory(

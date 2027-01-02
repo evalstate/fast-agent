@@ -38,9 +38,7 @@ from fast_agent.session import (
     SessionHttpMcpServerSnapshot,
     SessionHydrator,
     SessionManager,
-    SessionSaveIdentity,
     SessionSnapshot,
-    capture_session_snapshot,
     load_session_snapshot,
 )
 from fast_agent.session.hydrator import DEFAULT_RESTORE_EVENT_MAX_AGE_MS
@@ -341,7 +339,10 @@ def _save_continuation(session: Session, snapshot: SessionSnapshot) -> None:
     session.patch_snapshot(lambda draft: setattr(draft, "continuation", snapshot.continuation))
 
 
-def test_capture_persists_active_event_subscriptions_with_consumed_cursor(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_capture_persists_active_event_subscriptions_with_consumed_cursor(
+    tmp_path: Path,
+) -> None:
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     session = manager.create_session(name="2611260000-evcap1")
 
@@ -373,20 +374,8 @@ def test_capture_persists_active_event_subscriptions_with_consumed_cursor(tmp_pa
         subscriptions=[active_sub, completed_sub],
     )
 
-    snapshot = capture_session_snapshot(
-        session=session,
-        active_agent=cast("AgentProtocol", agent),
-        agent_registry={"worker": cast("AgentProtocol", agent)},
-        identity=SessionSaveIdentity(
-            manager=manager,
-            session=session,
-            created=False,
-            acp_session_id=None,
-            session_cwd=tmp_path,
-            session_store_scope="workspace",
-            session_store_cwd=tmp_path,
-        ),
-    )
+    await session.save_history(cast("AgentProtocol", agent))
+    snapshot = session.load_snapshot()
 
     persisted = snapshot.continuation.agents["worker"].event_subscriptions
     assert persisted == [
@@ -807,7 +796,10 @@ async def test_events_subscribe_creates_session_when_none_exists_and_reports_osc
         await agent.aggregator.events.aclose()
 
 
-def test_capture_persists_completed_once_subscription_with_pending_inbox(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_capture_persists_completed_once_subscription_with_pending_inbox(
+    tmp_path: Path,
+) -> None:
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     session = manager.create_session(name="2611260000-evonce")
 
@@ -828,20 +820,8 @@ def test_capture_persists_completed_once_subscription_with_pending_inbox(tmp_pat
             return [completed_pending_once]
 
     agent = _PendingOnceAgent(attached_servers=["jobs"])
-    snapshot = capture_session_snapshot(
-        session=session,
-        active_agent=cast("AgentProtocol", agent),
-        agent_registry={"worker": cast("AgentProtocol", agent)},
-        identity=SessionSaveIdentity(
-            manager=manager,
-            session=session,
-            created=False,
-            acp_session_id=None,
-            session_cwd=tmp_path,
-            session_store_scope="workspace",
-            session_store_cwd=tmp_path,
-        ),
-    )
+    await session.save_history(cast("AgentProtocol", agent))
+    snapshot = session.load_snapshot()
 
     assert snapshot.continuation.agents["worker"].event_subscriptions == [
         SessionEventSubscriptionSnapshot(

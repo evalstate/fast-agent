@@ -6,8 +6,10 @@ import json
 import math
 import os
 import stat
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import TYPE_CHECKING
 
 from fast_agent.mcp.prompt_serialization import _SERIALIZED_MESSAGES_ADAPTER, unique_json_object
@@ -175,8 +177,12 @@ class _Checkpoint:
         # derived names, never an arbitrary path or a fallback from metadata.
         checkpoint = _ptc_store_filename(agent)
         history = "history_" + checkpoint.removeprefix("ptc_store_")
+
+        def key(filename: str) -> str:
+            return filename.casefold() if os.name == "nt" else filename
+
         if (
-            history.endswith("_previous.json")
+            key(history).endswith("_previous.json")
             or selected.history_file != history
             or selected.ptc_store_file not in (None, checkpoint)
         ):
@@ -184,9 +190,9 @@ class _Checkpoint:
             # with a sibling's rotated backup, even if that sibling is now gone.
             raise ValueError("unexpected legacy agent filename")
         if any(
-            _ptc_store_filename(other) == checkpoint
-            or sibling.history_file == history
-            or sibling.ptc_store_file == checkpoint
+            key(_ptc_store_filename(other)) == key(checkpoint)
+            or key(sibling.history_file or "") == key(history)
+            or key(sibling.ptc_store_file or "") == key(checkpoint)
             for other, sibling in self.snapshot.continuation.agents.items()
             if other != agent
         ):
@@ -209,13 +215,53 @@ class _Checkpoint:
         return Baseline(agent, self.version, messages, store, bindings, stripped)
 
 
+def _read_file(fd: int, limit: int) -> tuple[bytes, tuple[int, ...]]:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+        raise ValueError("invalid legacy file type, link count or size")
+    with os.fdopen(fd, "rb", closefd=False) as stream:
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size:
+        raise ValueError("legacy file changed while reading")
+    return data, _stamp(info)
+
+
+def _decode(read: Callable[[str, int], bytes]) -> _Checkpoint:
+    document = _document(read("session.json", _MAX_SNAPSHOT))
+    version = document.get("schema_version")
+    if type(version) is not int or not 4 <= version <= 8:
+        raise ValueError("unsupported legacy snapshot version")
+    return _Checkpoint(load_session_snapshot(document), version, read)
+
+
 @contextmanager
 def _checkpoint(
-    directory: Path, *, expected: os.stat_result | None = None
+    directory: Path,
+    *,
+    expected: os.stat_result | None = None,
+    observed: dict[str, str] | None = None,
 ) -> Generator[_Checkpoint]:
     """Pin a folder and recheck every file read, including any linked archives."""
+
+    def decode(read: Callable[[str, int], bytes]) -> _Checkpoint:
+        if observed is None:
+            return _decode(read)
+
+        def tracked(name: str, limit: int) -> bytes:
+            data = read(name, limit)
+            observed[name] = sha256(data).hexdigest()
+            return data
+
+        return _decode(tracked)
+
+    if sys.platform == "win32":
+        from . import _windows_legacy
+
+        with _windows_legacy.reader(directory, expected) as reader:
+            yield decode(reader)
+        return
     if os.name != "posix":
-        raise NotImplementedError("legacy import requires local POSIX storage")
+        raise NotImplementedError("legacy import requires local journal storage")
     folder = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     seen: dict[str, tuple[int, ...]] = {}
 
@@ -224,14 +270,7 @@ def _checkpoint(
             raise ValueError("invalid or repeated legacy filename")
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
         try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
-                raise ValueError("invalid legacy file type, link count or size")
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                data = stream.read(info.st_size + 1)
-            if len(data) != info.st_size:
-                raise ValueError("legacy file changed while reading")
-            seen[name] = _stamp(info)
+            data, seen[name] = _read_file(fd, limit)
             return data
         finally:
             os.close(fd)
@@ -241,11 +280,7 @@ def _checkpoint(
         if expected is not None and not os.path.samestat(expected, info):
             raise ValueError("legacy session directory changed during lock acquisition")
         folder_stamp = _stamp(info)
-        document = _document(read("session.json", _MAX_SNAPSHOT))
-        version = document.get("schema_version")
-        if type(version) is not int or not 4 <= version <= 8:
-            raise ValueError("unsupported legacy snapshot version")
-        yield _Checkpoint(load_session_snapshot(document), version, read)
+        yield decode(read)
         for name, stamp in seen.items():
             if _stamp(os.stat(name, dir_fd=folder, follow_symlinks=False)) != stamp:
                 raise ValueError("legacy snapshot changed during import")

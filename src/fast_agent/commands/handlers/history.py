@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from fast_agent.commands.shared_command_intents import HistoryReviewAction
     from fast_agent.interfaces import FastAgentLLMProtocol, LlmCapableProtocol
     from fast_agent.session.journal.catalog import Pinned
-    from fast_agent.session.session_manager import Session, SessionManager
+    from fast_agent.session.session_manager import Session
 
     type _HistorySaveSendFunc = Callable[[str, str], Awaitable[str]]
 
@@ -221,14 +221,10 @@ def _journal_draft(pinned: Pinned, turn: str) -> str:
     raise ValueError("Selected turn has no text content to rewind.")
 
 
-def _journal_manager(ctx: CommandContext) -> SessionManager | None:
+def _owned_session(ctx: CommandContext) -> Session | None:
     if not ctx.sessions_enabled:
         return None
     manager = ctx.resolve_session_manager()
-    return manager if manager.format_version == 9 else None
-
-
-def _owned_session(ctx: CommandContext, manager: SessionManager) -> Session | None:
     # An ACP attachment may share a manager with another foreground session.
     if ctx.acp_session_id is not None:
         return manager.get_owned_session(ctx.acp_session_id)
@@ -253,12 +249,11 @@ async def handle_journal_history(
     from fast_agent.session.locking import SessionClosedError
 
     outcome = CommandOutcome()
-    manager = _journal_manager(ctx)
-    if manager is None:
-        outcome.add_message("History branches require a v9 session.", channel="warning")
+    if not ctx.sessions_enabled:
+        outcome.add_message("History branches require session storage.", channel="warning")
         return outcome
-    session = _owned_session(ctx, manager)
-    if session is None or session.journal is None:
+    session = _owned_session(ctx)
+    if session is None:
         outcome.add_message("No active journal session.", channel="error")
         return outcome
     snapshot = session.journal.snapshot
@@ -317,10 +312,7 @@ async def handle_journal_history(
         ):
             outcome.add_message("History selection unchanged.", channel="info")
             return outcome
-        if (
-            _owned_session(ctx, manager) is not session
-            or ctx.agent_provider._agent(agent_name) is not agent
-        ):
+        if _owned_session(ctx) is not session or ctx.agent_provider._agent(agent_name) is not agent:
             raise ValueError("Session or agent changed. Refresh /history and try again.")
         await session.navigate(agent, move)
     except (ValidationError, OSError, Paused, Stopped, SessionClosedError):
@@ -345,7 +337,7 @@ async def handle_show_history(
 ) -> CommandOutcome:
     outcome = CommandOutcome()
     target = _history_target(agent_name, target_agent)
-    if typed_turns and _journal_manager(ctx) is not None:
+    if typed_turns and ctx.sessions_enabled:
         return await handle_journal_history(ctx, agent_name=target, action="overview")
     agent_obj = _history_editable_agent(ctx, target)
     history = agent_obj.message_history
@@ -462,7 +454,7 @@ async def handle_history_rewind(
         return outcome
     assert turn_index is not None
 
-    if _journal_manager(ctx) is not None:
+    if ctx.sessions_enabled:
         return await handle_journal_history(
             ctx, agent_name=agent_name, action="rewind", turn_index=turn_index
         )
@@ -557,11 +549,8 @@ async def _journal_replace(
     fresh: bool = False,
 ) -> bool | None:
     """None means there is no live journal; otherwise the outcome is authoritative."""
-    manager = _journal_manager(ctx)
-    if manager is None:
-        return None
-    session = _owned_session(ctx, manager)
-    if session is None or session.journal is None:
+    session = _owned_session(ctx)
+    if session is None:
         return None
 
     from fast_agent.session.journal.managed import Replacement, navigate
@@ -605,30 +594,28 @@ async def handle_history_fix(
     outcome = CommandOutcome()
     target = _history_target(agent_name, target_agent)
 
-    if manager := _journal_manager(ctx):
+    if session := _owned_session(ctx):
         from fast_agent.session.journal.repair import recover_live
         from fast_agent.session.journal.runtime import fence
 
-        session = _owned_session(ctx, manager)
-        if session is not None and session.journal is not None:
-            saved = session.journal.view.agents.get(target)
-            if saved and (saved.head().in_progress or saved.head().root.registry == "unavailable"):
-                try:
-                    await fence(recover_live(session, ctx.agent_provider._agent(target)))
-                except (OSError, RuntimeError, ValueError) as exc:
-                    outcome.add_message(
-                        f"Could not repair session: {type(exc).__name__}. Check storage and helper key access.",
-                        channel="error",
-                        agent_name=target,
-                    )
-                else:
-                    outcome.requires_refresh = True
-                    outcome.add_message(
-                        "Recovered the last durable turn. No calls were retried; check external effects.",
-                        channel="info",
-                        agent_name=target,
-                    )
-                return outcome
+        saved = session.journal.view.agents.get(target)
+        if saved and (saved.head().in_progress or saved.head().root.registry == "unavailable"):
+            try:
+                await fence(recover_live(session, ctx.agent_provider._agent(target)))
+            except (OSError, RuntimeError, ValueError) as exc:
+                outcome.add_message(
+                    f"Could not repair session: {type(exc).__name__}. Check storage and helper key access.",
+                    channel="error",
+                    agent_name=target,
+                )
+            else:
+                outcome.requires_refresh = True
+                outcome.add_message(
+                    "Recovered the last durable turn. No calls were retried; check external effects.",
+                    channel="info",
+                    agent_name=target,
+                )
+            return outcome
 
     agent_obj = _history_editable_agent(ctx, target)
     history = list(agent_obj.message_history)

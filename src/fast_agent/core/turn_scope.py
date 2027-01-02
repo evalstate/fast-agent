@@ -7,6 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from fast_agent.agents.agent_types import AgentType
 from fast_agent.core.queued_input import queued_input_source
 
 if TYPE_CHECKING:
@@ -27,6 +28,20 @@ class _Owner:
 
 
 _owner: ContextVar[_Owner | None] = ContextVar("turn_owner", default=None)
+
+# These coordinators do not append their delegated turns to their own history.
+# Their child invocations can still be admitted independently.
+_WORKFLOW_COORDINATORS = frozenset(
+    {
+        AgentType.CHAIN,
+        AgentType.EVALUATOR_OPTIMIZER,
+        AgentType.ITERATIVE_PLANNER,
+        AgentType.MAKER,
+        AgentType.ORCHESTRATOR,
+        AgentType.PARALLEL,
+        AgentType.ROUTER,
+    }
+)
 
 
 @contextmanager
@@ -65,6 +80,7 @@ async def invocation(
     params: RequestParams | None,
     *,
     direct: bool = False,
+    structured_schema: bool = False,
 ) -> AsyncGenerator[None]:
     """Use the normal runner, including hooks and queued input, with durable boundaries."""
     from fast_agent.agents.llm_agent import LlmAgent
@@ -72,6 +88,14 @@ async def invocation(
 
     if (
         isinstance(agent, LlmAgent)
+        and (
+            agent.agent_type not in _WORKFLOW_COORDINATORS
+            # The inherited raw-schema path runs the coordinator's own model.
+            or (
+                structured_schema
+                and type(agent).structured_schema_impl is LlmAgent.structured_schema_impl
+            )
+        )
         and agent.session_history_persistence_enabled
         and not is_isolated_turn(agent)
         and not agent.config.tool_only
@@ -96,7 +120,6 @@ async def invocation(
                 config = get_settings()
         if (
             manager is not None
-            and manager.format_version == 9
             and config is not None
             and config.session_history
             and not config._fast_agent_no_home

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 
 import pytest
@@ -17,6 +16,7 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.session import SessionManager
 from tests.support.journal import scripted_agent
+from tests.support.legacy_session import write_legacy_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -24,14 +24,14 @@ if TYPE_CHECKING:
 
     from fast_agent.agents.mcp_agent import McpAgent
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name != "posix", reason="POSIX journal")]
+pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
 def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SessionManager]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent", session_format=9)
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     try:
         yield manager
     finally:
@@ -51,7 +51,6 @@ def _context(manager: SessionManager, agent: McpAgent, acp_id: str | None = None
 async def test_live_fork_keeps_data_but_not_literal_provenance_or_spend(
     manager: SessionManager,
 ) -> None:
-    pytest.importorskip("pydantic_monty")
     literal = "def old(n): return n + 1"
     async with scripted_agent(f'await store("helper", "{literal}")', None, None) as (agent, llm):
         saved = await agent.call_tool(
@@ -64,7 +63,7 @@ async def test_live_fork_keeps_data_but_not_literal_provenance_or_spend(
         agent.set_session_history_persistence_enabled(True)
         await agent.generate("source")
         source = manager.current_session
-        assert source is not None and source.journal is not None
+        assert source is not None
         assert len(source.journal.view.attempts) == 2
         assert agent.usage_accumulator is not None and len(agent.usage_accumulator.turns) == 2
         assert agent.ptc_store is not None and agent.ptc_store.literal_source("helper") == literal
@@ -72,7 +71,7 @@ async def test_live_fork_keeps_data_but_not_literal_provenance_or_spend(
 
         await handle_fork_session(_context(manager, agent), title="copy")
         fork = manager.current_session
-        assert fork is not None and fork is not source and fork.journal is not None
+        assert fork is not None and fork is not source
         assert llm.calls == 2
         assert agent.message_history == before
         assert await agent.ptc_store.functions()["load"]("helper") == literal
@@ -85,7 +84,6 @@ async def test_live_fork_keeps_data_but_not_literal_provenance_or_spend(
 
 
 async def test_fork_install_failure_releases_the_unusable_writer(manager: SessionManager) -> None:
-    pytest.importorskip("pydantic_monty")
     source = manager.create_session()
     async with scripted_agent() as (writer, _):
         assert writer.ptc_store is not None
@@ -102,7 +100,6 @@ async def test_fork_install_failure_releases_the_unusable_writer(manager: Sessio
 async def test_unverified_resume_reports_an_error_without_replacing_the_writer(
     manager: SessionManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("pydantic_monty")
     target = manager.create_session()
     async with scripted_agent() as (writer, _):
         result = await writer.call_tool(
@@ -137,9 +134,41 @@ async def test_standalone_acp_never_activates_a_fork_or_reresolves_a_numeric_id(
         assert manager.current_session is tab
         [copy] = [s for s in manager.list_sessions() if s.session_id != tab.session_id]
         assert not manager.is_session_owned(copy.directory)
+        switch = await handle_resume_session(ctx, agent_name=agent.name, session_id=copy.session_id)
+        assert any("Load Session" in message.plain_text() for message in switch.messages)
+        assert manager.current_session is tab
         # The copy is now first. Ordinal 2 selects the original, whose ID is "1".
         assert manager.resolve_session_name("2") == tab.session_id
         outcome = await handle_resume_session(ctx, agent_name=agent.name, session_id="2")
         assert any("Resumed session:" in str(m.text) for m in outcome.messages)
         assert manager.current_session is tab
         assert not manager.is_session_owned(copy.directory)
+
+
+@pytest.mark.parametrize("acp", [False, True], ids=["terminal", "acp"])
+async def test_slash_resume_legacy_session_only_suggests_migration(
+    manager: SessionManager, acp: bool
+) -> None:
+    legacy_id = "2701011000-abc123"
+    legacy = write_legacy_session(manager.base_dir.parent, manager.workspace_dir, legacy_id)
+    before = {path.name: path.read_bytes() for path in legacy.iterdir()}
+    active = manager.create_session()
+    async with scripted_agent(enabled=False) as (agent, _):
+        agent.load_message_history([Prompt.user("original")])
+        await active.save_history(agent)
+        outcome = await handle_resume_session(
+            _context(manager, agent, active.session_id if acp else None),
+            agent_name=agent.name,
+            session_id=legacy_id,
+        )
+        assert any(
+            message.channel == "error" and legacy_id in message.plain_text()
+            for message in outcome.messages
+        )
+        hint = "\n".join(message.plain_text() for message in outcome.messages)
+        assert "fast-agent session migrate" in hint
+        assert "fast-agent --resume <id>" in hint
+        assert manager.current_session is active
+        assert {session.session_id for session in manager.list_sessions()} == {active.session_id}
+        assert [message.first_text() for message in agent.message_history] == ["original"]
+    assert {path.name: path.read_bytes() for path in legacy.iterdir()} == before

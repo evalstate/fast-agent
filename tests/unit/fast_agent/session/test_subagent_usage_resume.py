@@ -85,7 +85,7 @@ async def test_resume_restores_only_direct_subagents_once_without_changing_conte
             assert [t.cost_usd for t in total.turns] == [0.2, 0.12]
             assert [t.cost_usd for t in lead.subagent_usage_accumulator.turns] == [0.12]
             assert total.current_context_tokens == 110
-            # Mutating a restored attempt must not corrupt the next cached replay.
+            # Mutating a restored attempt must not corrupt the next replay.
             lead.subagent_usage_accumulator.turns[0].cost_usd = 1.0
     finally:
         await lead.shutdown()

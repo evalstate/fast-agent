@@ -262,6 +262,7 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
     tmp_path: Path,
 ) -> None:
     primary_instance = _build_instance("primary")
+    primary_instance.app.no_home_mode = True
     first_session_instance = _build_instance("session-initial")
     refreshed_session_instance = _build_instance("session-refreshed")
     server = _build_session_server(
@@ -278,8 +279,8 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
         if instance is refreshed_session_instance:
             # Refresh may suspend while attaching MCP servers. Agents visible to
             # a turn must remain the original instance until binding is done.
-            assert server._session_state["session-1"].instance is first_session_instance
-            assert server.sessions["session-1"] is first_session_instance
+            assert server._session_state[address].instance is first_session_instance
+            assert server.sessions[address] is first_session_instance
         attach_calls.append((instance, sorted(session_state.session_mcp_servers)))
 
     monkeypatch.setattr(
@@ -288,8 +289,8 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
         fake_apply_session_mcp_overlay,
     )
 
-    initialization = await server._initialize_session_state(
-        "session-1",
+    await server.initialize(protocol_version=1)
+    response = await server.new_session(
         cwd=str(tmp_path),
         mcp_servers=[
             McpServerStdio(
@@ -300,7 +301,8 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
             )
         ],
     )
-    session_state = initialization.session_state
+    address = response.session_id
+    session_state = server._session_state[address]
 
     assert session_state.instance is first_session_instance
 
@@ -309,10 +311,10 @@ async def test_replace_instance_for_session_reapplies_session_mcp_overlay(
         dispose_error_name="test_dispose_error",
     )
 
-    assert replaced is server._session_state["session-1"]
+    assert replaced is server._session_state[address]
     assert replaced.instance is refreshed_session_instance
     assert session_state.instance is first_session_instance
-    assert server.sessions["session-1"] is refreshed_session_instance
+    assert server.sessions[address] is refreshed_session_instance
     assert attach_calls == [
         (first_session_instance, ["session-tools"]),
         (refreshed_session_instance, ["session-tools"]),

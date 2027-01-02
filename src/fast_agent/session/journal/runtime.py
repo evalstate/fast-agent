@@ -116,7 +116,7 @@ def _check_local(agent: McpAgent) -> None:
         or config.save_trajectory
         or config.trim_tool_history
     ):
-        raise ValueError("expected a dedicated local agent with v8 session history disabled")
+        raise ValueError("expected a dedicated local agent with managed session history disabled")
     agg = agent.aggregator
     sources = agent.background_wake.sources
     if (

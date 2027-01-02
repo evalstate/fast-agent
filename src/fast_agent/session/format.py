@@ -1,34 +1,33 @@
-"""One store selection for a manager's entire lifetime. Never probe another format."""
+"""The session runtime has one authoritative store. Older files are import inputs."""
 
 from __future__ import annotations
 
 import os
+import warnings
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-type SessionVersion = Literal[8, 9]
+type SessionVersion = Literal[9]
 
 
-def session_version(value: SessionVersion | None = None) -> SessionVersion:
-    """v9 requires private local POSIX directories and OS advisory locks."""
-    if value is None:
-        raw = os.environ.get("FAST_AGENT_SESSION_FORMAT", "").strip()
-        if not raw:
-            return 9 if os.name == "posix" else 8
-        if raw not in ("8", "9"):
-            raise ValueError("FAST_AGENT_SESSION_FORMAT must be 8 or 9")
-        value = 8 if raw == "8" else 9
-    if value not in (8, 9):
-        raise ValueError("expected session format 8 or 9")
-    if value == 9 and os.name != "posix":
-        raise NotImplementedError("session journal requires local POSIX storage")
-    return value
+def session_version() -> SessionVersion:
+    """Warn users with old launch scripts without starting a legacy writer."""
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("Session journals require local POSIX or Windows storage.")
+    if os.environ.get("FAST_AGENT_SESSION_FORMAT", "").strip() not in ("", "9"):
+        warnings.warn(
+            "FAST_AGENT_SESSION_FORMAT no longer selects a store. Sessions now use v9. "
+            "Remove the setting and use --resume or fast-agent session migrate to copy older sessions.",
+            FutureWarning,
+            stacklevel=2,
+        )
+    return 9
 
 
-def session_root(home: Path, version: SessionVersion) -> Path:
-    return home / ("sessions-v9" if version == 9 else "sessions")
+def session_root(home: Path) -> Path:
+    return home / "sessions-v9"
 
 
 def is_journal(path: Path) -> bool:

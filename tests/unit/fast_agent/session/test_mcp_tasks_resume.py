@@ -170,7 +170,6 @@ async def test_capture_fork_clear_and_hydrate_mcp_tasks() -> None:
     forked = clone_session_snapshot_for_fork(
         snap,
         new_session_id="sess-fork",
-        copied_history_files={},
         cloned_at=now,
     )
     assert forked.continuation.agents["main"].mcp_tasks == []
@@ -346,7 +345,6 @@ async def test_mcp_tasks_resume_preserves_pending_terminal_wake_and_handle_high_
     forked = clone_session_snapshot_for_fork(
         snap,
         new_session_id="sess-fork",
-        copied_history_files={},
         cloned_at=now,
     )
     assert forked.continuation.agents["main"].mcp_tasks == []

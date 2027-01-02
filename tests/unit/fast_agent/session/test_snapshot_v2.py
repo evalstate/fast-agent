@@ -52,7 +52,6 @@ from fast_agent.session.snapshot import (
     StoredSession,
     capture_git_snapshot_for_cwd,
     capture_save_stage1,
-    capture_session_snapshot,
     clone_session_snapshot_for_fork,
     is_credential_free_http_mcp_url,
     load_session_snapshot,
@@ -382,7 +381,7 @@ def test_naive_local_iso_timestamps_normalize_to_utc_under_explicit_tz(
         time.tzset()
 
 
-def test_snapshot_round_trips_and_migrates_v4_to_current() -> None:
+def test_current_snapshot_round_trips() -> None:
     snapshot = SessionSnapshot(
         session_id="2604141705-AbCd12",
         created_at=datetime(2026, 4, 14, 17, 5, 0, tzinfo=timezone.utc),
@@ -399,7 +398,7 @@ def test_snapshot_round_trips_and_migrates_v4_to_current() -> None:
             lineage=SessionLineageSnapshot(forked_from="parent-1", acp_session_id="acp-1"),
             agents={
                 "dev": SessionAgentSnapshot(
-                    history_file="history_dev.json",
+                    journal=True,
                     resolved_prompt="You are dev.",
                     model="gpt-5",
                     provider="openai",
@@ -435,20 +434,29 @@ def test_snapshot_round_trips_and_migrates_v4_to_current() -> None:
     )
 
     dumped = snapshot.model_dump(mode="json")
-    assert dumped["schema_version"] == SESSION_SNAPSHOT_SCHEMA_VERSION
+    assert dumped["schema_version"] == SESSION_SNAPSHOT_SCHEMA_VERSION == 9
     assert load_session_snapshot(dumped) == snapshot
     # MCP task timestamps remain strings
     assert isinstance(snapshot.continuation.agents["dev"].mcp_tasks[0].created_at, str)
     assert isinstance(snapshot.continuation.agents["dev"].mcp_tasks[0].last_updated_at, str)
 
-    # v4 upgrades cleanly to current schema version
-    v4_payload = {**dumped, "schema_version": 4}
-    upgraded = load_session_snapshot(v4_payload)
-    assert upgraded.schema_version == SESSION_SNAPSHOT_SCHEMA_VERSION
-    assert upgraded == snapshot
+
+@pytest.mark.parametrize("version", [4, 8])
+def test_decode_historical_snapshot(version: int) -> None:
+    payload = {
+        "schema_version": version,
+        "session_id": "legacy",
+        "created_at": "2026-04-14T17:05:00Z",
+        "last_activity": "2026-04-14T17:05:00Z",
+        "continuation": {"agents": {"dev": {"history_file": "history_dev.json"}}},
+    }
+    decoded = load_session_snapshot(payload)
+    assert decoded.schema_version == 8
+    assert decoded.continuation.agents["dev"].history_file == "history_dev.json"
+    assert payload["schema_version"] == version
 
 
-@pytest.mark.parametrize("raw_version", [1, 2, 3, 99, None, "8", True])
+@pytest.mark.parametrize("raw_version", [1, 2, 3, 99, None, "8", True, 9.0])
 def test_unsupported_schema_versions_raise_value_error(raw_version: object) -> None:
     payload: dict[str, object] = {
         "session_id": "bad",
@@ -459,6 +467,35 @@ def test_unsupported_schema_versions_raise_value_error(raw_version: object) -> N
         payload["schema_version"] = raw_version
     with pytest.raises(ValueError, match="Unsupported session snapshot schema version"):
         load_session_snapshot(payload)
+
+
+def test_journal_profile_requires_explicit_schema_version(tmp_path: Path) -> None:
+    from fast_agent.session import SessionManager
+    from fast_agent.session.journal.local import CorruptJournal
+    from fast_agent.session.journal.records import Batch, Profiled, Ref
+
+    manager = SessionManager(
+        cwd=tmp_path,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
+    )
+    try:
+        session = manager.create_session()
+        journal = session.journal
+        payload = session.load_snapshot().model_dump(mode="json", exclude={"schema_version"})
+        raw = json.dumps(payload).encode()
+        journal.commit_sync(
+            Batch(
+                instance=journal.view.instance,
+                operation="unversioned-profile",
+                events=(Profiled(profile=Ref.of(raw)),),
+            ),
+            (raw,),
+        )
+        with pytest.raises(CorruptJournal, match="foreign journal profile"):
+            session.load_snapshot()
+    finally:
+        manager.close()
 
 
 # ---------------------------------------------------------------------------
@@ -646,7 +683,7 @@ def test_clone_session_snapshot_for_fork_isolates_watermark_execution_and_tasks(
             lineage=SessionLineageSnapshot(acp_session_id="acp-parent"),
             agents={
                 "dev": SessionAgentSnapshot(
-                    history_file="history_dev.json",
+                    journal=True,
                     mcp_tasks=[
                         SessionMcpTaskSnapshot(
                             handle="m1",
@@ -658,7 +695,7 @@ def test_clone_session_snapshot_for_fork_isolates_watermark_execution_and_tasks(
                         )
                     ],
                 ),
-                "reviewer": SessionAgentSnapshot(history_file="history_reviewer.json"),
+                "reviewer": SessionAgentSnapshot(journal=True),
             },
         ),
         analysis=SessionAnalysisSnapshot(receipt_watermark={"hc-child-1": 4}),
@@ -681,7 +718,6 @@ def test_clone_session_snapshot_for_fork_isolates_watermark_execution_and_tasks(
     forked = clone_session_snapshot_for_fork(
         source,
         new_session_id="fork-1",
-        copied_history_files={"history_dev.json": "history_dev_copy.json"},
         cloned_at=cloned_at,
         title="Forked Title",
     )
@@ -697,7 +733,7 @@ def test_clone_session_snapshot_for_fork_isolates_watermark_execution_and_tasks(
     assert forked.analysis.receipt_watermark == {}
     assert forked.execution == SessionExecutionSnapshot()
     assert forked.continuation.agents["dev"].mcp_tasks == []
-    assert forked.continuation.agents["dev"].history_file == "history_dev_copy.json"
+    assert forked.continuation.agents["dev"].journal
     assert forked.continuation.agents["reviewer"].history_file is None
 
     # Source snapshot remains completely untouched
@@ -885,13 +921,12 @@ def test_merge_save_stage3_preserves_siblings_external_patches_and_empty_waterma
             lineage=SessionLineageSnapshot(forked_from="parent-0"),
             agents={
                 "dev": SessionAgentSnapshot(
-                    history_file="history_dev_old.json",
+                    journal=True,
                     resolved_prompt="Old dev prompt",
                     mcp_task_next_handle=5,
                 ),
                 "reviewer": SessionAgentSnapshot(
-                    history_file="history_reviewer.json",
-                    ptc_store_file="ptc_store_reviewer.json",
+                    journal=True,
                     resolved_prompt="Authoritative reviewer prompt",
                     mcp_tasks=[existing_task],
                 ),
@@ -923,14 +958,10 @@ def test_merge_save_stage3_preserves_siblings_external_patches_and_empty_waterma
         sibling_agent_snapshots={
             "reviewer": SessionAgentSnapshot(
                 resolved_prompt="Stale in-memory reviewer prompt",
-                history_file="WRONG.json",
-                ptc_store_file="WRONG_PTC.json",
                 mcp_tasks=[],
             ),
             "unseen": SessionAgentSnapshot(
                 resolved_prompt="Unseen agent prompt",
-                history_file="should_be_cleared.json",
-                ptc_store_file="should_be_cleared.json",
                 model="gpt-4.1",
             ),
         },
@@ -952,8 +983,6 @@ def test_merge_save_stage3_preserves_siblings_external_patches_and_empty_waterma
         stage1=stage1,
         staged_git=current_git,
         committed_at=t1,
-        history_filename="history_dev.json",
-        ptc_store_file="ptc_store_dev.json",
         first_user_preview="first preview",
         last_user_prompt="stale handle prompt",
         prev_handle_last_user_prompt="old handle prompt",
@@ -983,21 +1012,17 @@ def test_merge_save_stage3_preserves_siblings_external_patches_and_empty_waterma
 
     # Saved agent updated; mcp_task_next_handle monotonic
     assert merged.continuation.active_agent == "dev"
-    assert merged.continuation.agents["dev"].history_file == "history_dev.json"
-    assert merged.continuation.agents["dev"].ptc_store_file == "ptc_store_dev.json"
     assert merged.continuation.agents["dev"].resolved_prompt == "New dev prompt"
     assert merged.continuation.agents["dev"].mcp_task_next_handle == 5
 
     # Existing sibling preserved completely (INV-4 / P0-2)
-    assert merged.continuation.agents["reviewer"].history_file == "history_reviewer.json"
-    assert merged.continuation.agents["reviewer"].ptc_store_file == "ptc_store_reviewer.json"
+    assert merged.continuation.agents["reviewer"].journal
     assert merged.continuation.agents["reviewer"].resolved_prompt == "Authoritative reviewer prompt"
     assert merged.continuation.agents["reviewer"].mcp_tasks == [existing_task]
 
-    # Unseen sibling initialized with history_file=None, ptc_store_file=None
+    # Unseen sibling configured without a journal history
+    assert not merged.continuation.agents["unseen"].journal
     assert merged.continuation.agents["unseen"].resolved_prompt == "Unseen agent prompt"
-    assert merged.continuation.agents["unseen"].history_file is None
-    assert merged.continuation.agents["unseen"].ptc_store_file is None
 
     # Explicit {} watermark clears persisted watermark; diagnostics/timing preserved
     assert merged.analysis.receipt_watermark == {}
@@ -1025,8 +1050,6 @@ def test_merge_save_stage3_preserves_siblings_external_patches_and_empty_waterma
         stage1=stage1_preserve,
         staged_git=None,
         committed_at=t1,
-        history_filename=None,
-        ptc_store_file=None,
         first_user_preview=None,
         last_user_prompt="new prompt",
         prev_handle_last_user_prompt="externally patched prompt",
@@ -1037,7 +1060,6 @@ def test_merge_save_stage3_preserves_siblings_external_patches_and_empty_waterma
         merged_ckpt.continuation.agents["reviewer"].resolved_prompt
         == "Authoritative reviewer prompt"
     )
-    assert merged_ckpt.continuation.agents["dev"].history_file == "history_dev_old.json"
     assert merged_ckpt.metadata.last_user_prompt == "new prompt"
     assert merged_ckpt.execution.status == "running"
     assert merged_ckpt.execution.completed_at is None
@@ -1420,65 +1442,51 @@ def test_capture_mcp_event_subscriptions_and_tasks(tmp_path: Path) -> None:
     assert task.terminal_result is not None
 
 
-def test_capture_session_snapshot_end_to_end_with_git_and_checkpoint_reuse(
+@pytest.mark.asyncio
+async def test_save_history_captures_git_and_reuses_it_at_checkpoints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from fast_agent.session import SessionManager
+
     repo = tmp_path / "repo"
     commit = _init_git_repo(repo)
     monkeypatch.setattr(get_settings(), "git_aware", True)
-
-    session_dir = tmp_path / "sessions" / "s-e2e"
-    session_dir.mkdir(parents=True)
-    initial = seed_session_snapshot(session_id="s-e2e", metadata={"title": "E2E"})
-    (session_dir / "session.json").write_text(
-        json.dumps(initial.model_dump(mode="json")),
-        encoding="utf-8",
+    manager = SessionManager(
+        cwd=repo,
+        home_override=tmp_path / ".fast-agent",
+        respect_env_override=False,
     )
+    try:
+        session = manager.create_session()
+        agent = cast(
+            "AgentProtocol",
+            _Agent(
+                name="dev",
+                instruction="Hello",
+                config=AgentConfig(name="dev", model="passthrough"),
+            ),
+        )
+        await session.save_history(agent)
+        first = session.load_snapshot()
+        assert first.continuation.git is not None
+        assert first.continuation.git.started is not None
+        assert first.continuation.git.started.commit == commit
+        assert first.continuation.git.current is not None
+        assert first.continuation.git.current.commit == commit
 
-    session = _FakeSessionHandle(session_id="s-e2e", directory=session_dir, snapshot=initial)
-    agent = _Agent(
-        name="dev",
-        instruction="Hello",
-        config=AgentConfig(name="dev", model="passthrough"),
-    )
-    identity = _make_identity(session=session, session_cwd=repo)
+        def _fail_git(cwd: Path) -> GitMetadata | None:
+            raise AssertionError("checkpoint capture must not invoke git")
 
-    first = capture_session_snapshot(
-        session=session,
-        active_agent=cast("AgentProtocol", agent),
-        agent_registry={"dev": cast("AgentProtocol", agent)},
-        identity=identity,
-        refresh_git=True,
-    )
-    assert first.continuation.git is not None
-    assert first.continuation.git.started is not None
-    assert first.continuation.git.started.commit == commit
-    assert first.continuation.git.current is not None
-    assert first.continuation.git.current.commit == commit
-
-    # Persist first snapshot, then verify refresh_git=False reuses git with zero git calls
-    (session_dir / "session.json").write_text(
-        json.dumps(first.model_dump(mode="json")),
-        encoding="utf-8",
-    )
-
-    def _fail_git(cwd: Path) -> GitMetadata | None:
-        raise AssertionError("checkpoint capture must not invoke git")
-
-    monkeypatch.setattr(git_metadata_module, "capture_git_metadata", _fail_git)
-
-    ckpt = capture_session_snapshot(
-        session=session,
-        active_agent=cast("AgentProtocol", agent),
-        agent_registry={"dev": cast("AgentProtocol", agent)},
-        identity=identity,
-        refresh_git=False,
-    )
-    assert ckpt.continuation.git == first.continuation.git
+        monkeypatch.setattr(git_metadata_module, "capture_git_metadata", _fail_git)
+        await session.save_history(agent, checkpoint=True)
+        assert session.load_snapshot().continuation.git == first.continuation.git
+    finally:
+        manager.close()
 
 
-def test_capture_session_snapshot_records_catalog_cost(
+@pytest.mark.asyncio
+async def test_save_history_records_catalog_cost(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1507,12 +1515,8 @@ def test_capture_session_snapshot_records_catalog_cost(
         )
         agent.usage_accumulator = usage
 
-        snapshot = capture_session_snapshot(
-            session=session,
-            active_agent=cast("AgentProtocol", agent),
-            agent_registry=None,
-            identity=_make_identity(session=session, session_cwd=tmp_path),
-        )
+        await session.save_history(cast("AgentProtocol", agent))
+        snapshot = session.load_snapshot()
 
         context = snapshot.analysis.context_state["foo"]
         assert (context.context_tokens, context.context_window) == (42_000, 200_000)
@@ -1532,7 +1536,6 @@ async def test_save_history_persists_explicit_resolved_prompts_and_tracks_active
     from fast_agent.types import PromptMessageExtended
 
     manager = SessionManager(
-        session_format=8,
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
@@ -1583,14 +1586,13 @@ async def test_save_history_persists_explicit_resolved_prompts_and_tracks_active
             agent_registry=registry,
         )
 
-        payload = json.loads((session.directory / "session.json").read_text(encoding="utf-8"))
-        assert payload["schema_version"] == SESSION_SNAPSHOT_SCHEMA_VERSION
-        assert payload["continuation"]["active_agent"] == "bar"
-        agents_payload = payload["continuation"]["agents"]
-        assert set(agents_payload) == {"foo", "bar"}
-        assert agents_payload["foo"]["history_file"] == "history_foo.json"
-        assert agents_payload["bar"]["history_file"] == "history_bar.json"
-        assert agents_payload["bar"]["resolved_prompt"] == "Resolved bar prompt"
+        saved = session.load_snapshot()
+        assert saved.schema_version == SESSION_SNAPSHOT_SCHEMA_VERSION == 9
+        assert saved.continuation.active_agent == "bar"
+        agents = saved.continuation.agents
+        assert set(agents) == {"foo", "bar"}
+        assert all(agent.journal and agent.history_file is None for agent in agents.values())
+        assert agents["bar"].resolved_prompt == "Resolved bar prompt"
 
         # Explicit resolved_prompts override wins on save
         await session.save_history(

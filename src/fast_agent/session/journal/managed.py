@@ -71,7 +71,6 @@ class Save:
         baseline: bool = False,
     ) -> Save:
         journal = session.journal
-        assert journal is not None
         if session._journal_moving:
             raise Conflict("cannot save a conversation during checkout")
         name = stage.saved_agent_name
@@ -114,7 +113,7 @@ class Save:
         if current == candidate:
             return True
         journal = session.journal
-        assert journal is not None and self.sandbox is not None
+        assert self.sandbox is not None
         if (
             current.model_copy(update={"messages": (), "registry": None, "archives": ()})
             != self.sandbox.root
@@ -159,7 +158,6 @@ class Save:
         checkpoint: bool,
     ) -> str | None:
         journal = session.journal
-        assert journal is not None
         name = self.stage.saved_agent_name
         revision = uuid4().hex
         root = None
@@ -219,8 +217,6 @@ class Save:
                 stage1=self.stage,
                 staged_git=git,
                 committed_at=datetime.now(UTC),
-                history_filename=None,
-                ptc_store_file=None,
                 first_user_preview=first_preview,
                 last_user_prompt=last_prompt,
                 prev_handle_last_user_prompt=session._last_save_prompt,
@@ -340,7 +336,7 @@ async def navigate(
     from fast_agent.trace import runtime as trace
 
     journal = session.journal
-    if journal is None or agent.name != move.cursor.agent:
+    if agent.name != move.cursor.agent:
         raise Conflict("wrong session or agent for navigation")
     async with checkout(session, agent) as target_agent:
         before = journal.snapshot

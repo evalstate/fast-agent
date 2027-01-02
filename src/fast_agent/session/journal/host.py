@@ -1,4 +1,4 @@
-"""One explicit v9 store and trusted workspace. Never consult the v8 manager."""
+"""One explicit v9 store and trusted workspace."""
 
 from __future__ import annotations
 

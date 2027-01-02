@@ -176,10 +176,8 @@ def _session_runtime(session: Session | None, capture: Capture | None) -> list[_
             "With --atif2, also pass --atif2-with-session.",
         )
     else:
-        history_state = "Journal v9" if session.journal is not None else "Legacy v8"
-        label = display_session_name(
-            session.session_id, session_format=session.snapshot.schema_version
-        )
+        history_state = "Journal v9"
+        label = display_session_name(session.session_id)
         history_lines = (
             "Conversation history is saved for this session.",
             f"Session: {sanitize_display_text(label, preserve_newlines=False)}",

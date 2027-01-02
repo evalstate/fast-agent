@@ -178,7 +178,7 @@ fast-agent session fork "$SESSION_ID" --title "Branch title"
 
 Resuming an active session fails with owner details rather than opening a
 second writer. Wait for the owner to exit or fork its latest committed
-checkpoint. Do not delete files under `sessions/.locks/`; lock-file presence
+checkpoint. Do not delete files under `sessions-v9/.locks/`; lock-file presence
 alone does not mean a session is active.
 
 ## fast-agent check Command

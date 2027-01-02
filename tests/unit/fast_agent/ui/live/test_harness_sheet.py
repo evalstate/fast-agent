@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import os
 from contextvars import Context as TaskContext
 from functools import partial
 from types import SimpleNamespace
@@ -777,19 +776,8 @@ async def test_paste_inline_catalog_into_add_form_only_populates_a_draft() -> No
         await agent.shutdown()
 
 
-@pytest.mark.parametrize(
-    ("version", "state"),
-    [
-        (8, "Legacy v8"),
-        pytest.param(
-            9, "Journal v9", marks=pytest.mark.skipif(os.name != "posix", reason="v9 needs POSIX")
-        ),
-    ],
-)
-def test_history_status_tracks_attached_session(
-    version: Literal[8, 9], state: str, tmp_path: Path
-) -> None:
-    manager = SessionManager(cwd=tmp_path, home_override=tmp_path, session_format=version)
+def test_history_status_tracks_attached_session(tmp_path: Path) -> None:
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path)
     controller = _controller(ToolAgent(AgentConfig("dev")))
     # Same fallback used when Live comes through a harness session.
     controller.harness_session = SimpleNamespace(session_manager=manager, id="in-memory")
@@ -808,14 +796,10 @@ def test_history_status_tracks_attached_session(
         return _detail(sheet)
 
     assert "--atif2-with-session" in history_status("Not saved")
-    session_id, label = (
-        ("fb12ac5f000000000000000000000000", "jfb12ac")
-        if version == 9
-        else ("2701011010-a0BcF4", "a0BcF4")
-    )
+    session_id, label = "fb12ac5f000000000000000000000000", "jfb12ac"
     session = manager.create_session_with_id(session_id)
     try:
-        details = history_status(state)
+        details = history_status("Journal v9")
         assert f"Session: {label}" in details
         assert "Storage:" in details
     finally:

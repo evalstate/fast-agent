@@ -18,8 +18,9 @@ from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
 from fast_agent.ptc import PTC_TOOL_NAME
 from fast_agent.session import SessionHydrationPolicy, SessionHydrator
+from fast_agent.session.journal.local import CorruptJournal
+from fast_agent.session.journal.records import Batch, Ref, Revised
 from fast_agent.session.session_manager import SessionManager
-from fast_agent.session.snapshot import StoredSession
 from fast_agent.tools.function_tool_loader import build_default_function_tool
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.session.session_manager import Session
+    from fast_agent.session.snapshot import StoredSession
 
 pytest.importorskip("pydantic_monty")
 pytestmark = pytest.mark.asyncio
@@ -55,12 +57,11 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return project
 
 
-def _manager(root: Path, *, legacy: bool = False) -> SessionManager:
+def _manager(root: Path) -> SessionManager:
     return SessionManager(
         cwd=root,
         home_override=root / ".fast-agent",
         respect_env_override=False,
-        session_format=8 if legacy else None,
     )
 
 
@@ -153,8 +154,7 @@ async def test_helper_only_edit_forget_and_fork_are_independent(workspace: Path)
         assert "Result:\n12" in await _run(resumed, "twice(4)")
         await _run(resumed, 'await forget_helper("twice")')
         await parent.save_history(resumed)
-        assert parent.load_snapshot().continuation.agents["coder"].ptc_store_file is None
-        assert not (parent.directory / "ptc_store_coder.json").exists()
+        assert parent.journal.view.agents["coder"].head().root.registry is None
         assert await _hydrate(fork, resumed) == []
         assert "Result:\n8" in await _run(resumed, "twice(4)")
         assert await _hydrate(parent, resumed) == []
@@ -233,26 +233,32 @@ async def test_switch_to_session_without_this_agent_drops_registry(workspace: Pa
     manager.close()
 
 
-async def test_unavailable_local_key_does_not_break_data_or_poison_save_cache(
+async def test_unavailable_local_key_rejects_save_without_poisoning_retry(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    manager = _manager(workspace, legacy=True)
+    manager = _manager(workspace)
     session = manager.create_session()
     blocked = workspace.parent / "not-a-directory"
     blocked.write_text("test")
     async with _agent() as first:
-        await _run(first, _TWICE + '\nawait store("rows", 5)')
+        await _run(first, 'await store("rows", 5)')
+        assert await session.save_history(first)
+        previous = session.journal.snapshot.manifest
+        await _run(first, _TWICE + '\nawait store("rows", 6)')
         with monkeypatch.context() as invalid:
             invalid.setenv("XDG_STATE_HOME", str(blocked))
-            await session.save_history(first)
+            with pytest.raises(ValueError, match="cannot authenticate session helpers"):
+                await session.save_history(first)
+        assert session.journal.snapshot.manifest == previous
         async with _agent() as resumed:
-            await _hydrate(session, resumed)
+            assert await _hydrate(session, resumed) == []
             await _run(resumed, "twice(2)", error=True)
             assert "Result:\n5" in await _run(resumed, 'await load("rows")')
-        await session.save_history(first)
+        assert await session.save_history(first)
     async with _agent() as retry:
         assert await _hydrate(session, retry) == []
         assert "Result:\n4" in await _run(retry, "twice(2)")
+        assert "Result:\n6" in await _run(retry, 'await load("rows")')
     manager.close()
 
 
@@ -272,10 +278,7 @@ async def test_failed_edit_never_promotes_a_new_revision_on_resume(workspace: Pa
     manager.close()
 
 
-@pytest.mark.parametrize("mode", ["forgotten", "off", "unverified"])
-async def test_resumed_tool_cannot_inherit_an_inactive_helper_name(
-    workspace: Path, mode: str
-) -> None:
+async def test_resumed_tool_cannot_inherit_a_forgotten_helper_name(workspace: Path) -> None:
     seen = []
 
     def run(command: str) -> str:
@@ -283,30 +286,23 @@ async def test_resumed_tool_cannot_inherit_an_inactive_helper_name(
         seen.append(command)
         return "tool"
 
-    manager = _manager(workspace, legacy=mode != "forgotten")
+    manager = _manager(workspace)
     session = manager.create_session()
     async with _agent() as first:
         await _run(first, '@persist\nasync def run(command: str): return "helper"')
         await session.save_history(first)
-        if mode == "forgotten":
-            await _run(first, 'await forget_helper("run")')
-            await session.save_history(first)
-            assert not (session.directory / "ptc_store_coder.json").exists()
-        elif mode == "unverified":
-            path = session.directory / "ptc_store_coder.json"
-            path.write_text(path.read_text().replace("return ", "return 2 + "))
+        await _run(first, 'await forget_helper("run")')
+        await session.save_history(first)
+        assert session.journal.view.agents["coder"].head().root.registry is None
 
-    async with _agent(enabled=mode != "off") as resumed:
+    async with _agent() as resumed:
         resumed.add_tool(build_default_function_tool(run))
         await resumed.list_tools()
-        warnings = await _hydrate(session, resumed)
-        assert warnings == (["ptc-helpers-restore-skipped"] if mode == "unverified" else [])
-        result = await resumed.call_tool(PTC_TOOL_NAME, {"code": 'await run(command="old")'})
+        assert await _hydrate(session, resumed) == []
+        await _run(resumed, 'await run(command="old")', error=True)
         assert seen == []
-        assert result.is_error
-        if mode == "forgotten":
-            await _run(resumed, '@persist\nasync def run(command: str): return "redefined"')
-            assert "redefined" in await _run(resumed, 'await run(command="again")')
+        await _run(resumed, '@persist\nasync def run(command: str): return "redefined"')
+        assert "redefined" in await _run(resumed, 'await run(command="again")')
 
         # The reservation is session-local, not a global ban on the tool name.
         assert await _hydrate(manager.create_session(), resumed) == []
@@ -371,51 +367,93 @@ async def test_checked_tool_bindings_on_resume_and_current_permissions(
     manager.close()
 
 
+def _registry(session: Session) -> tuple[Ref, bytes]:
+    registry = session.journal.view.agents["coder"].head().root.registry
+    assert isinstance(registry, Ref)
+    return registry, session.journal.snapshot.read(registry)
+
+
+async def _publish_replaced_registry(session: Session, contents: bytes) -> None:
+    journal = session.journal
+    head = journal.view.agents["coder"].head()
+    root = head.root.model_copy(update={"registry": Ref.of(contents)})
+    await journal.commit(
+        Batch(
+            instance=journal.view.instance,
+            events=(
+                Revised(
+                    cursor=journal.view.cursor("coder"),
+                    revision="replaced-registry",
+                    cause="edit",
+                    turn=head.turn,
+                    root=root,
+                ),
+            ),
+        ),
+        (contents,),
+    )
+
+
 @pytest.mark.parametrize(
-    "mode", ["empty", "malformed", "symlink", "traversal", "no-key", "tampered-fork"]
+    ("mode", "error", "message"),
+    [
+        ("malformed", ValueError, "Expecting value"),
+        ("symlink", CorruptJournal, "cannot verify"),
+        ("no-key", ValueError, "unverified session helpers"),
+        ("modified", ValueError, "unverified session helpers"),
+        ("copied", ValueError, "unverified session helpers"),
+        ("read-only", ValueError, "owned session"),
+    ],
 )
-async def test_runtime_only_switch_never_leaks_a_previous_registry(
-    workspace: Path, mode: str, monkeypatch: pytest.MonkeyPatch
+async def test_rejected_registry_does_not_displace_live_helper_or_data(
+    workspace: Path,
+    mode: str,
+    error: type[ValueError],
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manager = _manager(workspace, legacy=mode != "empty")
+    manager = _manager(workspace)
     session = manager.create_session()
     async with _agent() as first:
-        if mode != "empty":
-            await _run(first, _TWICE + '\nawait store("number", 13)')
-        await session.save_history(first)
+        await _run(first, _TWICE + '\nawait store("number", 13)')
+        assert await session.save_history(first)
 
-    path = session.directory / "ptc_store_coder.json"
+    registry, contents = _registry(session)
+    target: Session | StoredSession = session
     if mode == "malformed":
-        path.write_text("not json")
+        await _publish_replaced_registry(session, b"not json")
     elif mode == "symlink":
+        path = session.directory / "objects" / registry.digest
         outside = workspace / "copy"
         path.rename(outside)
         path.symlink_to(outside)
-    elif mode == "traversal":
-        metadata = session.directory / "session.json"
-        payload = json.loads(metadata.read_text())
-        payload["continuation"]["agents"]["coder"]["ptc_store_file"] = "../elsewhere.json"
-        metadata.write_text(json.dumps(payload))
     elif mode == "no-key":
         monkeypatch.setenv("XDG_STATE_HOME", str(workspace.parent / "empty-state"))
-    elif mode == "tampered-fork":
-        path.write_text(path.read_text().replace("* 2", "* 9"))
+    elif mode == "modified":
+        edited = contents.replace(b"return n * 2", b"return n * 8")
+        assert edited != contents
+        await _publish_replaced_registry(session, edited)
+        # A fork must never endorse a registry that the parent cannot authenticate.
+        before = set(manager.base_dir.iterdir())
+        with pytest.raises(error, match=message):
+            manager.fork_session(session, activate=False)
+        assert set(manager.base_dir.iterdir()) == before
+    elif mode == "copied":
         fork = manager.fork_session(session, activate=False)
         assert fork is not None
-        session = fork
+        await _publish_replaced_registry(fork, contents)
+        target = fork
+    elif mode == "read-only":
+        stored = manager.read_session(session.session_id)
+        assert stored is not None
+        target = stored
 
     async with _agent() as resumed:
-        await _run(resumed, "@persist\ndef earlier(): return 3")
-        warnings = await _hydrate(
-            session, resumed, policy=SessionHydrationPolicy(restore_transcript=False)
-        )
-        if mode in {"malformed", "symlink", "traversal"}:
-            assert "ptc-store-restore-skipped" in warnings
-        elif mode != "empty":
-            assert "ptc-helpers-restore-skipped" in warnings
-            assert "Result:\n13" in await _run(resumed, 'await load("number")')
-        assert "Result:\n{}" in await _run(resumed, "await helpers()")
-        await _run(resumed, "earlier()", error=True)
+        await _run(resumed, '@persist\ndef earlier(): return 3\nawait store("own", 5)')
+        with pytest.raises(error, match=message):
+            await _hydrate(target, resumed, policy=SessionHydrationPolicy(restore_transcript=False))
+        assert resumed.ptc_store is not None and resumed.ptc_store.keys() == ("own",)
+        assert "Result:\n3" in await _run(resumed, "earlier()")
         await _run(resumed, "twice(3)", error=True)
     manager.close()
 
@@ -423,14 +461,18 @@ async def test_runtime_only_switch_never_leaks_a_previous_registry(
 async def test_raw_store_import_restores_only_data_even_from_a_valid_checkpoint(
     workspace: Path,
 ) -> None:
-    manager = _manager(workspace, legacy=True)
+    manager = _manager(workspace)
     session = manager.create_session()
     async with _agent() as first:
         await _run(first, _TWICE + '\nawait store("rows", 8)')
-        await session.save_history(first)
+        assert await session.save_history(first)
+        assert first.ptc_store is not None
+        values = json.loads(first.ptc_store.to_state())
+    _, registry = _registry(session)
+    raw_import = json.dumps({**values, **json.loads(registry)})
     async with _agent() as other:
         assert other.ptc_store is not None
-        other.ptc_store.restore((session.directory / "ptc_store_coder.json").read_text())
+        other.ptc_store.restore(raw_import)
         assert "Result:\n8" in await _run(other, 'await load("rows")')
         assert "Result:\n{}" in await _run(other, "await helpers()")
         await _run(other, "twice(2)", error=True)
@@ -468,39 +510,32 @@ async def test_registry_validation_is_atomic_even_after_host_verification(
         await _run(other, "twice(2)", error=True)
 
 
-@pytest.mark.parametrize("mode", ["modified", "copied", "read-only", "history-only", "off"])
-async def test_restore_cannot_grant_itself_execution(workspace: Path, mode: str) -> None:
-    manager = _manager(workspace, legacy=True)
+@pytest.mark.parametrize("helpers_enabled", [False, True], ids=["off", "history-only"])
+async def test_policy_does_not_activate_verified_helpers(
+    workspace: Path, helpers_enabled: bool
+) -> None:
+    manager = _manager(workspace)
     session = manager.create_session()
     async with _agent() as first:
+        first.load_message_history([Prompt.user("saved")])
         await _run(first, _TWICE + '\nawait store("data", 9)')
-        await session.save_history(first)
-    file = session.directory / "ptc_store_coder.json"
-    data = json.loads(file.read_text())
-    assert "functions" in data
-    target: Session | StoredSession = session
-    if mode == "modified":
-        file.write_text(file.read_text().replace("return n * 2", "return n * 8"))
-    elif mode == "copied":
-        fork = manager.fork_session(session.session_id, activate=False)
-        assert fork is not None
-        (fork.directory / file.name).write_bytes(file.read_bytes())
-        target = fork
-    elif mode == "read-only":
-        target = StoredSession(session.directory, session.load_snapshot())
-    policy = SessionHydrationPolicy.for_refresh() if mode == "history-only" else None
-    async with _agent(enabled=mode != "off") as second:
-        warnings = await _hydrate(target, second, policy=policy)
-        if mode in {"modified", "copied", "read-only"}:
-            assert "ptc-helpers-restore-skipped" in warnings
-        await _run(second, "twice(3)", error=True)
-        if mode != "history-only":
-            assert "Result:\n9" in await _run(second, 'await load("data")')
-        if mode == "off":
-            await _run(second, 'await store("more", 10)')
-            await session.save_history(second)
-    if mode == "off":
-        async with _agent() as third:
-            assert await _hydrate(session, third) == []
-            assert "Result:\n6" in await _run(third, "twice(3)")
+        assert await session.save_history(first)
+
+    async with _agent(enabled=helpers_enabled) as resumed:
+        if helpers_enabled:
+            assert (
+                await _hydrate(session, resumed, policy=SessionHydrationPolicy.for_refresh()) == []
+            )
+            assert [message.first_text() for message in resumed.message_history] == ["saved"]
+        else:
+            with pytest.raises(ValueError, match="session helpers unavailable"):
+                await _hydrate(session, resumed)
+            assert [message.first_text() for message in resumed.message_history] == ["test"]
+        await _run(resumed, "twice(3)", error=True)
+        assert resumed.ptc_store is not None and resumed.ptc_store.keys() == ()
+
+    async with _agent() as resumed:
+        assert await _hydrate(session, resumed) == []
+        assert "Result:\n6" in await _run(resumed, "twice(3)")
+        assert "Result:\n9" in await _run(resumed, 'await load("data")')
     manager.close()

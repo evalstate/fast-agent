@@ -284,7 +284,7 @@ def test_workbench_resume_reports_unknown_session(cli: _Cli, resume: str, pick_m
             assert tty.output.rfind(ALT_LEAVE) > tty.output.rfind(ALT_ENTER), tty.tail()
             assert tty.output.rfind(b"Session not found:") > tty.output.rfind(ALT_LEAVE), tty.tail()
 
-    assert not list((session_home / "sessions").glob("*/session.json"))
+    assert not list((session_home / "sessions-v9").glob("*/session.json"))
 
 
 @pytest.mark.parametrize("prompt_file", [False, True], ids=["implicit-message", "explicit-file"])

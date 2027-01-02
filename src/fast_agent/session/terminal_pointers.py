@@ -13,21 +13,26 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
-from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from filelock import FileLock
 
+from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.session.atomic_io import atomic_write_json
-from fast_agent.session.format import session_root, session_version
+from fast_agent.session.format import session_root
 from fast_agent.trace.propagation import TraceContext, read_context
 
 if TYPE_CHECKING:
-    from fast_agent.session.format import SessionVersion
+    from collections.abc import Generator
+
+    from fast_agent.session.journal._files import Directory
     from fast_agent.session.locking import SessionLockStore
 
 logger = get_logger(__name__)
@@ -44,23 +49,33 @@ class HcTerminalPointer:
     home_dir: Path
     session_id: str
     session_dir: Path
+    instance: str
+    owner_digest: str
     agent_name: str | None = None
     trace_context: TraceContext | None = None
-    format_version: SessionVersion = 8
-    instance: str | None = None
-    owner_digest: str | None = None
 
     def store_root(self, home: Path) -> Path:
         """Accept only a canonical top-level or nested session in the requested home."""
-        root = session_root(home, self.format_version)
+        root = session_root(home)
         parts = self.session_dir.relative_to(root).parts
-        if (
-            self.home_dir != home
-            or len(parts) % 2 != 1
-            or parts[-1] != self.session_id
-            or any(name != "children" for name in parts[1::2])
-            or any(name.startswith(".") or not _is_safe_segment(name) for name in parts[::2])
-            or self.session_dir.resolve(strict=True) != self.session_dir
+        if self.home_dir != home or not _is_session_path(parts, self.session_id):
+            raise ValueError("unsafe hc session pointer")
+        if sys.platform == "win32":
+            from .journal import _windows
+
+            # WindowsPath equality folds case. Validate exact spelling before
+            # opening anything, and never resolve through an untrusted junction.
+            if str(self.home_dir) != str(home) or str(self.session_dir) != str(
+                root.joinpath(*parts)
+            ):
+                raise ValueError("unsafe hc journal pointer")
+            for sid in parts[::2]:
+                _windows.validate_id(sid)
+            _windows.prepare(home, create=False)
+            with _windows.directory(self.session_dir), _windows.directory(root / ".locks"):
+                pass
+        elif (
+            self.session_dir.resolve(strict=True) != self.session_dir
             or (root / ".locks").is_symlink()
         ):
             raise ValueError("unsafe hc session pointer")
@@ -76,14 +91,13 @@ class HcParentSessionTarget:
     parent_session_dir: Path
     parent_agent_name: str
     hc_terminal_id: str
+    instance: str
+    owner_digest: str
     hc_name: str | None = None
     parent_terminal_id: str | None = None
     core_id: str | None = None
     parent_model: str | None = None
     trace_context: TraceContext | None = None
-    format_version: SessionVersion = field(default_factory=session_version)
-    instance: str | None = None
-    owner_digest: str | None = None
 
 
 def owner_digest(token: str) -> str:
@@ -91,8 +105,12 @@ def owner_digest(token: str) -> str:
     return sha256(token.encode()).hexdigest()
 
 
-def _read_private_record(path: Path) -> object:
+def _read_private_record(path: Path, folder: Directory | None = None) -> object:
     try:
+        if folder is not None:
+            from .journal import local
+
+            return json.loads(local.read_file(folder, path.name, 16 * 1024))
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024:
             return None
@@ -108,7 +126,17 @@ def owner_matches(locks: SessionLockStore, directory: Path, expected: str) -> bo
     from fast_agent.session.locking import SessionOwner
 
     key = locks.lock_key_for(directory)
-    owner = SessionOwner.from_dict(_read_private_record(locks.directory / f"{key}.owner.json"))
+    path = locks.directory / f"{key}.owner.json"
+    if sys.platform == "win32":
+        from .journal import local
+
+        try:
+            with local.directory(locks.directory) as folder:
+                owner = SessionOwner.from_dict(_read_private_record(path, folder))
+        except (OSError, ValueError):
+            return False
+    else:
+        owner = SessionOwner.from_dict(_read_private_record(path))
     return owner is not None and owner_digest(owner.token) == expected
 
 
@@ -116,10 +144,20 @@ def _is_safe_segment(value: str) -> bool:
     return bool(value) and value not in {".", ".."} and bool(_SAFE_SEGMENT_RE.fullmatch(value))
 
 
-def _ensure_private_dir(path: Path) -> Path | None:
-    """Ensure ``path`` exists and, on POSIX, is owned by the current uid."""
+def _is_session_path(parts: tuple[str, ...], session_id: str) -> bool:
+    return (
+        len(parts) % 2 == 1
+        and parts[-1] == session_id
+        and all(name == "children" for name in parts[1::2])
+        and all(not name.startswith(".") and _is_safe_segment(name) for name in parts[::2])
+    )
+
+
+def _private_dir(path: Path, *, create: bool) -> Path | None:
+    """Check that ``path`` is a private directory, optionally creating it."""
     try:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if create:
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         logger.debug(
             "Failed to create hc terminal pointer dir", data={"path": str(path), "error": str(exc)}
@@ -140,67 +178,114 @@ def _ensure_private_dir(path: Path) -> Path | None:
     return path
 
 
-def _pointer_root() -> Path | None:
+def _pointer_root(*, create: bool) -> Path | None:
     xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg_runtime:
-        base = _ensure_private_dir(Path(xdg_runtime) / "fast-agent")
+        base = _private_dir(Path(xdg_runtime) / "fast-agent", create=create)
     else:
         uid_suffix = str(os.getuid()) if os.name == "posix" else "user"
-        base = _ensure_private_dir(Path(tempfile.gettempdir()) / f"fast-agent-{uid_suffix}")
+        base = _private_dir(Path(tempfile.gettempdir()) / f"fast-agent-{uid_suffix}", create=create)
     if base is None:
         return None
-    return _ensure_private_dir(base / "hc-terminals")
+    return _private_dir(base / "hc-terminals", create=create)
 
 
-def terminal_pointer_path(core_id: str, terminal_id: str) -> Path | None:
+def _posix_pointer_path(core_id: str, terminal_id: str, *, create: bool) -> Path | None:
     """Return the pointer file path for ``(core_id, terminal_id)``, or None if unsafe."""
     if not _is_safe_segment(core_id) or not _is_safe_segment(terminal_id):
         return None
-    root = _pointer_root()
+    root = _pointer_root(create=create)
     if root is None:
         return None
-    core_dir = _ensure_private_dir(root / core_id)
+    core_dir = _private_dir(root / core_id, create=create)
     if core_dir is None:
         return None
     return core_dir / f"{terminal_id}.json"
 
 
+@contextmanager
+def _pointer_file(
+    core_id: str,
+    terminal_id: str,
+    *,
+    create: bool = False,
+    writer: bool = False,
+) -> Generator[tuple[Path, Directory | None]]:
+    if sys.platform == "win32":
+        from .journal._windows_terminal import guard, pointer_folder
+
+        with pointer_folder(core_id, terminal_id, create=create) as folder:
+            target = folder.path / f"{terminal_id}.json"
+            with guard(folder, f"{terminal_id}.lock") if writer else nullcontext():
+                yield target, folder
+        return
+
+    target = _posix_pointer_path(core_id, terminal_id, create=create)
+    if target is None or (writer and not create and not target.exists()):
+        raise FileNotFoundError("missing or unsafe hc terminal pointer")
+    with FileLock(target.with_suffix(".lock"), timeout=2) if writer else nullcontext():
+        yield target, None
+
+
+def terminal_pointer_path(core_id: str, terminal_id: str) -> Path | None:
+    """Return the pointer file path for ``(core_id, terminal_id)``, or None if unsafe."""
+    try:
+        with _pointer_file(core_id, terminal_id, create=True) as (target, _):
+            return target
+    except (OSError, ValueError):
+        return None
+
+
 def write_terminal_pointer(pointer: HcTerminalPointer) -> Path | None:
     """Atomically publish the active session pointer for an ``hc`` terminal."""
-    target = terminal_pointer_path(pointer.core_id, pointer.terminal_id)
-    if target is None:
-        return None
-
-    payload: dict[str, object] = {
-        "core_id": pointer.core_id,
-        "terminal_id": pointer.terminal_id,
-        "home_dir": str(pointer.home_dir.resolve()),
-        "session_id": pointer.session_id,
-        "session_dir": str(pointer.session_dir.resolve()),
-        "agent_name": pointer.agent_name,
-        "format_version": pointer.format_version,
-        "instance": pointer.instance,
-        "owner_digest": pointer.owner_digest,
-    }
-    if pointer.trace_context is not None:
-        payload["trace"] = pointer.trace_context.to_dict()
     try:
-        with FileLock(target.with_suffix(".lock"), timeout=2):
-            atomic_write_json(target, payload, indent=2, mode=0o600)
+        with _pointer_file(pointer.core_id, pointer.terminal_id, create=True, writer=True) as (
+            target,
+            folder,
+        ):
+            payload: dict[str, object] = {
+                "core_id": pointer.core_id,
+                "terminal_id": pointer.terminal_id,
+                "home_dir": str(pointer.home_dir.resolve() if folder is None else pointer.home_dir),
+                "session_id": pointer.session_id,
+                "session_dir": str(
+                    pointer.session_dir.resolve() if folder is None else pointer.session_dir
+                ),
+                "agent_name": pointer.agent_name,
+                "format_version": 9,
+                "instance": pointer.instance,
+                "owner_digest": pointer.owner_digest,
+            }
+            if pointer.trace_context is not None:
+                payload["trace"] = pointer.trace_context.to_dict()
+            if folder is None:
+                atomic_write_json(target, payload, indent=2, mode=0o600)
+            else:
+                from .journal._windows_terminal import publish
+
+                publish(folder, target.name, json.dumps(payload, indent=2).encode())
         return target
-    except OSError as exc:
-        logger.debug(
-            "Failed to write hc terminal pointer", data={"path": str(target), "error": str(exc)}
-        )
+    except (OSError, ValueError) as exc:
+        logger.debug("Failed to write hc terminal pointer", data={"error": str(exc)})
         return None
 
 
-def read_terminal_pointer(core_id: str, terminal_id: str) -> HcTerminalPointer | None:
-    """Read a published terminal pointer, returning None if missing or malformed."""
-    target = terminal_pointer_path(core_id, terminal_id)
-    if target is None:
+def read_terminal_pointer(
+    core_id: str, terminal_id: str, *, legacy_home: Path | None = None
+) -> HcTerminalPointer | None:
+    """Read a v9 pointer. Diagnose a legacy binding only in the requested home."""
+    try:
+        with _pointer_file(core_id, terminal_id) as (target, folder):
+            return _decode_pointer(
+                core_id, terminal_id, _read_private_record(target, folder), legacy_home=legacy_home
+            )
+    except (OSError, ValueError):
         return None
-    raw = _read_private_record(target)
+
+
+def _decode_pointer(
+    core_id: str, terminal_id: str, raw: object, *, legacy_home: Path | None = None
+) -> HcTerminalPointer | None:
     if not isinstance(raw, dict):
         return None
 
@@ -215,19 +300,7 @@ def read_terminal_pointer(core_id: str, terminal_id: str) -> HcTerminalPointer |
     instance = raw.get("instance")
     digest = raw.get("owner_digest")
     if (
-        type(version) is not int
-        or version not in (8, 9)
-        or (version == 8 and instance is not None)
-        or (
-            version == 9
-            and (not isinstance(instance, str) or not re.fullmatch("[0-9a-f]{32}", instance))
-        )
-        or (version == 9 and digest is None)
-        or (
-            digest is not None
-            and (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest))
-        )
-        or raw_core != core_id
+        raw_core != core_id
         or raw_terminal != terminal_id
         or not isinstance(raw_home, str)
         or not raw_home
@@ -239,15 +312,40 @@ def read_terminal_pointer(core_id: str, terminal_id: str) -> HcTerminalPointer |
     ):
         return None
 
+    home = Path(raw_home)
+    directory = Path(raw_session_dir)
+    if (
+        type(version) is int
+        and version == 8
+        and legacy_home is not None
+        and home == legacy_home
+        and _is_session_path(directory.relative_to(legacy_home / "sessions").parts, raw_session_id)
+    ):
+        # The legacy path is used only lexically. Do not open it or probe its lease.
+        raise AgentConfigError(
+            "This hc terminal is bound to a legacy session, which cannot be resumed or "
+            "used as a worker parent. Close any old fast-agent process, run "
+            "`fast-agent session migrate --apply`, and resume the migrated session explicitly "
+            "with `--resume` before launching workers."
+        )
+    if (
+        type(version) is not int
+        or version != 9
+        or not isinstance(instance, str)
+        or not re.fullmatch("[0-9a-f]{32}", instance)
+        or not isinstance(digest, str)
+        or not re.fullmatch("[0-9a-f]{64}", digest)
+    ):
+        return None
+
     return HcTerminalPointer(
         core_id=core_id,
         terminal_id=terminal_id,
-        home_dir=Path(raw_home),
+        home_dir=home,
         session_id=raw_session_id,
-        session_dir=Path(raw_session_dir),
+        session_dir=directory,
         agent_name=raw_agent,
         trace_context=read_context(raw.get("trace")),
-        format_version=9 if version == 9 else 8,
         instance=instance,
         owner_digest=digest,
     )
@@ -257,27 +355,27 @@ def remove_terminal_pointer(
     core_id: str,
     terminal_id: str,
     *,
-    expected_session_id: str | None = None,
-    expected_format_version: SessionVersion = 8,
-    expected_instance: str | None = None,
-    expected_owner_digest: str | None = None,
+    expected_session_id: str,
+    expected_instance: str,
+    expected_owner_digest: str,
 ) -> None:
     """Best-effort removal of a terminal pointer on clean session close."""
-    target = terminal_pointer_path(core_id, terminal_id)
-    if target is None or not target.exists():
-        return
     try:
         # A newer owner can rebind the same terminal even with an identical ID.
-        with FileLock(target.with_suffix(".lock"), timeout=2):
-            current = read_terminal_pointer(core_id, terminal_id)
+        with _pointer_file(core_id, terminal_id, writer=True) as (target, folder):
+            current = _decode_pointer(core_id, terminal_id, _read_private_record(target, folder))
             if (
                 current is None
-                or (expected_session_id is not None and current.session_id != expected_session_id)
-                or current.format_version != expected_format_version
+                or current.session_id != expected_session_id
                 or current.instance != expected_instance
                 or current.owner_digest != expected_owner_digest
             ):
                 return
-            target.unlink(missing_ok=True)
-    except OSError:
+            if folder is None:
+                target.unlink(missing_ok=True)
+            else:
+                from .journal import _files
+
+                _files.unlink(target.name, dir_fd=folder)
+    except (OSError, ValueError):
         pass

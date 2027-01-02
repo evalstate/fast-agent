@@ -52,8 +52,8 @@ def inspect_session(directory: Path, *, workspace: Path | None = None) -> Sessio
     when the caller knows it. A later retention cut or replacement invalidates
     message reads; refresh the inspection rather than mixing generations.
     """
-    if os.name != "posix":
-        raise NotImplementedError("session journal requires local POSIX storage")
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("session journal requires local POSIX or Windows storage")
     if not is_journal(directory):
         raise ValueError("expected a session journal directory")
     with retention.reading(directory):

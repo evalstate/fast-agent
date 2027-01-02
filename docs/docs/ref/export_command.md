@@ -92,8 +92,7 @@ fast-agent export latest --privacy-filter --download-privacy-filter
 ## Behavior
 
 - The default export format is `codex` JSONL. `atif` writes a single ATIF-v1.8
-  JSON document. The v8 exporter embeds recorded subagent trajectories with
-  resolvable IDs.
+  JSON document. For older checkpoints, [migrate first](../guides/sessions.md#resume-or-import-an-older-session).
 - [v9 sessions](../guides/sessions.md) export the selected lineage of one
   agent. Child files and sibling branches aren't merged by call ID.
   [Compaction recovery](../guides/compaction.md#atif-export-after-compaction)

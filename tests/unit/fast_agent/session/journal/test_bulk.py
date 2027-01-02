@@ -5,7 +5,10 @@ from __future__ import annotations
 import errno
 import json
 import os
-from typing import TYPE_CHECKING
+import subprocess
+import sys
+from hashlib import sha256
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -20,10 +23,6 @@ from fast_agent.session.journal import application
 from fast_agent.session.locking import SessionLockStore
 from tests.unit.fast_agent.session.journal.test_migrate import _compact, _reply, _source
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="local journal")
 
 
@@ -33,7 +32,6 @@ def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("FAST_AGENT_HOME", str(tmp_path / "unused"))
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
 
 
 def _migrate(home: Path, *args: str) -> str:
@@ -89,7 +87,7 @@ def test_preview_and_one_time_migration(tmp_path: Path) -> None:
     destination = journals / recent.name
     assert application.read_messages(destination, "dev") == [Prompt.user("selected")]
     assert all(b"secret" not in data for data, _ in _files(destination).values())
-    manager = SessionManager(cwd=tmp_path, home_override=home, session_format=9)
+    manager = SessionManager(cwd=tmp_path, home_override=home)
     try:
         newest, older = manager.list_sessions(include_empty=False)
         assert newest.session_id == recent.name and older.session_id == old.name
@@ -134,6 +132,13 @@ def test_conflicts_never_overwritten_or_receipted(tmp_path: Path) -> None:
     assert (base / "link").is_symlink()
     (base / "empty").rmdir()
     assert "Copied 1; skipped 2" in _migrate(tmp_path, "--apply")
+
+
+def test_reserved_store_name_is_never_published(tmp_path: Path) -> None:
+    source = _source(tmp_path, sid="sessions-v9")
+    assert "unsafe or unsupported ID" in _migrate(tmp_path)
+    assert "Copied 0; skipped 1" in _migrate(tmp_path, "--apply")
+    assert not (tmp_path / source.name).exists()
 
 
 def test_busy_sources_are_retryable(tmp_path: Path) -> None:
@@ -236,8 +241,8 @@ def test_destination_failures_stop_without_claiming_a_skip(
     base = tmp_path / "sessions-v9"
     assert not (base / "second").exists()
     if after_commit:
-        assert "committed" in result.output and "receipt" in result.output
-        assert application.read_messages(base / "first", "dev") == [Prompt.user("selected")]
+        assert "receipt" in result.output and "no v9 copy published" in result.output
+        assert not (base / "first").exists()
     else:
         assert "storage failure" in result.output and not (base / "first").exists()
 
@@ -271,3 +276,136 @@ def test_destination_links_not_followed(tmp_path: Path, component: str) -> None:
         assert result.exit_code == 1 and "storage failure" in result.output
     assert not list(outside.iterdir())
     assert not (tmp_path / "sessions-v9" / "source").exists()
+
+
+def _crash_during_migration(home: Path, phase: str) -> None:
+    repository = Path(__file__).parents[5]
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import asyncio
+import os
+import sys
+from pathlib import Path
+from fast_agent.session.journal import migrate
+from fast_agent.session.journal.bulk import migrate_sessions
+
+home = Path(sys.argv[1])
+phase = sys.argv[2]
+
+def crash(*args, **kwargs):
+    os._exit(57)
+
+if phase == "before-receipt":
+    migrate._receipt = crash
+elif phase == "before-publish":
+    migrate._publish_ready = crash
+elif phase == "after-publish":
+    publish = migrate._publish_ready
+    def publish_then_crash(*args, **kwargs):
+        publish(*args, **kwargs)
+        crash()
+    migrate._publish_ready = publish_then_crash
+
+async def main():
+    async for result in migrate_sessions(home, workspace=home, apply=True):
+        raise AssertionError(result)
+
+asyncio.run(main())
+""",
+            str(home),
+            phase,
+        ],
+        check=False,
+        cwd=repository,
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join((str(repository / "src"), str(repository))),
+        },
+        timeout=40,
+        capture_output=True,
+        text=True,
+    )
+    assert child.returncode == 57, (child.stdout, child.stderr)
+
+
+@pytest.mark.parametrize("phase", ["before-receipt", "before-publish", "after-publish"])
+def test_process_death_can_resume_without_restoring_deleted_sessions(
+    tmp_path: Path, phase: str
+) -> None:
+    source = _source(tmp_path, sid="source")
+    before = _files(source)
+    destination = tmp_path / "sessions-v9" / source.name
+
+    _crash_during_migration(tmp_path, phase)
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path)
+    try:
+        if phase != "after-publish":
+            assert not destination.exists()
+            assert manager.list_sessions() == []
+            preview_before = _files(tmp_path)
+            assert "Would copy 1" in _migrate(tmp_path)
+            assert _files(tmp_path) == preview_before
+            assert "Copied 1" in _migrate(tmp_path, "--apply")
+        assert application.read_messages(destination, "dev") == [Prompt.user("selected")]
+        assert manager.delete_session(source.name)
+    finally:
+        manager.close()
+
+    assert "previously migrated" in _migrate(tmp_path, "--apply")
+    assert not destination.exists()
+    assert _files(source) == before
+
+
+def test_pending_publication_revalidates_current_locked_source(tmp_path: Path) -> None:
+    source = _source(tmp_path, sid="source")
+    history = source / "history_dev.json"
+    original = history.read_bytes()
+    # Include metered attempts, whose fresh operation IDs differ on re-preflight.
+    history.write_bytes(to_json_bytes([Prompt.user("selected"), _reply("observed")]))
+    metered = history.read_bytes()
+    _crash_during_migration(tmp_path, "before-publish")
+    destination = tmp_path / "sessions-v9" / source.name
+    history.write_bytes(original)
+    assert "legacy checkpoint changed" in _migrate(tmp_path)
+    assert "legacy checkpoint changed" in _migrate(tmp_path, "--apply")
+    assert not destination.exists()
+    history.write_bytes(metered)
+    locks = SessionLockStore(source.parent)
+    lease = locks.acquire_owner(source, started_at="now", surface="test", token="token")
+    try:
+        assert "busy" in _migrate(tmp_path, "--apply")
+        assert not destination.exists()
+    finally:
+        lease.release()
+    assert "Copied 1" in _migrate(tmp_path, "--apply")
+    assert len(application.read_messages(destination, "dev")) == 2
+
+
+def test_pending_intent_does_not_authorize_different_history(tmp_path: Path) -> None:
+    source = _source(tmp_path, sid="source")
+    history = source / "history_dev.json"
+    original = history.read_bytes()
+    history.write_bytes(to_json_bytes([Prompt.user("poisoned pending copy")]))
+    _crash_during_migration(tmp_path, "before-publish")
+    history.write_bytes(original)
+
+    # Forge the newly staged intent's source digest; the journal still has a
+    # valid manifest, ordinary private ACL/mode and fully reachable objects.
+    receipt = tmp_path / "sessions-v9" / ".migrated-v8" / source.name
+    intent = receipt / "intent"
+    hashes = {
+        p.name: sha256(p.read_bytes()).hexdigest() for p in (source / "session.json", history)
+    }
+    intent.write_bytes(
+        intent.read_bytes()[:32] + sha256(json.dumps(hashes, sort_keys=True).encode()).digest()
+    )
+    later = _source(tmp_path, sid="z-other")
+    output = _migrate(tmp_path, "--apply")
+    assert "pending journal does not match" in output
+    assert "use session journal import for a separate copy" in output
+    assert "Copied 1; skipped 1" in output
+    assert not (receipt.parent.parent / source.name).exists()
+    assert (receipt.parent.parent / later.name).is_dir()

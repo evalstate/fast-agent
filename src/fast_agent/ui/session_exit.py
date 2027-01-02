@@ -26,7 +26,7 @@ def format_session_exit_message(
     from fast_agent.session import display_session_name
 
     session_id = session.session_id
-    label = display_session_name(session_id, session_format=session.snapshot.schema_version)
+    label = display_session_name(session_id)
     if label != session_id and session_manager.resolve_session_name(label) != session_id:
         label = session_id
     message = Text(f"{prefix}\nResume with:\n", style="red")

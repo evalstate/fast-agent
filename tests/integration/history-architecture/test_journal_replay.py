@@ -95,7 +95,6 @@ async def test_real_sandbox_and_compaction_trace_replay(
     monkeypatch.setattr(
         "fast_agent.history.compaction._session_persistence_enabled", lambda _: False
     )
-    monkeypatch.setattr("fast_agent.history.compaction._archive_history", lambda *_: None)
     agent = McpAgent(
         AgentConfig("coder", servers=[], shell=False, skills=[]),
         context=Context(

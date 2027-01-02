@@ -372,4 +372,4 @@ async def test_no_home_uses_ephemeral_approvals_unless_explicitly_disabled(
 
     assert auths.read_text() == saved_grant
     assert not list(home.rglob("auths.md"))
-    assert not (workspace / ".fast-agent" / "sessions").exists()
+    assert not (workspace / ".fast-agent" / "sessions-v9").exists()

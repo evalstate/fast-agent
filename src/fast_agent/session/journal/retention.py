@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -18,7 +19,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 
-from . import checkpoint, local, packing
+from . import _files, checkpoint, local, packing
 from .records import SessionId
 
 if TYPE_CHECKING:
@@ -35,12 +36,21 @@ class Busy(BlockingIOError):
     """A reader or maintenance job holds an incompatible guard. Retry later."""
 
 
+def _session_id(name: str) -> str:
+    sid = _SESSION_ID.validate_python(name, strict=True)
+    if sid == "latest":
+        raise ValueError("expected a concrete journal session ID")
+    if sys.platform == "win32":
+        from . import _windows
+
+        _windows.validate_id(sid)
+    return sid
+
+
 def _top(path: Path) -> Path:
     """Walk up both children/<id> and children/sessions-v9/<id> layouts."""
     while True:
-        _SESSION_ID.validate_python(path.name, strict=True)
-        if path.name == "latest":
-            raise ValueError("expected a concrete journal session ID")
+        _session_id(path.name)
         base = path.parent
         if base.name == "sessions-v9":
             children = base.parent
@@ -48,6 +58,13 @@ def _top(path: Path) -> Path:
                 "sessions-v9",
                 "children",
             ):
+                if sys.platform == "win32":
+                    from . import _windows
+
+                    # A case alias for an ancestor must not create a second tree lock.
+                    if any(part.casefold() == "sessions-v9" for part in base.parent.parts):
+                        raise ValueError("expected the outer journal store")
+                    _windows.prepare(base.parent, create=False)
                 if base.parent.resolve(strict=True) != base.parent:
                     raise ValueError("expected a canonical journal home")
                 return path
@@ -57,32 +74,42 @@ def _top(path: Path) -> Path:
         path = base.parent
 
 
-@contextmanager
-def _tree(path: Path) -> Generator[tuple[Path, int, int]]:
+def _descend(path: Path, top: Path, store: local.Directory, tree: ExitStack) -> local.Directory:
     # O_NOFOLLOW only protects the last component of each open. Repeat the
     # walk at sweep time, not just on entry to the enclosing guard.
+    folder = store
+    for part in path.relative_to(top.parent).parts:
+        folder = tree.enter_context(local.directory(part, parent=folder))
+    return folder
+
+
+@contextmanager
+def _tree(path: Path) -> Generator[tuple[Path, local.Directory, local.Directory]]:
     top = _top(path)
     with local.directory(top.parent) as store, ExitStack() as tree:
-        folder = store
-        for part in path.relative_to(top.parent).parts:
-            folder = tree.enter_context(local.directory(part, parent=folder))
-        yield top, store, folder
+        yield top, store, _descend(path, top, store, tree)
+
+
+@contextmanager
+def _open_lockfile(store: local.Directory, top: Path) -> Generator[int]:
+    name = f".retention-{sha256(top.name.encode()).hexdigest()}.lock"
+    with _files.opened(store, name, lock=True) as (fd, info):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected a private regular retention lock")
+        yield fd
 
 
 @contextmanager
 def _lockfile(path: Path) -> Generator[int]:
-    with _tree(path) as (top, store, _):
-        name = f".retention-{sha256(top.name.encode()).hexdigest()}.lock"
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-        fd = os.open(name, flags, 0o600, dir_fd=store)
-        try:
-            info = os.fstat(fd)
-            local._private(info)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("expected a private regular retention lock")
+    top = _top(path)
+    with local.directory(top.parent) as store, ExitStack() as tree:
+        _descend(path, top, store, tree)
+        with _open_lockfile(store, top) as fd:
+            if sys.platform == "win32":
+                # The guard must survive session deletion. Keep only the store
+                # and lock pinned; descendant handles deny delete sharing.
+                tree.close()
             yield fd
-        finally:
-            os.close(fd)
 
 
 def prepare(path: Path) -> None:
@@ -91,14 +118,20 @@ def prepare(path: Path) -> None:
         pass
 
 
+def prepare_publication(path: Path) -> None:
+    """Provision the guard before a detached top-level journal becomes visible."""
+    top = _top(path)
+    if top != path:
+        raise ValueError("expected a top-level journal")
+    with local.directory(top.parent) as store, _open_lockfile(store, top):
+        _files.sync(store)
+
+
 @contextmanager
 def _guard(path: Path, *, maintenance: bool) -> Generator[None]:
-    import fcntl
-
-    mode = fcntl.LOCK_EX if maintenance else fcntl.LOCK_SH
     with _lockfile(path) as fd:
         try:
-            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+            _files.try_lock(fd, exclusive=maintenance)
         except (BlockingIOError, PermissionError) as exc:  # LOCK_NB: EAGAIN or EACCES
             raise Busy(f"journal {path.name} has active readers or maintenance; retry") from exc
         yield
@@ -143,7 +176,15 @@ def _indexes(snapshot: local.Snapshot) -> set[str]:
 
 
 def _sweepable(info: os.stat_result) -> bool:
-    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+    if sys.platform == "win32":
+        # _files.stat checks the ACL and rejects reparse points by handle.
+        return stat.S_ISREG(info.st_mode)
+    return (
+        os.name == "posix"
+        and stat.S_ISREG(info.st_mode)
+        and info.st_uid == os.getuid()
+        and not info.st_mode & 0o077
+    )
 
 
 def sweep(snapshot: local.Snapshot, *, dry_run: bool = False) -> Sweep:
@@ -153,6 +194,8 @@ def sweep(snapshot: local.Snapshot, *, dry_run: bool = False) -> Sweep:
     Never traverse children or anonymous staging (possibly active).
     Retain every referenced object, including history outside the current view.
     """
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("journal sweeping requires local POSIX or Windows storage")
     baseline = snapshot.manifest.baseline
     targets = (
         ("journal", _SEGMENT, _segments(snapshot) | _indexes(snapshot)),
@@ -176,16 +219,16 @@ def sweep(snapshot: local.Snapshot, *, dry_run: bool = False) -> Sweep:
 
         for folder, pattern, keep in folders:
             before = files
-            for name in os.listdir(folder):
+            for name in _files.listdir(folder):
                 if name in keep or not pattern.fullmatch(name):
                     continue
-                info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                info = _files.stat(name, dir_fd=folder)
                 if not _sweepable(info):
                     continue
                 if not dry_run:
-                    os.unlink(name, dir_fd=folder)
+                    _files.unlink(name, dir_fd=folder)
                 files += 1
                 size += info.st_size
             if files != before and not dry_run:
-                os.fsync(folder)
+                _files.sync(folder)
     return Sweep(files, size)

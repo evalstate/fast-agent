@@ -17,8 +17,8 @@ from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.helpers.content_helpers import get_text, text_content
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompts.prompt_load import load_prompt
 from fast_agent.session import SessionManager, reset_session_manager, set_session_manager
+from fast_agent.session.inspection import inspect_session
 from fast_agent.types.llm_stop_reason import LlmStopReason
 
 
@@ -30,10 +30,10 @@ async def ok_tool() -> str:
     return "ok"
 
 
-def _register_session_manager(home, *, session_format=None) -> SessionManager:
+def _register_session_manager(home) -> SessionManager:
     os.environ["FAST_AGENT_HOME"] = str(home)
     os.environ[FAST_AGENT_RUNTIME_HOME] = str(home)
-    manager = SessionManager(home_override=home, session_format=session_format)
+    manager = SessionManager(home_override=home)
     set_session_manager(manager)
     return manager
 
@@ -410,7 +410,7 @@ async def test_cancelled_turn_is_persisted_to_session_history(tmp_path) -> None:
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env", session_format=8)
+        manager = _register_session_manager(tmp_path / "env")
         llm = ToolUseThenReplyLlm("cancel_call", "cancel_tool")
         agent = ToolAgent(AgentConfig("cancelled-persist"), [cancel_tool])
         agent._llm = llm
@@ -428,11 +428,7 @@ async def test_cancelled_turn_is_persisted_to_session_history(tmp_path) -> None:
         session = manager.current_session
         assert session is not None
 
-        history_path = session.latest_history_path(agent.name)
-        assert history_path is not None
-        assert history_path.exists()
-
-        saved_messages = load_prompt(history_path)
+        saved_messages = inspect_session(session.directory).messages(agent.name)
         assert saved_messages
         assert saved_messages[-1].role == "user"
         saved_text = saved_messages[-1].last_text()
@@ -460,7 +456,7 @@ async def test_externally_cancelled_turn_is_persisted_to_session_history(tmp_pat
         return "ok"
 
     try:
-        manager = _register_session_manager(tmp_path / "env", session_format=8)
+        manager = _register_session_manager(tmp_path / "env")
         llm = ToolUseThenReplyLlm("slow_call", "slow_tool")
         agent = ToolAgent(AgentConfig("cancelled-persist-external"), [slow_tool])
         agent._llm = llm
@@ -482,11 +478,7 @@ async def test_externally_cancelled_turn_is_persisted_to_session_history(tmp_pat
         session = manager.current_session
         assert session is not None
 
-        history_path = session.latest_history_path(agent.name)
-        assert history_path is not None
-        assert history_path.exists()
-
-        saved_messages = load_prompt(history_path)
+        saved_messages = inspect_session(session.directory).messages(agent.name)
         assert saved_messages
         assert saved_messages[-1].role == "user"
         saved_text = saved_messages[-1].last_text()
@@ -515,7 +507,7 @@ async def test_unhandled_after_llm_hook_error_persists_tool_loop_history(
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env", session_format=8)
+        manager = _register_session_manager(tmp_path / "env")
         manager.create_session(metadata={"agent_name": "after-llm-hook-persist"})
         llm = _cancelled_reply_llm()
         responses = [
@@ -549,23 +541,22 @@ async def test_unhandled_after_llm_hook_error_persists_tool_loop_history(
         session = manager.current_session
         assert session is not None
 
-        history_path = session.latest_history_path(agent.name)
-        assert history_path is not None
-        assert history_path.exists()
-
-        saved_messages = load_prompt(history_path)
+        saved_messages = inspect_session(session.directory).messages(agent.name)
         for history in (saved_messages, agent.message_history):
-            assert history[-1].role == "assistant"
-            assert history[-1].stop_reason == LlmStopReason.TOOL_USE
-            assert set(history[-1].tool_calls or {}) == {call_id(failing_round)}
-            assert sum(bool(message.tool_results) for message in history) == failing_round - 1
+            request = history[-2]
+            assert request.role == "assistant"
+            assert request.stop_reason == LlmStopReason.TOOL_USE
+            assert set(request.tool_calls or {}) == {call_id(failing_round)}
+            assert sum(bool(message.tool_results) for message in history) == failing_round
+
+            # Managed turns reconcile the pending request before publication.
+            results = history[-1].tool_results
+            assert results is not None
+            assert set(results) == {call_id(failing_round)}
+            assert all(result.is_error for result in results.values())
 
         rollback = ToolRunner.reconcile_interrupted_history(agent, use_history=True)
-        assert rollback.status == "appended_interrupted_tool_result"
-        results = agent.message_history[-1].tool_results
-        assert results is not None
-        assert set(results) == {call_id(failing_round)}
-        assert all(result.is_error for result in results.values())
+        assert rollback.status == "history_unchanged"
     finally:
         update_global_settings(old_settings)
         reset_session_manager()
@@ -580,7 +571,7 @@ async def test_second_llm_error_after_tool_use_persists_resumable_checkpoint(tmp
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env", session_format=8)
+        manager = _register_session_manager(tmp_path / "env")
         manager.create_session(metadata={"agent_name": "checkpointed-mid-loop"})
         llm = ExplodingSecondTurnLlm()
         agent = ToolAgent(AgentConfig("checkpointed-mid-loop"), [ok_tool])
@@ -592,11 +583,7 @@ async def test_second_llm_error_after_tool_use_persists_resumable_checkpoint(tmp
         session = manager.load_latest_session(require_content=True)
         assert session is not None
 
-        history_path = session.latest_history_path(agent.name)
-        assert history_path is not None
-        assert history_path.exists()
-
-        saved_messages = load_prompt(history_path)
+        saved_messages = inspect_session(session.directory).messages(agent.name)
         assert saved_messages
         assert saved_messages[-1].role == "user"
         assert saved_messages[-1].tool_results is not None
@@ -672,7 +659,7 @@ async def test_failed_continuation_preserves_consumed_input_in_live_and_saved_hi
     reset_session_manager()
 
     try:
-        manager = _register_session_manager(tmp_path / "env", session_format=8)
+        manager = _register_session_manager(tmp_path / "env")
         manager.create_session(metadata={"agent_name": "queued-failure"})
         agent = ToolAgent(AgentConfig("queued-failure"), [ok_tool])
         agent._llm = ExplodingSecondTurnLlm()
@@ -698,9 +685,7 @@ async def test_failed_continuation_preserves_consumed_input_in_live_and_saved_hi
 
         session = manager.current_session
         assert session is not None
-        path = session.latest_history_path(agent.name)
-        assert path is not None
-        saved = load_prompt(path)
+        saved = inspect_session(session.directory).messages(agent.name)
         for history in (saved, agent.message_history):
             assert history[-3].tool_results
             assert [message.first_text() for message in history[-2:]] == [
@@ -714,9 +699,8 @@ async def test_failed_continuation_preserves_consumed_input_in_live_and_saved_hi
         agent._llm = PassthroughLLM()
         await agent.generate("continue")
         await manager.save_current_session(agent)
-        path = session.latest_history_path(agent.name)
-        assert path is not None
-        for history in (agent.message_history, load_prompt(path)):
+        saved = inspect_session(session.directory).messages(agent.name)
+        for history in (agent.message_history, saved):
             assert sum(message.first_text() == "important report" for message in history) == 2
             assert sum(bool(message.tool_results) for message in history) == 1
     finally:

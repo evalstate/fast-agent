@@ -41,9 +41,7 @@ def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Session
     monkeypatch.setattr(
         "fast_agent.integrations.herdr_session.report_session", lambda *_args, **_kwargs: None
     )
-    with closing(
-        SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent", session_format=9)
-    ) as manager:
+    with closing(SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")) as manager:
         yield manager.create_session()
 
 

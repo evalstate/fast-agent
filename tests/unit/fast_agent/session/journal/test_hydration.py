@@ -47,7 +47,6 @@ def manager(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Session
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     try:
         yield manager

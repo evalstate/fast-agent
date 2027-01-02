@@ -1,8 +1,7 @@
 """Private local storage and guarded inspection of one immutable prefix.
 
-The application home is trusted. Session contents are not. Open components
-below the private namespace relative to directory descriptors, never through
-a symlink. J1 requires POSIX hard links and directory fsync.
+The application home is trusted. Session contents are not. Use no-follow
+opens beneath the private namespace and verify every reachable byte.
 """
 
 from __future__ import annotations
@@ -10,13 +9,16 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from fast_agent.session.local_key import checkpoint_key
 
-from . import wire
+from . import _files, wire
+from ._files import Directory
+from ._files import directory as directory
 from .projection import Conflict, Projection
 
 if TYPE_CHECKING:
@@ -46,6 +48,8 @@ def _verify(description: str) -> Generator[None]:
         IsADirectoryError,
         PermissionError,
     ) as exc:
+        if getattr(exc, "winerror", None) in (32, 33):  # sharing or lock violation
+            raise
         raise CorruptJournal(description) from exc
     except OSError as exc:
         if exc.errno != errno.ELOOP:
@@ -53,29 +57,17 @@ def _verify(description: str) -> Generator[None]:
         raise CorruptJournal(description) from exc
 
 
-def _private(info: os.stat_result) -> None:
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise ValueError("journal requires a private path owned by this user")
-
-
-@contextmanager
-def directory(path: Path | str, *, parent: int | None = None) -> Generator[int]:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-    try:
-        _private(os.fstat(fd))
-        yield fd
-    finally:
-        os.close(fd)
-
-
 def location(home: Path, session_id: str, *, create: bool = False) -> Path:
-    if os.name != "posix":
-        raise NotImplementedError("session journal requires local POSIX storage")
-    # The full CLI also creates named imports. Dedicated journal reads still
-    # require exact UUIDs, never application names or selectors.
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("session journal requires local POSIX or Windows storage")
     sid = (wire.SESSION_ID if create else wire.FILE_ID).validate_python(session_id, strict=True)
     base = home.resolve(strict=True) / "sessions-v9"
-    if create:
+    if sys.platform == "win32":
+        from . import _windows
+
+        _windows.validate_id(sid)
+        _windows.prepare(base.parent, create=create)
+    elif create:
         base.mkdir(mode=0o700, exist_ok=True)
         parent = os.open(base.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -89,11 +81,8 @@ def location(home: Path, session_id: str, *, create: bool = False) -> Path:
         return base / sid
 
 
-def read_file(parent: int, name: str, maximum: int, expected: Ref | None = None) -> bytes:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    try:
-        info = os.fstat(fd)
-        _private(info)
+def read_file(parent: Directory, name: str, maximum: int, expected: Ref | None = None) -> bytes:
+    with _files.opened(parent, name) as (fd, info):
         if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
             raise ValueError("invalid journal file type or length")
         if expected is not None and info.st_size != expected.size:
@@ -102,18 +91,16 @@ def read_file(parent: int, name: str, maximum: int, expected: Ref | None = None)
         if len(data) != info.st_size or (expected is not None and not expected.matches(data)):
             raise ValueError("journal object or segment digest mismatch")
         return data
-    finally:
-        os.close(fd)
 
 
-def read_manifest(folder: int, session_id: str) -> wire.Manifest:
+def read_manifest(folder: Directory, session_id: str) -> wire.Manifest:
     with _verify("cannot verify journal manifest"):
         return wire.Manifest.decode(
             read_file(folder, "session.json", wire.MAX_MANIFEST), session_id
         )
 
 
-def read_object(objects: int, ref: Ref) -> bytes:
+def read_object(objects: Directory, ref: Ref) -> bytes:
     return read_file(objects, ref.digest, wire.MAX_OBJECT, ref)
 
 
@@ -158,7 +145,9 @@ class Snapshot:
             return read(ref)
 
 
-def _cached_prefix(folder: int, manifest: wire.Manifest, key: bytes) -> checkpoint.Prefix | None:
+def _cached_prefix(
+    folder: Directory, manifest: wire.Manifest, key: bytes
+) -> checkpoint.Prefix | None:
     from . import checkpoint
 
     if manifest.depth < checkpoint.MIN_COMMITS:
@@ -178,7 +167,9 @@ def recover(path: Path, *, use_checkpoint: bool = True) -> Snapshot:
         return _load(path, folder, read_manifest(folder, path.name), use_checkpoint=use_checkpoint)
 
 
-def _load(path: Path, folder: int, manifest: wire.Manifest, *, use_checkpoint: bool) -> Snapshot:
+def _load(
+    path: Path, folder: Directory, manifest: wire.Manifest, *, use_checkpoint: bool
+) -> Snapshot:
     """Verify a pinned prefix, retaining tips but never buffering its event payloads."""
     from . import baseline, checkpoint, packing
 
@@ -288,13 +279,19 @@ class SessionIndex:
 
 def list_sessions(home: Path) -> SessionIndex:
     """List published sessions, newest first, without leases, replay or object I/O."""
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("journal listing requires local POSIX or Windows storage")
     base = home / "sessions-v9"
     if not base.exists():
         return SessionIndex((), ())
+    if sys.platform == "win32":
+        from . import _windows
+
+        _windows.prepare(home.resolve(strict=True), create=False)
     found = []
     unreadable = []
     with directory(base) as parent:
-        for name in os.listdir(parent):
+        for name in _files.listdir(parent):
             try:
                 wire.FILE_ID.validate_python(name, strict=True)
             except ValueError:

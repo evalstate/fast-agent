@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -12,7 +11,7 @@ from mcp_types import TextContent
 
 from fast_agent.types import LlmStopReason
 
-from . import inbox, local, wire
+from . import _files, inbox, local, wire
 from .conversation import Objects, decode_usage
 from .host import JournalHost
 from .projection import Conflict
@@ -31,10 +30,10 @@ def _home(parent: LocalSession, *, create: bool = False) -> Path:
     with local.directory(path) as folder:
         if create:
             try:
-                os.mkdir("children", mode=0o700, dir_fd=folder)
+                _files.mkdir("children", dir_fd=folder)
             except FileExistsError:
                 pass
-            os.fsync(folder)
+            _files.sync(folder)
         with local.directory("children", parent=folder):
             return path / "children"
 

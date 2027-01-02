@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, NamedTuple
 from uuid import uuid4
 
-from . import local, packing, storage, wire
+from . import _files, local, packing, retention, storage, wire
 from .checkpoint import State
 from .projection import Conflict, Projection
 from .records import Cursor, FileId, Ref, Revised, _Frozen
@@ -261,6 +261,8 @@ def publish(snapshot: local.Snapshot, view: Projection) -> local.Snapshot:
     Caller holds ownership, exclusive retention guard and checkpoint lock.
     Never sweep on failure: a replace or final sync may be indeterminate.
     """
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("journal compaction requires local POSIX or Windows storage")
     manifest, data, segment, retained = _encode(snapshot, view)
     assert manifest.baseline is not None and manifest.tip is not None
     pointer = manifest.encoded()
@@ -268,23 +270,23 @@ def publish(snapshot: local.Snapshot, view: Projection) -> local.Snapshot:
         raise ValueError("oversized retained manifest")
 
     path = snapshot.path
-    with local.directory(path) as folder, storage._staging(path) as tmp:
+    with retention._tree(path) as (_, _, folder), storage._staging(path) as tmp:
         staged = storage._stage(Path(tmp), data)
         marker = storage._stage(Path(tmp), segment)
         replacement = storage._stage(Path(tmp), pointer)
         if local.read_manifest(folder, path.name) != snapshot.manifest:
             raise Conflict("published manifest changed during retention")
         try:
-            os.mkdir("baselines", mode=0o700, dir_fd=folder)
+            _files.mkdir("baselines", dir_fd=folder)
         except FileExistsError:
             pass
         with local.directory("baselines", parent=folder) as baselines:
-            os.link(staged, manifest.baseline.ref.digest, dst_dir_fd=baselines)
-            os.fsync(baselines)
-        os.fsync(folder)  # Make the directory itself durable before the cut.
+            _files.link(staged, manifest.baseline.ref.digest, dst_dir_fd=baselines)
+            _files.sync(baselines)
+        _files.sync(folder)  # Make the directory itself durable before the cut.
         with local.directory("journal", parent=folder) as segments:
-            os.link(marker, packing.filename(manifest.tip), dst_dir_fd=segments)
-            os.fsync(segments)
+            _files.link(marker, packing.filename(manifest.tip), dst_dir_fd=segments)
+            _files.sync(segments)
 
         # Verify the complete staged graph by the normal cold-open path.
         prepared = local._load(path, folder, manifest, use_checkpoint=False)
@@ -295,8 +297,8 @@ def publish(snapshot: local.Snapshot, view: Projection) -> local.Snapshot:
         if local.read_manifest(folder, path.name) != snapshot.manifest:
             raise Conflict("published manifest changed during retention")
         try:
-            os.replace(replacement, "session.json", dst_dir_fd=folder)
-            os.fsync(folder)
+            _files.replace(replacement, "session.json", dst_dir_fd=folder)
+            _files.sync(folder)
         except OSError as exc:
             raise storage.Uncertain("retention durability requires reconciliation") from exc
     return prepared

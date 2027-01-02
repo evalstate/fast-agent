@@ -44,9 +44,7 @@ class Managed:
 
     def __init__(self, session: Session, agent: LlmAgent) -> None:
         self.session = session
-        journal = session.journal
-        assert journal is not None
-        self.journal = journal
+        self.journal = session.journal
         self.agent = agent
         self.name = agent.name
         self.paused = False
@@ -285,7 +283,10 @@ async def admitted(
                     await turn.before(None, messages)
                 yield turn
                 if direct:
-                    await turn.response(None, agent.message_history[-1])
+                    history = agent.message_history
+                    if not history:
+                        raise ValueError("inference did not append to the admitted history")
+                    await turn.response(None, history[-1])
             except (Exception, asyncio.CancelledError, KeyboardInterrupt) as exc:
                 if not live.paused and live.history.head().in_progress:
                     cancelled = isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt))

@@ -1,31 +1,60 @@
 # Sessions
 
-On POSIX, fast-agent saves new sessions in a **v9 journal** under
-`.fast-agent/sessions-v9/`. Use a private, local filesystem with POSIX
-locking, atomic rename and sync support. Do not share a writable session
-tree between users or machines. A session has one writer. Use the same
-workspace, home and format for the CLI, ACP client and `hc` workers.
+fast-agent saves sessions in a **v9 journal** under `.fast-agent/sessions-v9/`
+on POSIX and Windows. There is no format switch. Remove `FAST_AGENT_SESSION_FORMAT`
+and `FAST_AGENT_WINDOWS_JOURNAL_PREVIEW` from old launch scripts.
 
-On other platforms the default is v8 (`.fast-agent/sessions/`). Explicit v9
-requires POSIX. If you disable `session_history` or run without a home,
-there is no persistent journal to rewind. See [configuration](../ref/config_file.md#session-history).
+Use the same workspace and home for the CLI, ACP client and `hc` workers.
+A session has one writer. Use a private, local filesystem; do not share a
+writable store between users or machines. On POSIX, the filesystem must
+support locks, hard links, atomic rename and directory sync. In WSL, use
+the Linux filesystem rather than a mounted Windows drive.
 
+If you disable `session_history` or run without a home, there is no
+persistent journal to rewind. See [configuration](../ref/config_file.md#session-history).
 For [ATIF v2](atif.md) capture, `go --atif2 PATH` turns off session
 recording for that run. Add `--atif2-with-session` to save both. A trace
 is not a resumable session.
 
+## Native Windows
+
+Use a standard (non-elevated) terminal and a private home on a fixed local
+NTFS or ReFS volume with hard links and POSIX rename support. Avoid network
+shares, cloud-synced directories, junctions and live WSL stores. Keep the
+home path short if Windows long paths are disabled. If a storage check
+fails, fix the location or permissions; fast-agent won't fall back to v8.
+
+Native tests cover process termination, not sudden power loss. Use full
+IDs for journal maintenance. Local PTC execution
+and helper activation remain unavailable on Windows. Sessions with persisted
+helpers may need to be migrated on their original host.
+
 ## Resume or import an older session
 
-On POSIX, **migrate once** in the original workspace and home. Close older
-fast-agent processes first. Preview the plan, review the skipped sessions,
-then apply it:
+Close older fast-agent processes. In the original workspace and home, use
+your usual command:
+
+```bash
+fast-agent --resume aBc123
+```
+
+The CLI looks in v9 first. If the ID or unique short label is missing, it
+can copy **one** eligible checkpoint from `.fast-agent/sessions/` and
+continue under the same ID. It reports the copy on stderr. Bare `--resume`
+prefers a resumable journal and only looks for the latest older session
+when there is none. If the choice is ambiguous, use the full ID.
+
+To review all older sessions, or to use them with ACP or a pinned terminal,
+preview the plan and then apply it:
 
 ```bash
 fast-agent session migrate
 fast-agent session migrate --apply
 fast-agent export --list
-fast-agent --resume aBc123
 ```
+
+If interrupted, rerun the command with the original files still in place.
+Reconnect clients using the new journal identity rather than a stale pointer.
 
 Migration copies eligible checkpoints into v9 **under the same IDs**.
 It does not rewrite the originals or overwrite an existing journal.
@@ -36,11 +65,9 @@ and unverifiable checkpoints are skipped rather than silently reduced to
 partial histories. For individual exceptions see
 [Make a separate copy](#make-a-separate-copy) below.
 
-`--resume` (including bare `--resume` for the latest chat) only opens the
-active store. It never imports a session on a miss. Don't continue using
-the old writer after migration: the copies do not sync. Keep the old files
-as backups until you have checked the new sessions. Deleting a v9 session
-does not remove the old files.
+Keep the old files as backups until you have checked the new sessions.
+Deleting a v9 session does not remove the old files. Do not keep using an
+older fast-agent to write to the originals: **the two copies do not sync**.
 
 Use `fast-agent export --list` to see current labels. A label such as
 `j19b04d` is `j` plus the first six characters of a v9 UUID. For example,

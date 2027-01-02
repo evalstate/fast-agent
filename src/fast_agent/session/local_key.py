@@ -12,6 +12,11 @@ from typing import Literal
 
 def checkpoint_key(purpose: Literal["ptc", "journal"], *, create: bool) -> bytes:
     if os.name != "posix":
+        # PTC keys remain POSIX-only.
+        if purpose == "journal" and os.name == "nt":
+            from ._windows_key import journal_key
+
+            return journal_key(create=create)
         raise ValueError("checkpoint keys require local POSIX execution")
     root = Path(os.environ.get("XDG_STATE_HOME", ""))
     if not root.is_absolute():

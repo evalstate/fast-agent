@@ -1,9 +1,4 @@
-"""Targeted boundary regression contracts for Phase-1 session storage (WP-0.3).
-
-Covers INV-1, INV-3, INV-10, P0-3..P0-6, P1-3, P1-5, P1-6, and P1-7 without importing
-the legacy compatibility info type so these contracts remain valid across
-WP-1, WP-2, and WP-3.
-"""
+"""Boundary regression contracts for journal-backed sessions and their hosts."""
 
 from __future__ import annotations
 
@@ -11,12 +6,11 @@ import asyncio
 import json
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
-from mcp_types import TextContent
 
 import fast_agent.integrations.herdr_session as herdr_session_mod
 import fast_agent.ui.live.command_io as live_command_io_mod
@@ -34,20 +28,14 @@ from fast_agent.context import Context, initialize_context
 from fast_agent.core.fastagent import AgentInstance
 from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt import Prompt
-from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_serialization import save_json
 from fast_agent.mcp.types import McpAgentProtocol
 from fast_agent.session import (
     NonResumableSessionError,
     Session,
-    SessionAgentSnapshot,
     SessionBusyError,
     SessionClosedError,
-    SessionContinuationSnapshot,
-    SessionExecutionSnapshot,
     SessionHydrator,
     SessionManager,
-    SessionMetadataSnapshot,
     SessionRequestSettingsSnapshot,
     SessionSnapshot,
     SessionTraceExporter,
@@ -60,6 +48,8 @@ from fast_agent.session import (
     set_session_manager,
 )
 from fast_agent.session.identity import SessionSaveContext, resolve_session_for_save
+from fast_agent.session.inspection import inspect_session
+from fast_agent.session.journal.local import CorruptJournal
 from fast_agent.session.snapshot import SessionTerminalAttachmentSnapshot
 from fast_agent.session.trace_export_errors import (
     InvalidSessionExportTargetError,
@@ -81,7 +71,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
-    from fast_agent.session.format import SessionVersion
+    from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
 
 # ---------------------------------------------------------------------------
@@ -120,13 +110,11 @@ def _make_manager(
     *,
     env_name: str = ".fast-agent",
     retain_multiple: bool = False,
-    session_format: SessionVersion | None = None,
 ) -> SessionManager:
     return SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / env_name,
         retain_multiple=retain_multiple,
-        session_format=session_format,
     )
 
 
@@ -321,52 +309,33 @@ def test_inv1_legacy_naive_session_json_normalizes_to_aware_utc(
 
 
 @pytest.mark.asyncio
-async def test_inv1_find_interrupted_terminal_session_mixed_timestamps(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path, session_format=8)
-    agent = _SimpleHistoryAgent()
+async def test_inv1_find_interrupted_terminal_session_uses_activity_fallback(
+    tmp_path: Path,
+) -> None:
+    manager = _make_manager(tmp_path)
+    try:
+        newest_id = "newest-binding"
+        for sid, updated_at in (
+            (newest_id, datetime(2026, 12, 12, 12, tzinfo=timezone.utc)),
+            ("older-binding", None),
+        ):
+            session = manager.create_session_with_id(sid)
+            await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent()))
 
-    s1 = manager.create_session()
-    await s1.save_history(cast("AgentProtocol", agent))
-    s1_id = _session_id(s1)
-    await _close_cleanly(manager, s1)
+            def _stamp(snap: SessionSnapshot) -> None:
+                snap.last_activity = datetime(2026, 12, 10, 10, tzinfo=timezone.utc)
+                snap.execution.terminal_attachment = SessionTerminalAttachmentSnapshot(
+                    terminal_id="term-mixed", active=True, updated_at=updated_at
+                )
 
-    s2 = manager.create_session()
-    await s2.save_history(cast("AgentProtocol", agent))
-    s2_id = _session_id(s2)
-    await _close_cleanly(manager, s2)
+            session.patch_snapshot(_stamp)
+            session.abort()
 
-    # Session 1 has a strictly newer aware UTC terminal_attachment.updated_at.
-    snap1 = _read_snapshot(manager, s1_id)
-    assert snap1 is not None
-    snap1.execution.terminal_attachment = SessionTerminalAttachmentSnapshot(
-        terminal_id="term-mixed",
-        active=True,
-        updated_at=datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc),
-    )
-    (manager.base_dir / s1_id / "session.json").write_text(
-        snap1.model_dump_json(indent=2),
-        encoding="utf-8",
-    )
-
-    # Session 2 has updated_at=None (falls back to last_activity) with older naive ISO timestamps.
-    snap2 = _read_snapshot(manager, s2_id)
-    assert snap2 is not None
-    snap2.execution.terminal_attachment = SessionTerminalAttachmentSnapshot(
-        terminal_id="term-mixed",
-        active=True,
-        updated_at=None,
-    )
-    raw2 = json.loads(snap2.model_dump_json())
-    raw2["created_at"] = "2026-12-10T10:00:00"
-    raw2["last_activity"] = "2026-12-10T10:00:00"
-    (manager.base_dir / s2_id / "session.json").write_text(
-        json.dumps(raw2, indent=2),
-        encoding="utf-8",
-    )
-
-    found = manager.find_interrupted_terminal_session("term-mixed")
-    assert found is not None
-    assert _session_id(found) == s1_id
+        found = manager.find_interrupted_terminal_session("term-mixed")
+        assert found is not None
+        assert found.session_id == newest_id
+    finally:
+        manager.close()
 
 
 @pytest.mark.asyncio
@@ -381,18 +350,18 @@ async def test_inv1_format_session_entries_renders_local_wall_clock_time(
     monkeypatch.setenv("TZ", "America/New_York")
     time.tzset()
     try:
-        manager = _make_manager(tmp_path, session_format=8)
+        manager = _make_manager(tmp_path)
         session = manager.create_session()
         await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent()))
-        sid = _session_id(session)
-        await _close_cleanly(manager, session)
 
         # Persist an explicit UTC timestamp: 15:30 UTC == 10:30 EST (UTC-5 in December).
-        session_json = manager.base_dir / sid / "session.json"
-        raw = json.loads(session_json.read_text(encoding="utf-8"))
-        raw["created_at"] = "2026-12-11T15:30:00+00:00"
-        raw["last_activity"] = "2026-12-11T15:30:00+00:00"
-        session_json.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        def stamp(snapshot: SessionSnapshot) -> None:
+            snapshot.created_at = snapshot.last_activity = datetime(
+                2026, 12, 11, 15, 30, tzinfo=timezone.utc
+            )
+
+        session.patch_snapshot(stamp)
+        await session.close_cleanly()
 
         listed = manager.list_sessions(include_empty=False)
         assert len(listed) == 1
@@ -419,7 +388,7 @@ async def test_inv1_format_session_entries_renders_local_wall_clock_time(
 
 @pytest.mark.asyncio
 async def test_p1_3_ordinal_index_parity_with_empty_startup_session(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path, session_format=8)
+    manager = _make_manager(tmp_path)
 
     # Session A: persisted history.
     session_a = manager.create_session()
@@ -432,14 +401,8 @@ async def test_p1_3_ordinal_index_parity_with_empty_startup_session(tmp_path: Pa
     id_b = _session_id(session_b)
     await _close_cleanly(manager, session_b)
 
-    # Guarantee B sorts newer than A in raw directory listing.
-    now = datetime.now(timezone.utc)
-    for sid, ts in ((id_a, now - timedelta(minutes=5)), (id_b, now)):
-        p = manager.base_dir / sid / "session.json"
-        raw = json.loads(p.read_text(encoding="utf-8"))
-        raw["created_at"] = ts.isoformat()
-        raw["last_activity"] = ts.isoformat()
-        p.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    # Session B sorts newer, but display and ordinal resolution must both hide it.
+    assert manager.list_sessions()[0].session_id == id_b
 
     summary = build_session_list_summary(manager=manager)
     assert len(summary.entry_summaries) == 1
@@ -470,46 +433,21 @@ async def test_p1_3_ordinal_index_parity_with_empty_startup_session(tmp_path: Pa
 async def test_p1_5_hydrator_preserves_resolved_prompt_and_syncs_system_prompt(
     tmp_path: Path,
 ) -> None:
-    manager = _make_manager(tmp_path, session_format=8)
+    manager = _make_manager(tmp_path)
     seeded = manager.create_session()
-    sid = _session_id(seeded)
-    session_dir = seeded.directory
-    await _close_cleanly(manager, seeded)
-
-    history_file = "history_custom.json"
-    save_json(
-        [
-            PromptMessageExtended(role="user", content=[TextContent(type="text", text="hi")]),
-            PromptMessageExtended(
-                role="assistant", content=[TextContent(type="text", text="hello")]
-            ),
-        ],
-        str(session_dir / history_file),
+    saved = _SimpleHistoryAgent("custom", [Prompt.user("hi"), Prompt.assistant("hello")])
+    await seeded.save_history(
+        cast("AgentProtocol", saved), resolved_prompts={"custom": "saved resolved prompt"}
     )
 
-    now = datetime.now(timezone.utc)
-    snapshot = SessionSnapshot(
-        session_id=sid,
-        created_at=now,
-        last_activity=now,
-        continuation=SessionContinuationSnapshot(
-            active_agent="custom",
-            agents={
-                "custom": SessionAgentSnapshot(
-                    history_file=history_file,
-                    resolved_prompt="saved resolved prompt",
-                    model="passthrough",
-                    request_settings=SessionRequestSettingsSnapshot(temperature=0.25),
-                )
-            },
-        ),
-    )
-    (session_dir / "session.json").write_text(
-        snapshot.model_dump_json(indent=2),
-        encoding="utf-8",
-    )
+    def stamp(snapshot: SessionSnapshot) -> None:
+        entry = snapshot.continuation.agents["custom"]
+        entry.model_spec = "passthrough"
+        entry.request_settings = SessionRequestSettingsSnapshot(temperature=0.25)
 
-    loaded = manager.load_session(sid)
+    seeded.patch_snapshot(stamp)
+    await seeded.close_cleanly()
+    loaded = manager.load_session(seeded.session_id)
     assert loaded is not None
     agent = _NonDecoratorPromptAgent("custom")
     try:
@@ -520,6 +458,7 @@ async def test_p1_5_hydrator_preserves_resolved_prompt_and_syncs_system_prompt(
         )
         assert result.restored_prompts["custom"] == "saved resolved prompt"
         assert agent.model_restored_to == "passthrough"
+        assert agent.message_history == saved.message_history
         assert agent.instruction == "saved resolved prompt"
         assert agent.config.default_request_params is not None
         assert agent.config.default_request_params.system_prompt == "saved resolved prompt"
@@ -897,12 +836,13 @@ async def test_p0_4_session_runtime_replace_existing_replaces_owned_session(
     tmp_path: Path,
 ) -> None:
     acp_id = "acp-replace-owned"
-    manager = _make_manager(tmp_path, retain_multiple=True, session_format=8)
+    manager = _make_manager(tmp_path, retain_multiple=True)
     try:
         original = manager.create_session_with_id(acp_id)
         original.set_title("Old Title")
         await original.save_history(cast("AgentProtocol", _SimpleHistoryAgent("main")))
-        assert (original.directory / "history_main.json").exists()
+        first = inspect_session(original.directory)
+        assert first.messages("main")
         assert _owns_session(manager, original) is True
 
         runtime = SessionManagerCommandRuntime(explicit_manager=manager)
@@ -911,7 +851,9 @@ async def test_p0_4_session_runtime_replace_existing_replaces_owned_session(
             session_id=acp_id,
             replace_existing=True,
         )
-        assert not (replaced.directory / "history_main.json").exists()
+        replacement = inspect_session(replaced.directory)
+        assert replacement.instance != first.instance
+        assert not replacement.agent_names
         snap = _session_snapshot(replaced)
         assert snap.metadata.title != "Old Title"
         assert _owns_session(manager, replaced) is True
@@ -1284,56 +1226,33 @@ async def test_inv10_live_session_mutations_emit_report_current_session(
 # ---------------------------------------------------------------------------
 
 
-def test_p1_7_trace_exporter_refuses_history_file_outside_session_dir(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path, session_format=8)
-    session = manager.create_session()
-    sid = _session_id(session)
-    _abort_or_release(manager, session)
+@pytest.mark.asyncio
+async def test_trace_exporter_refuses_symlinked_journal_object(tmp_path: Path) -> None:
+    manager = _make_manager(tmp_path)
+    try:
+        session = manager.create_session()
+        await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent("main")))
+        [ref] = session.journal.view.agents["main"].head().root.messages
+        await session.close_cleanly()
+        source = session.directory / "objects" / ref.digest
+        outside = source.rename(tmp_path / "outside")
+        source.symlink_to(outside)
 
-    outside_history = tmp_path / "outside.json"
-    save_json(
-        [
-            Prompt.user("secret"),
-            Prompt.assistant("leaked"),
-        ],
-        str(outside_history),
-    )
-
-    rel_escape = os.path.relpath(outside_history, session.directory)
-    assert rel_escape.startswith("..")
-
-    now = datetime.now(timezone.utc)
-    snapshot = SessionSnapshot(
-        session_id=sid,
-        created_at=now,
-        last_activity=now,
-        metadata=SessionMetadataSnapshot(title="escape-test"),
-        continuation=SessionContinuationSnapshot(
-            active_agent="main",
-            agents={"main": SessionAgentSnapshot(history_file=rel_escape)},
-        ),
-        execution=SessionExecutionSnapshot(),
-    )
-    (session.directory / "session.json").write_text(
-        snapshot.model_dump_json(indent=2),
-        encoding="utf-8",
-    )
-
-    exporter = SessionTraceExporter(session_manager=manager)
-    with pytest.raises((SessionExportReadError, InvalidSessionExportTargetError)):
-        exporter.export(
-            ExportRequest(
-                target=sid,
-                agent_name="main",
-                format="codex",
-                output_path=tmp_path / "out.jsonl",
+        output = tmp_path / "out.jsonl"
+        with pytest.raises((SessionExportReadError, InvalidSessionExportTargetError)):
+            SessionTraceExporter(session_manager=manager).export(
+                ExportRequest(
+                    target=session.session_id, agent_name="main", format="codex", output_path=output
+                )
             )
-        )
+        assert not output.exists()
+    finally:
+        manager.close()
 
 
 @pytest.mark.asyncio
 async def test_p1_7_trace_exporter_tolerates_corrupt_trajectory_json(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path, session_format=8)
+    manager = _make_manager(tmp_path)
     session = manager.create_session()
     await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent("main")))
     sid = _session_id(session)
@@ -1457,9 +1376,10 @@ def test_p0_1_delete_session_refuses_store_infra_symlinks_and_non_sessions(
 
 
 @pytest.mark.asyncio
-async def test_p0_2_acp_scoped_resume_and_non_activating_load(tmp_path: Path) -> None:
-    # Only v8 supports importing another session's history into a running ACP tab.
-    manager = _make_manager(tmp_path, retain_multiple=True, session_format=8)
+async def test_acp_cross_session_resume_requires_client_load_and_non_activating_load_is_scoped(
+    tmp_path: Path,
+) -> None:
+    manager = _make_manager(tmp_path, retain_multiple=True)
     try:
         # Seed an unowned persisted session s-saved on disk.
         saved = manager.create_session_with_id("s-saved")
@@ -1496,22 +1416,14 @@ async def test_p0_2_acp_scoped_resume_and_non_activating_load(tmp_path: Path) ->
             primary_agent_name="main",
         )
 
-        # acp-1 resumes unowned s-saved: hydrates agent1, keeps acp-2 intact & current,
-        # and does NOT retain an owner lease on s-saved.
-        response = await handle_session(handler1, "resume s-saved")
-        assert "Resumed session:" in response
-        assert len(agent1.message_history) == 2
-        assert _session_id(manager.current_session) == "acp-2"
-        assert manager.owns_session("acp-2")
-        assert s2.directory.exists()
-        assert not manager.owns_session("s-saved")
-        assert not manager.is_session_owned("s-saved")
-
-        # acp-1 trying to resume active sibling acp-2 must fail cleanly with busy error.
-        busy_response = await handle_session(handler1, "resume acp-2")
-        assert "active" in busy_response.lower() or "busy" in busy_response.lower()
-        assert _session_id(manager.current_session) == "acp-2"
-        assert manager.owns_session("acp-2")
+        # ACP cannot import a different journal into a running tab, even if unowned.
+        for target in ("s-saved", "acp-2"):
+            response = await handle_session(handler1, f"resume {target}")
+            assert "Load Session" in response
+            assert not agent1.message_history
+            assert manager.current_session is s2
+            assert manager.owns_session(s1) and manager.owns_session(s2)
+            assert not manager.is_session_owned("s-saved")
     finally:
         manager.close()
 
@@ -1622,7 +1534,7 @@ async def test_p1_4_replace_existing_checks_deletion_and_preserves_history_on_bu
 
 
 @pytest.mark.asyncio
-async def test_p1_5_acp_teardown_releases_dynamically_acquired_lease(tmp_path: Path) -> None:
+async def test_acp_teardown_releases_only_its_registered_handle(tmp_path: Path) -> None:
     from fast_agent.acp.server.agent_acp_server import AgentACPServer
     from fast_agent.acp.server.models import ACPSessionState
 
@@ -1635,7 +1547,10 @@ async def test_p1_5_acp_teardown_releases_dynamically_acquired_lease(tmp_path: P
         ctx.acp = cast("Any", SimpleNamespace(session_id=acp_id))
         parent_agent = SimpleNamespace(name="parent", context=ctx)
 
-        # Dynamically acquire acp_id via _create_child_session while persisted_session stays None.
+        persisted = manager.create_session_with_id(acp_id)
+        sibling = manager.create_session_with_id("another-tab")
+        assert manager.current_session is sibling
+
         child = _create_child_session(
             cast("Any", parent_agent),
             alias_slug="worker",
@@ -1643,8 +1558,8 @@ async def test_p1_5_acp_teardown_releases_dynamically_acquired_lease(tmp_path: P
             task_preview="child work",
         )
         assert child is not None
-        await _close_cleanly(manager, child)
-        assert manager.owns_session(acp_id)
+        await child.close_cleanly()
+        assert manager.owns_session(persisted)
 
         instance = AgentInstance(
             app=cast("Any", StaticAgentProvider({})),
@@ -1654,7 +1569,7 @@ async def test_p1_5_acp_teardown_releases_dynamically_acquired_lease(tmp_path: P
         state = ACPSessionState(
             session_id=acp_id,
             instance=instance,
-            persisted_session=None,
+            persisted_session=persisted,
             session_manager=manager,
         )
 
@@ -1662,6 +1577,7 @@ async def test_p1_5_acp_teardown_releases_dynamically_acquired_lease(tmp_path: P
         await AgentACPServer._cleanup_session_state(server, acp_id, state)
 
         assert not manager.owns_session(acp_id)
+        assert manager.owns_session(sibling)
         # Second SessionManager must immediately be able to load acp_id.
         loaded = other_manager.load_session(acp_id)
         assert loaded is not None
@@ -1743,71 +1659,31 @@ def test_p1_7_cross_loop_close_cleanly_waits_for_metadata_and_pointer_cleanup(
         manager.close()
 
 
-def test_p1_8_fork_session_rejects_escaping_and_symlinked_files(tmp_path: Path) -> None:
-    manager = _make_manager(tmp_path, session_format=8)
+@pytest.mark.asyncio
+async def test_fork_rejects_symlinked_journal_object_before_publication(tmp_path: Path) -> None:
+    manager = _make_manager(tmp_path)
     try:
-        outside_file = tmp_path / "outside.json"
-        outside_file.write_text('{"secret": true}', encoding="utf-8")
+        source = manager.create_session()
+        await source.save_history(cast("AgentProtocol", _SimpleHistoryAgent("main")))
+        [ref] = source.journal.view.agents["main"].head().root.messages
+        source.abort()
+        message = source.directory / "objects" / ref.digest
+        external = message.rename(tmp_path / "external")
+        message.symlink_to(external)
 
-        # Case 1: Snapshot history_file traverses outside source_dir.
-        s1 = manager.create_session()
-        s1_id = _session_id(s1)
-        s1.patch_snapshot(
-            lambda snap: snap.continuation.agents.__setitem__(
-                "main",
-                SessionAgentSnapshot(history_file="../outside.json"),
-            )
-        )
-        manager.release_session(s1_id)
-
-        with pytest.raises(ValueError, match="traverse"):
-            manager.fork_session(s1_id)
-
-        staging_root = manager.base_dir / ".staging"
-        assert not staging_root.exists() or list(staging_root.iterdir()) == []
-
-        # Case 2: Symlinked history file inside source_dir pointing outside.
-        s2 = manager.create_session()
-        s2_id = _session_id(s2)
-        (s2.directory / "history_main.json").symlink_to(outside_file)
-        s2.patch_snapshot(
-            lambda snap: snap.continuation.agents.__setitem__(
-                "main",
-                SessionAgentSnapshot(history_file="history_main.json"),
-            )
-        )
-        manager.release_session(s2_id)
-
-        with pytest.raises(ValueError, match="symlink"):
-            manager.fork_session(s2_id)
-
-        assert not staging_root.exists() or list(staging_root.iterdir()) == []
-
-        # Case 3: Symlinked PTC store file pointing outside.
-        s3 = manager.create_session()
-        s3_id = _session_id(s3)
-        (s3.directory / "ptc.json").symlink_to(outside_file)
-        s3.patch_snapshot(
-            lambda snap: snap.continuation.agents.__setitem__(
-                "main",
-                SessionAgentSnapshot(ptc_store_file="ptc.json"),
-            )
-        )
-        manager.release_session(s3_id)
-
-        with pytest.raises(ValueError, match="symlink"):
-            manager.fork_session(s3_id)
-
-        assert not staging_root.exists() or list(staging_root.iterdir()) == []
+        directories = set(manager.base_dir.iterdir())
+        with pytest.raises(CorruptJournal):
+            manager.fork_session(source.session_id)
+        assert set(manager.base_dir.iterdir()) == directories
     finally:
         manager.close()
 
 
 @pytest.mark.asyncio
-async def test_p1_9_p1_10_atif_export_skips_symlinks_and_malformed_trajectories(
+async def test_atif_ignores_detached_trajectories_and_symlinked_children(
     tmp_path: Path,
 ) -> None:
-    manager = _make_manager(tmp_path, session_format=8)
+    manager = _make_manager(tmp_path)
     try:
         session = manager.create_session()
         await session.save_history(cast("AgentProtocol", _SimpleHistoryAgent("main")))
@@ -1881,9 +1757,7 @@ async def test_p1_9_p1_10_atif_export_skips_symlinks_and_malformed_trajectories(
         exported = json.loads(output_path.read_text(encoding="utf-8"))
         assert exported["steps"]
         sub_ids = [sub["trajectory_id"] for sub in exported.get("subagent_trajectories", [])]
-        assert "traj-good" in sub_ids
-        assert "traj-bad" not in sub_ids
-        assert "traj-evil" not in sub_ids
+        assert sub_ids == []
     finally:
         manager.close()
 

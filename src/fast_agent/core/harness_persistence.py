@@ -55,7 +55,6 @@ class FileHarnessSessionPersistence:
         default_agent_name: str | None,
     ) -> object | None:
         from fast_agent.core.exceptions import AgentConfigError
-        from fast_agent.core.logging.logger import get_logger
         from fast_agent.session import SessionHydrator
         from fast_agent.session.session_manager import SessionManager
         from fast_agent.session.snapshot import SessionChildLinkSnapshot
@@ -72,7 +71,6 @@ class FileHarnessSessionPersistence:
                 raise AgentConfigError("Cannot resume an existing session as a new hc child.")
             parent_manager = SessionManager(
                 home_override=self.hc_parent.home_dir,
-                session_format=self.hc_parent.format_version,
                 surface="harness",
             )
             child_link = SessionChildLinkSnapshot(
@@ -99,20 +97,14 @@ class FileHarnessSessionPersistence:
                 created_hc_child = True
             except Exception as exc:
                 parent_manager.close()
-                if self.hc_parent.format_version == 9:
-                    raise AgentConfigError(
-                        "Cannot attach hc worker to the selected parent session."
-                    ) from exc
-                get_logger(__name__).debug(
-                    "Falling back to top-level session after hc child creation failure",
-                    data={"parent_session_id": self.hc_parent.parent_session_id, "error": str(exc)},
-                )
+                raise AgentConfigError(
+                    "Cannot attach hc worker to the selected parent session."
+                ) from exc
 
         if manager is None or persisted_session is None:
             manager = SessionManager(
                 home_override=self.home,
                 surface="harness",
-                session_format=self.hc_parent.format_version if self.hc_parent else None,
             )
             if expected_instance is not None:
                 # Resume is load-only. Check the pin under ownership before attaching any state.

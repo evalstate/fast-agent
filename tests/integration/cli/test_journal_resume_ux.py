@@ -1,4 +1,4 @@
-"""Offline, fresh-process resume from a real v8 passthrough session."""
+"""Offline, fresh-process resume from a frozen v8 passthrough session."""
 
 from __future__ import annotations
 
@@ -7,17 +7,15 @@ import re
 import socket
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
-from typer.testing import CliRunner
 
-from fast_agent.cli.main import app
 from fast_agent.session.journal import application, catalog
 from tests.integration.cli.terminal import TIMEOUT
 from tests.integration.cli.terminal import cli as _cli  # noqa: F401
+from tests.support.legacy_session import write_legacy_session
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -25,28 +23,7 @@ if TYPE_CHECKING:
 
     from tests.integration.cli.terminal import _Cli
 
-pytestmark = [
-    pytest.mark.integration,
-    pytest.mark.skipif(os.name != "posix", reason="local journal requires POSIX storage"),
-]
-
-
-def _pinned(version: str, *args: str, missing: bool = False) -> str:
-    """Keep setup and explicit-store controls in process."""
-    # The CLI closes its own loop; don't give it pytest-asyncio's fixture loop.
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        result = worker.submit(
-            CliRunner().invoke,
-            app,
-            ["--no-update-check", *args],
-            env={"FAST_AGENT_SESSION_FORMAT": version},
-            catch_exceptions=False,
-        ).result()
-    if missing:
-        assert result.exit_code == 1 and "Session not found" in result.stderr, result.output
-    else:
-        assert result.exit_code == 0, result.output
-    return result.stdout
+pytestmark = pytest.mark.integration
 
 
 def _invoke(cli: _Cli, *args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
@@ -80,16 +57,36 @@ def legacy(cli: _Cli, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     (cli.cwd / "sitecustomize.py").write_text(
         "import sys\n"
         "def offline(event, args):\n"
+        # Windows asyncio builds its self-pipe with a loopback socket pair.
+        "    if sys.platform == 'win32' and event == 'socket.connect':\n"
+        "        if args[1][0] in ('127.0.0.1', '::1'):\n"
+        "            return\n"
         "    if event in {'socket.connect', 'socket.getaddrinfo', 'socket.sendto'}:\n"
         "        raise AssertionError('unexpected network access: ' + event)\n"
         "sys.addaudithook(offline)\n"
     )
     cli.env["PYTHONPATH"] = str(cli.cwd)
+    cli.env["XDG_STATE_HOME"] = str(cli.cwd / "state")
+    if os.name == "nt":
+        cli.env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        cli.env["LOCALAPPDATA"] = str(cli.cwd / "local")
+        cli.env["TEMP"] = cli.env["TMP"] = str(cli.cwd)
+
     # The terminal fixture allowlists the environment and isolates HOME and XDG.
     with patch.dict(os.environ, cli.env, clear=True):
-        _pinned("8", "go", "--model", "passthrough", "-m", "original")
-        [snapshot] = (cli.cwd / ".fast-agent/sessions").glob("*/session.json")
-        yield snapshot.parent
+        original = write_legacy_session(
+            cli.cwd / ".fast-agent", cli.cwd, "2601010000-aBc123", text="original"
+        )
+        if os.name == "nt":
+            # Editor terminals can spell the same local drive with either case.
+            metadata = original / "session.json"
+            metadata.write_text(
+                metadata.read_text(encoding="utf-8").replace(
+                    cli.cwd.drive, cli.cwd.drive.swapcase()
+                ),
+                encoding="utf-8",
+            )
+        yield original
 
 
 def _contents(directory: Path) -> dict[Path, bytes]:
@@ -109,19 +106,17 @@ def _assert_turns(saved: catalog.Pinned, *turns: str) -> None:
 
 
 @pytest.mark.parametrize("selector", ["full", "suffix", "latest"])
-def test_resume_requires_explicit_migration(cli: _Cli, legacy: Path, selector: str) -> None:
+def test_resume_copies_once_without_changing_legacy(cli: _Cli, legacy: Path, selector: str) -> None:
     before = _contents(legacy)
     target = {"full": [legacy.name], "suffix": [legacy.name[-6:]], "latest": []}[selector]
-    missing = _invoke(cli, "--resume", *target)
-    assert missing.returncode == 1
-    assert "session migrate" in " ".join(missing.stderr.split())
-    assert not list((cli.cwd / ".fast-agent/sessions-v9").glob("*/session.json"))
-    _run(cli, "session", "migrate", "--apply")
     if selector == "latest":
-        assert _run(cli, "--resume", stdin="first\n/exit\n") == "first\n"
+        first = _invoke(cli, "--resume", stdin="first\n/exit\n")
     else:
         prefix = ["go"] if selector == "suffix" else []
-        assert _run(cli, *prefix, "--resume", *target, "-m", "first") == "first\n"
+        first = _invoke(cli, *prefix, "--resume", *target, "-m", "first")
+    assert first.returncode == 0, first.stderr
+    assert first.stdout == "first\n"
+    assert "Upgraded legacy session" in first.stderr
     new = _only_journal(cli).snapshot.manifest
     assert new.session_id == legacy.name
 
@@ -132,22 +127,34 @@ def test_resume_requires_explicit_migration(cli: _Cli, legacy: Path, selector: s
     assert _contents(legacy) == before
 
 
+def test_empty_list_points_to_older_sessions_without_copying(cli: _Cli, legacy: Path) -> None:
+    before = _contents(legacy)
+    result = _invoke(cli, "export", "--list")
+    assert result.returncode == 0, result.stderr
+    assert "fast-agent session migrate" in " ".join((result.stdout + result.stderr).split())
+    assert not list((cli.cwd / ".fast-agent/sessions-v9").glob("*/session.json"))
+    assert _contents(legacy) == before
+
+
 def test_disabled_history_explains_why_resume_is_unavailable(cli: _Cli, legacy: Path) -> None:
-    _run(cli, "session", "migrate", "--apply")
-    before = _only_journal(cli).snapshot.manifest
+    before = _contents(legacy)
     (cli.cwd / "fastagent.config.yaml").write_text("session_history: false\n")
     result = _invoke(cli, "--resume", legacy.name)
     assert result.returncode == 1
     assert "session_history: true" in " ".join(result.stderr.split())
-    assert _only_journal(cli).snapshot.manifest == before
-
-
-def test_explicit_format_never_imports(cli: _Cli, legacy: Path) -> None:
-    _pinned("9", "--resume", legacy.name, "-m", "never", missing=True)
-    _pinned("9", "--resume", "-m", "never", missing=True)
-    assert _pinned("8", "--resume", legacy.name, "-m", "direct") == "direct\n"
-    assert b"direct" in (legacy / "history_agent.json").read_bytes()
+    assert _contents(legacy) == before
     assert not list((cli.cwd / ".fast-agent/sessions-v9").glob("*/session.json"))
+
+
+def test_retired_format_setting_cannot_start_a_v8_writer(cli: _Cli, legacy: Path) -> None:
+    before = _contents(legacy)
+    cli.env["FAST_AGENT_SESSION_FORMAT"] = "8"
+    result = _invoke(cli, "--resume", legacy.name, "-m", "continued")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "continued\n"
+    assert "FAST_AGENT_SESSION_FORMAT" in result.stderr
+    _assert_turns(_only_journal(cli), "continued")
+    assert _contents(legacy) == before
 
 
 def test_explicit_import_prints_only_id_and_short_resume_restores_model(
@@ -158,7 +165,6 @@ def test_explicit_import_prints_only_id_and_short_resume_restores_model(
     sid = _only_journal(cli).session_id
     assert re.fullmatch("[0-9a-f]{32}", sid)
     assert output == f"{sid}\n"
-    _pinned("8", "--resume", sid, "-m", "never", missing=True)
     assert _run(cli, "--resume", f"j{sid[:8]}", "-m", "short") == "short\n"
     _assert_turns(_only_journal(cli), "short")
     assert _contents(legacy) == before
@@ -176,6 +182,7 @@ def test_import_by_suffix_start_uses_stdin_and_persists_for_resume(cli: _Cli, le
     assert _contents(legacy) == before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX PTY")
 def test_import_in_terminal_offers_short_command_and_can_decline(cli: _Cli, legacy: Path) -> None:
     with cli.command("session", "journal", "import", legacy.name) as tty:
         tty.expect(b"Start this session now?")

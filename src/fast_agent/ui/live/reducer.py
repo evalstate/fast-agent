@@ -4338,10 +4338,6 @@ class ActivityReducer:
             world.session_id = session_id
         elif session_manager is not None:
             world.session_id = getattr(session_manager.current_session, "session_id", None)
-        if session_manager is not None:
-            world.session_format = getattr(session_manager, "format_version", 9)
-        elif session_id is not None:
-            world.session_format = 9
         if session_title is not None:
             world.session_title = session_title
 

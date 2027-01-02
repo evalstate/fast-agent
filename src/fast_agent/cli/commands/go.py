@@ -902,7 +902,7 @@ def go(
         metavar="[ID]",
         help=(
             "Resume by ID, short label, or latest if omitted. "
-            "For older sessions, run fast-agent session migrate first."
+            "Eligible older sessions are copied once; originals are kept."
         ),
     ),
     workspace: Path | None = CommonAgentOptions.workspace(),

@@ -1,4 +1,3 @@
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -54,7 +53,6 @@ def _usage_provider() -> _AgentProvider:
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "posix", reason="v9 needs POSIX")
 async def test_startup_session_labels_keep_exact_resume_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -64,9 +62,8 @@ async def test_startup_session_labels_keep_exact_resume_targets(
     from tests.support.journal import scripted_agent
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     home = tmp_path / ".fast-agent"
-    manager = SessionManager(cwd=tmp_path, home_override=home, session_format=9)
+    manager = SessionManager(cwd=tmp_path, home_override=home)
     first = "fb12ac5f000000000000000000000000"
     second = "fb12ac62111111111111111111111111"
 

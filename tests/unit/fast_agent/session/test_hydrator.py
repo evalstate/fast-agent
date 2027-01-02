@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import subprocess
-import threading
 from datetime import datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Literal, cast
@@ -13,12 +12,21 @@ from fast_agent.agents.agent_types import AgentConfig
 from fast_agent.agents.llm_agent import LlmAgent
 from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.tool_agent import ToolAgent
+from fast_agent.constants import FAST_AGENT_USAGE
 from fast_agent.context import Context
 from fast_agent.core.agent_capabilities import AgentCapabilityMode, resolve_agent_capability_mode
 from fast_agent.llm.model_factory import ModelFactory
 from fast_agent.llm.provider_types import Provider
 from fast_agent.llm.reasoning_effort import parse_reasoning_setting
 from fast_agent.llm.request_params import RequestParams
+from fast_agent.llm.usage_tracking import (
+    CompletionTokenUsage,
+    PromptTokenUsage,
+    TurnUsage,
+    UsageAccumulator,
+    UsageReport,
+    UsageSchema,
+)
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.session import (
     NonResumableSessionError,
@@ -34,6 +42,8 @@ from fast_agent.session import (
     SessionSnapshot,
 )
 from fast_agent.session.history_agent import HistoryAgent
+from fast_agent.session.journal.local import CorruptJournal
+from fast_agent.session.journal.projection import Conflict
 from fast_agent.session.session_manager import SessionManager
 
 if TYPE_CHECKING:
@@ -46,40 +56,6 @@ if TYPE_CHECKING:
 class _ProviderStub:
     def __init__(self) -> None:
         self.config_name = None
-
-
-class _TurnRecord(str):
-    def model_copy(self, *, deep: bool = False) -> "_TurnRecord":
-        del deep
-        return _TurnRecord(self)
-
-
-class _UsageAccumulator:
-    def __init__(self, turns: list[str] | None = None) -> None:
-        self.turns = [_TurnRecord(turn) for turn in (turns or [])]
-        self.model = None
-        self.last_cache_activity_time = None
-        self.context_window_size = None
-
-    def model_copy(self, *, deep: bool = False) -> "_UsageAccumulator":
-        del deep
-        copied = _UsageAccumulator(list(self.turns))
-        copied.model = self.model
-        copied.last_cache_activity_time = self.last_cache_activity_time
-        copied.context_window_size = self.context_window_size
-        return copied
-
-    def reset(self) -> None:
-        self.turns.clear()
-
-    def set_context_window_size(self, value) -> None:
-        self.context_window_size = value
-
-    def set_context_estimate(self, value: int | None) -> None:
-        self.context_estimate = value
-
-    def get_summary(self) -> dict[str, int]:
-        return {}
 
 
 class _Agent:
@@ -98,7 +74,7 @@ class _Agent:
             use_history=self.config.use_history,
             system_prompt=instruction,
         )
-        self.usage_accumulator = _UsageAccumulator()
+        self.usage_accumulator = UsageAccumulator()
         self.llm = SimpleNamespace(
             usage_accumulator=self.usage_accumulator,
             default_request_params=self.config.default_request_params.model_copy(deep=True),
@@ -218,8 +194,6 @@ async def test_session_shell_restoration_respects_runtime_and_workspace(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        # Only v8 can open a different workspace's session and skip shell restoration.
-        session_format=8 if other_workspace else None,
     )
     metadata = {"cwd": str(tmp_path)}
     if acp_origin:
@@ -238,8 +212,16 @@ async def test_session_shell_restoration_respects_runtime_and_workspace(
         cwd=current_workspace,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=manager.format_version,
     )
+    if other_workspace:
+        try:
+            with pytest.raises(Conflict, match="another workspace"):
+                resumed_manager.load_session(session.session_id)
+        finally:
+            await source.shutdown()
+            manager.close()
+            resumed_manager.close()
+        return
     resumed_session = resumed_manager.load_session(session.session_id)
     assert resumed_session is not None
     runtime = McpAgent(
@@ -257,31 +239,12 @@ async def test_session_shell_restoration_respects_runtime_and_workspace(
     )
     await source.shutdown()
     await runtime.shutdown()
+    manager.close()
+    resumed_manager.close()
 
 
 @pytest.mark.asyncio
-async def test_older_ptc_session_warns_about_missing_bindings(tmp_path: Path) -> None:
-    from fast_agent.config import Settings
-
-    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent", session_format=8)
-    session = manager.create_session()
-    snapshot = session.load_snapshot()
-    snapshot.continuation.agents["worker"] = SessionAgentSnapshot(
-        ptc_enabled=True, model_spec="passthrough"
-    )
-    _write_snapshot(session, snapshot)
-    agent = McpAgent(AgentConfig("worker", skills=[]), context=Context(config=Settings()))
-    try:
-        result = await SessionHydrator().hydrate_session(
-            session=session, agents={"worker": agent}, fallback_agent_name="worker"
-        )
-        assert any(warning.code == "ptc-bindings-missing" for warning in result.warnings)
-    finally:
-        await agent.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_resume_legacy_snapshot_after_ptc_fallback(tmp_path: Path) -> None:
+async def test_resume_restores_ptc_disabled_route_after_ptc_fallback(tmp_path: Path) -> None:
     from unittest.mock import Mock
 
     from acp import AgentSideConnection
@@ -290,7 +253,7 @@ async def test_resume_legacy_snapshot_after_ptc_fallback(tmp_path: Path) -> None
     from fast_agent.config import Settings
     from fast_agent.ptc import PTC_TOOL_NAME
 
-    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent", session_format=8)
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
     session = manager.create_session()
     snapshot = session.load_snapshot()
     snapshot.continuation.agents["worker"] = SessionAgentSnapshot(model_spec="passthrough?ptc=off")
@@ -425,12 +388,11 @@ async def test_hydrate_session_restores_transcript_prompt_and_active_agent(
 
 
 @pytest.mark.asyncio
-async def test_hydrate_session_warns_for_missing_agent_and_history_file(tmp_path: Path) -> None:
+async def test_hydrate_session_warns_for_missing_agent(tmp_path: Path) -> None:
     manager = SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=8,
     )
     session = manager.create_session()
     snapshot = SessionSnapshot(
@@ -440,8 +402,8 @@ async def test_hydrate_session_warns_for_missing_agent_and_history_file(tmp_path
         continuation=SessionContinuationSnapshot(
             active_agent="bar",
             agents={
-                "foo": SessionAgentSnapshot(history_file="missing.json"),
-                "bar": SessionAgentSnapshot(history_file="history_bar.json"),
+                "foo": SessionAgentSnapshot(),
+                "bar": SessionAgentSnapshot(),
             },
         ),
     )
@@ -459,13 +421,35 @@ async def test_hydrate_session_warns_for_missing_agent_and_history_file(tmp_path
 
     assert result.loaded_agents == {}
     assert result.skipped_agents == ["bar"]
-    assert result.missing_history_files == ["missing.json"]
     assert result.active_agent == "foo"
     assert {warning.code for warning in result.warnings} == {
         "missing-active-agent",
         "missing-agent",
-        "missing-history-file",
     }
+
+
+@pytest.mark.asyncio
+async def test_hydration_rejects_damaged_peer_before_installing_any_agent(tmp_path: Path) -> None:
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path / ".fast-agent")
+    try:
+        session = manager.create_session()
+        for name in ("first", "damaged"):
+            saved = _Agent(name=name, instruction="saved", history=[_message("user", name)])
+            await session.save_history(cast("AgentProtocol", saved))
+        [chunk] = session.journal.view.root("damaged").messages
+        (session.directory / "objects" / chunk.digest).unlink()
+
+        first = _Agent(name="first", instruction="live", history=[_message("user", "unsaved")])
+        with pytest.raises(CorruptJournal, match="referenced object"):
+            await SessionHydrator().hydrate_session(
+                session=session,
+                agents={"first": cast("AgentProtocol", first)},
+                fallback_agent_name="first",
+            )
+        assert _message_texts(first) == ["unsaved"]
+        assert first.instruction == "live"
+    finally:
+        manager.close()
 
 
 @pytest.mark.asyncio
@@ -595,14 +579,13 @@ async def test_hydrate_session_does_not_report_prompt_when_restore_fails(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_hydrate_session_falls_back_to_latest_history_for_thin_snapshot(
+async def test_hydrate_session_restores_journal_history_for_thin_profile(
     tmp_path: Path,
 ) -> None:
     manager = SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=8,
     )
     session = manager.create_session()
     saved = _Agent(
@@ -644,17 +627,30 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=8,
     )
     session = manager.create_session()
+    attempt = TurnUsage(
+        provider=Provider.ANTHROPIC,
+        usage_schema=UsageSchema.ANTHROPIC,
+        model="sonnet-4",
+        prompt=PromptTokenUsage(total=100),
+        completion=CompletionTokenUsage(total=10),
+    )
+    reply = _message("assistant", "resume done")
+    reply.channels = {
+        FAST_AGENT_USAGE: [
+            TextContent(
+                type="text",
+                text=UsageReport(provider_attempts=[attempt]).model_dump_json(by_alias=True),
+            ),
+        ],
+    }
     saved = _Agent(
         name="foo",
         instruction="Stored foo prompt",
-        history=[_message("user", "resume hello"), _message("assistant", "resume done")],
+        history=[_message("user", "resume hello"), reply],
     )
     await session.save_history(cast("AgentProtocol", saved))
-    history_path = session.latest_history_path("foo")
-    assert history_path is not None
 
     snapshot = SessionSnapshot(
         session_id=session.session_id,
@@ -664,7 +660,7 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
             active_agent="foo",
             agents={
                 "foo": SessionAgentSnapshot(
-                    history_file=history_path.name,
+                    journal=True,
                     resolved_prompt="Stored foo prompt",
                     model="sonnet-4",
                     model_spec="anthropic.sonnet-4?reasoning=high",
@@ -700,32 +696,8 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
         attached="already-attached", failed="internal", name="broken"
     )
     monkeypatch.setattr(runtime_foo, "mcp_server_inventory", lambda: inventory, raising=False)
-    runtime_foo.usage_accumulator.turns.extend([_TurnRecord("stale-usage")])
-
-    from fast_agent.mcp.prompts.prompt_load import load_prompt
-
-    loaded_paths: list[Path] = []
-    loader_threads: list[int] = []
-    caller_thread = threading.get_ident()
-
-    def _tracked_load_prompt(path: Path) -> list[PromptMessageExtended]:
-        loaded_paths.append(path)
-        loader_threads.append(threading.get_ident())
-        return load_prompt(path)
-
-    def _fake_rehydrate_usage(agent: _Agent, messages: list[PromptMessageExtended]):
-        assert [message.all_text() for message in messages] == ["resume hello", "resume done"]
-        assert agent.usage_accumulator.turns == []
-        agent.usage_accumulator.turns.append(_TurnRecord("restored-usage"))
-        return "usage restored"
-
-    monkeypatch.setattr(
-        "fast_agent.session.hydrator.load_prompt",
-        _tracked_load_prompt,
-    )
-    monkeypatch.setattr(
-        "fast_agent.session.hydrator.rehydrate_usage_from_history",
-        _fake_rehydrate_usage,
+    runtime_foo.usage_accumulator.add_turn(
+        attempt.model_copy(update={"prompt": PromptTokenUsage(total=999)})
     )
 
     result = await SessionHydrator().hydrate_session(
@@ -737,7 +709,6 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
     params = runtime_foo.config.default_request_params
     assert params is not None
     assert result.active_agent == "foo"
-    assert result.usage_notices == ["usage restored"]
     assert runtime_foo.instruction == "Stored foo prompt"
     assert runtime_foo.config.model == "anthropic.sonnet-4?reasoning=high"
     assert runtime_foo.model_updates == ["anthropic.sonnet-4?reasoning=high"]
@@ -748,9 +719,8 @@ async def test_hydrate_session_restores_runtime_state_and_replaces_usage(
     assert params.system_prompt == "Stored foo prompt"
     assert runtime_foo.llm.default_request_params.system_prompt == "Stored foo prompt"
     assert runtime_foo.attached_servers == ["already-attached", "filesystem"]
-    assert runtime_foo.usage_accumulator.turns == [_TurnRecord("restored-usage")]
-    assert loaded_paths == [history_path]
-    assert loader_threads[0] != caller_thread
+    assert _message_texts(runtime_foo) == ["resume hello", "resume done"]
+    assert [turn.prompt.total for turn in runtime_foo.usage_accumulator.turns] == [100]
 
 
 @pytest.mark.asyncio
@@ -1011,7 +981,7 @@ async def test_hydrate_session_refresh_policy_skips_prompt_and_runtime_state(
     )
     await session.save_history(cast("AgentProtocol", saved))
     persisted = session.load_snapshot().continuation.agents["foo"]
-    assert persisted.journal or persisted.history_file
+    assert persisted.journal
 
     snapshot = SessionSnapshot(
         session_id=session.session_id,
@@ -1021,7 +991,6 @@ async def test_hydrate_session_refresh_policy_skips_prompt_and_runtime_state(
             active_agent="foo",
             agents={
                 "foo": SessionAgentSnapshot(
-                    history_file=persisted.history_file,
                     journal=persisted.journal,
                     resolved_prompt="Stored foo prompt",
                     model="sonnet-4",
@@ -1086,7 +1055,7 @@ async def test_hydrate_session_restores_persisted_agent_tools(
     )
     await session.save_history(cast("AgentProtocol", saved_parent))
     persisted = session.load_snapshot().continuation.agents["parent"]
-    assert persisted.journal or persisted.history_file
+    assert persisted.journal
 
     snapshot = SessionSnapshot(
         session_id=session.session_id,
@@ -1096,7 +1065,6 @@ async def test_hydrate_session_restores_persisted_agent_tools(
             active_agent="parent",
             agents={
                 "parent": SessionAgentSnapshot(
-                    history_file=persisted.history_file,
                     journal=persisted.journal,
                     resolved_prompt="Stored parent prompt",
                     attachment_refs=[SessionAttachmentRef(ref="agent_tool:child")],

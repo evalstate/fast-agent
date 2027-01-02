@@ -1,4 +1,4 @@
-"""One leased FIFO for an experimental session. Never called by v8.
+"""One leased FIFO for a session.
 
 Create/open are synchronous acquisition boundaries. Expensive commit work runs
 on the lease's single worker; cancelling an await does not cancel acceptance,
@@ -8,7 +8,7 @@ acknowledgement or release. There is no second writer for independent edits.
 from __future__ import annotations
 
 import asyncio
-import os
+import sys
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -23,7 +23,7 @@ from uuid import uuid4
 from fast_agent.session.atomic_io import atomic_stage_bytes, atomic_write_bytes
 from fast_agent.session.locking import SessionClosedError, SessionLockStore
 
-from . import checkpoint, local, packing, retention, wire
+from . import _files, checkpoint, local, packing, retention, wire
 from .local import CorruptJournal as CorruptJournal
 from .local import Snapshot, directory
 from .local import read_session as read_session
@@ -96,7 +96,35 @@ def _stage_commit(staging: Path, payloads: list[bytes]) -> list[Path]:
     return files
 
 
-def _create(path: Path, manifest: wire.Manifest) -> None:
+def _publish_windows(staged: Path, path: Path, *, reserved: bool) -> None:
+    # Readers or scanners can temporarily deny delete sharing. The owner
+    # and checkpoint locks fence competing writers across both operations.
+    import time
+
+    def attempt(operation: Callable[[], object]) -> None:
+        for delay in (0.005, 0.015, 0.045):
+            try:
+                operation()
+                return
+            except OSError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
+        operation()
+
+    if reserved:
+        with directory(path):
+            pass
+        attempt(path.rmdir)
+    try:
+        attempt(lambda: staged.rename(path))
+    except OSError:
+        if reserved and not path.exists(follow_symlinks=False):
+            path.mkdir(mode=0o700)
+        raise
+
+
+def _create(path: Path, manifest: wire.Manifest, *, reserved: bool) -> None:
     # Never expose a half-initialized session under an addressable ID.
     with _staging(path) as tmp:
         staged = Path(tmp) / "new"
@@ -105,10 +133,13 @@ def _create(path: Path, manifest: wire.Manifest) -> None:
             (staged / name).mkdir(mode=0o700)
         atomic_write_bytes(staged / "session.json", manifest.encoded())
         with directory(staged) as folder:
-            os.fsync(folder)
-        staged.rename(path)
+            _files.sync(folder)
+        if sys.platform == "win32":
+            _publish_windows(staged, path, reserved=reserved)
+        else:
+            staged.rename(path)
         with directory(path.parent) as parent:
-            os.fsync(parent)
+            _files.sync(parent)
 
 
 def _republish(snapshot: Snapshot) -> None:
@@ -119,8 +150,8 @@ def _republish(snapshot: Snapshot) -> None:
         _staging(snapshot.path) as tmp,
     ):
         pointer = _stage(Path(tmp), snapshot.manifest.encoded())
-        os.replace(pointer, "session.json", dst_dir_fd=folder)
-        os.fsync(folder)
+        _files.replace(pointer, "session.json", dst_dir_fd=folder)
+        _files.sync(folder)
 
 
 async def _wait[T](future: Future[T]) -> T:
@@ -188,7 +219,10 @@ class Journal:
     @classmethod
     def _create_new(cls, home: Path, manifest: wire.Manifest) -> Journal:
         # Import and fork need the destination identity for preflight and seals.
-        return cls._acquire(local.location(home, manifest.session_id, create=True), new=manifest)
+        return cls._acquire(
+            local.location(home, manifest.session_id, create=True),
+            new=manifest,
+        )
 
     @classmethod
     def open(cls, home: Path, session_id: str) -> Journal:
@@ -197,6 +231,10 @@ class Journal:
     @classmethod
     def _acquire(cls, path: Path, *, new: wire.Manifest | None = None) -> Journal:
         base = path.parent
+        if sys.platform == "win32":
+            from . import _windows
+
+            _windows.prepare(base.parent, create=False, writable=True)
         (base / ".locks").mkdir(mode=0o700, exist_ok=True)
         with directory(base / ".locks"):
             locks = SessionLockStore(base)
@@ -230,7 +268,7 @@ class Journal:
                 # A standalone named import must not replace even an empty one.
                 if not borrowed and path.exists(follow_symlinks=False):
                     raise FileExistsError(path)
-                _create(path, new)
+                _create(path, new, reserved=borrowed)
             retention.prepare(path)
             snapshot = local.recover(path)
             if new is None:
@@ -394,7 +432,7 @@ class Journal:
                     if local.read_manifest(folder, self.session_id) == snapshot.manifest and (
                         on_abort or not self._abort.is_set()
                     ):
-                        os.replace(staged, name, dst_dir_fd=folder)
+                        _files.replace(staged, name, dst_dir_fd=folder)
                         return True
         except (OSError, ValueError, RuntimeError):
             pass
@@ -618,8 +656,8 @@ class Journal:
                 self._link(folder, staged, packing.filename(manifest.tip), segment)
                 self._uncertain = prepared
                 try:
-                    os.replace(pointer, "session.json", dst_dir_fd=folder)
-                    os.fsync(folder)
+                    _files.replace(pointer, "session.json", dst_dir_fd=folder)
+                    _files.sync(folder)
                     self._acknowledge(prepared)
                 except Exception as exc:
                     if request.optional:
@@ -647,27 +685,29 @@ class Journal:
                 directory("journal", parent=folder) as segments,
             ):
                 staged = _stage(Path(tmp), data)
-                os.replace(staged, checkpoint.page_name(tip), dst_dir_fd=segments)
+                _files.replace(staged, checkpoint.page_name(tip), dst_dir_fd=segments)
         except (OSError, ValueError, RuntimeError):
             pass  # safe to rebuild by walking authoritative headers
 
     @staticmethod
-    def _link(folder: int, staged: dict[Ref, Path], filename: str, segment: Path) -> None:
+    def _link(
+        folder: local.Directory, staged: dict[Ref, Path], filename: str, segment: Path
+    ) -> None:
         if staged:
             with directory("objects", parent=folder) as objects:
                 # Existing published objects are immutable and verified on acquisition.
                 for ref, source in staged.items():
                     try:
-                        os.link(source, ref.digest, dst_dir_fd=objects)
+                        _files.link(source, ref.digest, dst_dir_fd=objects)
                     except FileExistsError:
                         # Only an unreachable orphan. Verify before replacing its
                         # directory entry in case the previous directory sync failed.
                         local.read_object(objects, ref)
-                        os.replace(source, ref.digest, dst_dir_fd=objects)
-                os.fsync(objects)
+                        _files.replace(source, ref.digest, dst_dir_fd=objects)
+                _files.sync(objects)
         with directory("journal", parent=folder) as segments:
-            os.link(segment, filename, dst_dir_fd=segments)
-            os.fsync(segments)
+            _files.link(segment, filename, dst_dir_fd=segments)
+            _files.sync(segments)
 
     def _acknowledge(self, prepared: Snapshot) -> None:
         self._snapshot = prepared

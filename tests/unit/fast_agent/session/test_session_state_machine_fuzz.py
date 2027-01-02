@@ -7,7 +7,6 @@ files, and OS lease exclusivity via a second ``SessionManager`` instance.
 from __future__ import annotations
 
 import asyncio
-import builtins
 import contextlib
 import copy
 import dataclasses
@@ -18,29 +17,29 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from mcp.types import TextContent
 
 from fast_agent import session as session_package
-from fast_agent.history import history_exporter as history_exporter_module
-from fast_agent.history.history_exporter import HistoryExporter
-from fast_agent.mcp import prompt_serialization as prompt_serialization_module
 from fast_agent.ptc.store import SandboxStore
 from fast_agent.session import git_metadata as git_metadata_module
 from fast_agent.session import session_manager as session_manager_module
 from fast_agent.session import snapshot as snapshot_module
 from fast_agent.session.identity import SessionSaveIdentity
+from fast_agent.session.inspection import inspect_session
+from fast_agent.session.journal import _files, application, local
+from fast_agent.session.journal.catalog import Pinned
+from fast_agent.session.journal.sandbox import validated_value
+from fast_agent.session.journal.storage import Uncertain
 from fast_agent.session.locking import SessionBusyError
-from fast_agent.session.session_manager import Session, SessionManager, ptc_store_filename
+from fast_agent.session.session_manager import Session, SessionManager
 from fast_agent.session.snapshot import (
     SessionExecutionSnapshot,
     SessionMcpTaskSnapshot,
     SessionSnapshot,
     SessionTerminalAttachmentSnapshot,
-    load_session_snapshot,
     set_session_receipt_watermark,
 )
 from fast_agent.session.trajectory import (
@@ -52,6 +51,7 @@ from fast_agent.types import PromptMessageExtended
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from pathlib import Path
 
     from fast_agent.interfaces import AgentProtocol
 
@@ -75,20 +75,17 @@ def _session_id(obj: Any) -> str:
     raise TypeError(f"Cannot extract session_id from {type(obj)!r}")
 
 
-def _v8_manager(cwd: Path, *, retain_multiple: bool = False) -> SessionManager:
-    """Exercise the snapshot files and history-exporter save gate directly."""
+def _make_manager(cwd: Path, *, retain_multiple: bool = False) -> SessionManager:
     return SessionManager(
         cwd=cwd,
         home_override=cwd / ".fast-agent",
         respect_env_override=False,
         retain_multiple=retain_multiple,
-        session_format=8,
     )
 
 
 def _read_disk_snapshot(session_dir: Path) -> SessionSnapshot:
-    raw = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
-    return load_session_snapshot(raw)
+    return inspect_session(session_dir).snapshot
 
 
 def _read_session_snapshot(manager: SessionManager, session_id: str) -> SessionSnapshot | None:
@@ -214,10 +211,7 @@ def _make_git_metadata(cwd: Path, commit: str = "deadbeef1234") -> git_metadata_
 
 
 def _staging_files(base_dir: Path) -> list[Path]:
-    staging = base_dir / ".staging"
-    if not staging.exists():
-        return []
-    return list(staging.iterdir())
+    return list(base_dir.rglob(".stage-*"))
 
 
 def _snapshot_dir_state(directory: Path) -> dict[str, bytes | None]:
@@ -255,119 +249,38 @@ def _make_trajectory_record(session_id: str) -> TrajectoryRecord:
 
 
 class _Stage2Barrier:
-    """Bounded, loop-safe Stage-2 staging barrier compatible with both HEAD and WP-1.
+    """Pause pre-publication work off-loop while the save holds its FIFO slot."""
 
-    Supports pausing Stage-2 staging regardless of whether persistence uses:
-    - ``HistoryExporter.save`` (async, HEAD and optionally WP-1),
-    - worker-thread ``capture_git_metadata`` (non-checkpoint Stage-2 in WP-1), or
-    - worker-thread ``to_json_bytes`` (direct atomic_io staging in WP-1).
-    """
-
-    def __init__(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        loop_thread_id: int,
-        *,
-        timeout: float = 5.0,
-    ) -> None:
-        self._loop = loop
-        self._loop_thread_id = loop_thread_id
+    def __init__(self, *, timeout: float = 5.0) -> None:
+        self._loop = asyncio.get_running_loop()
         self._timeout = timeout
-        self._lock = threading.Lock()
-        self._paused_once = False
-        self._started_async = asyncio.Event()
-        self._release_async = asyncio.Event()
-        self._release_thread = threading.Event()
-
-    def _claim_pause(self) -> bool:
-        with self._lock:
-            if self._paused_once:
-                return False
-            self._paused_once = True
-            return True
-
-    def _signal_started(self) -> None:
-        if threading.get_ident() == self._loop_thread_id:
-            self._started_async.set()
-        else:
-            try:
-                self._loop.call_soon_threadsafe(self._started_async.set)
-            except RuntimeError:
-                pass
+        self._started = asyncio.Event()
+        self._release = threading.Event()
+        self._claim = threading.Lock()
 
     async def wait_started(self, timeout: float | None = None) -> None:
-        await asyncio.wait_for(
-            self._started_async.wait(),
-            timeout=self._timeout if timeout is None else timeout,
-        )
+        await asyncio.wait_for(self._started.wait(), timeout=timeout or self._timeout)
 
     def release(self) -> None:
-        self._release_thread.set()
-        if threading.get_ident() == self._loop_thread_id:
-            self._release_async.set()
-        else:
-            try:
-                self._loop.call_soon_threadsafe(self._release_async.set)
-            except RuntimeError:
-                pass
+        self._release.set()
 
-    def pause_worker_thread_if_applicable(self) -> None:
-        if threading.get_ident() == self._loop_thread_id:
-            return
-        if self._claim_pause():
-            self._signal_started()
-            self._release_thread.wait(timeout=self._timeout)
-
-    async def pause_async_if_applicable(self) -> None:
-        if self._claim_pause():
-            self._signal_started()
-            await asyncio.wait_for(self._release_async.wait(), timeout=self._timeout)
+    def pause_once(self) -> None:
+        if self._claim.acquire(blocking=False):
+            self._loop.call_soon_threadsafe(self._started.set)
+            assert self._release.wait(timeout=self._timeout), "Pre-publication barrier timed out"
 
 
 @contextlib.contextmanager
-def _pause_stage2(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    match_agent_name: str | None = None,
-    timeout: float = 5.0,
-) -> Generator[_Stage2Barrier]:
-    """Temporarily pause the first matching Stage-2 staging operation via monkeypatch.context()."""
-    loop = asyncio.get_running_loop()
-    barrier = _Stage2Barrier(loop, threading.get_ident(), timeout=timeout)
+def _pause_stage2(monkeypatch: pytest.MonkeyPatch) -> Generator[_Stage2Barrier]:
+    barrier = _Stage2Barrier()
+    capture = session_manager_module.capture_git_snapshot_for_cwd
 
-    real_export_save = HistoryExporter.save
-    real_to_json_bytes = prompt_serialization_module.to_json_bytes
-    real_capture_git = git_metadata_module.capture_git_metadata
+    def _paused_capture(*args: Any, **kwargs: Any) -> Any:
+        barrier.pause_once()
+        return capture(*args, **kwargs)
 
-    async def _wrapped_export_save(
-        agent: AgentProtocol,
-        filename: str | None = None,
-        *,
-        compact: bool = False,
-    ) -> str:
-        agent_name = getattr(agent, "name", None)
-        if match_agent_name is None or agent_name == match_agent_name:
-            await barrier.pause_async_if_applicable()
-        return await real_export_save(agent, filename, compact=compact)
-
-    def _wrapped_to_json_bytes(*args: Any, **kwargs: Any) -> bytes:
-        barrier.pause_worker_thread_if_applicable()
-        return real_to_json_bytes(*args, **kwargs)
-
-    def _wrapped_capture_git(cwd: Path) -> git_metadata_module.GitMetadata | None:
-        barrier.pause_worker_thread_if_applicable()
-        return real_capture_git(cwd)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(HistoryExporter, "save", _wrapped_export_save)
-        mp.setattr(prompt_serialization_module, "to_json_bytes", _wrapped_to_json_bytes)
-        if hasattr(history_exporter_module, "to_json_bytes"):
-            mp.setattr(history_exporter_module, "to_json_bytes", _wrapped_to_json_bytes)
-        if hasattr(session_manager_module, "to_json_bytes"):
-            mp.setattr(session_manager_module, "to_json_bytes", _wrapped_to_json_bytes)
-        mp.setattr(git_metadata_module, "capture_git_metadata", _wrapped_capture_git)
-        if hasattr(session_manager_module, "capture_git_metadata"):
-            mp.setattr(session_manager_module, "capture_git_metadata", _wrapped_capture_git)
+    with monkeypatch.context() as patch:
+        patch.setattr(session_manager_module, "capture_git_snapshot_for_cwd", _paused_capture)
         try:
             yield barrier
         finally:
@@ -381,8 +294,8 @@ def _pause_stage2(
 
 @dataclass
 class _AgentOracle:
-    history_file: str | None = None
-    ptc_store_file: str | None = None
+    messages: tuple[PromptMessageExtended, ...] = ()
+    store_keys: tuple[str, ...] = ()
     resolved_prompt: str | None = None
 
 
@@ -409,7 +322,8 @@ def _assert_session_disk_matches_oracle(oracle: _SessionOracle) -> None:
 
     session_json = oracle.directory / "session.json"
     assert session_json.is_file(), f"Missing session.json for {oracle.session_id}"
-    snap = _read_disk_snapshot(oracle.directory)
+    saved = application.read_snapshot(oracle.directory)
+    snap = application.profile(saved)
     assert snap.session_id == oracle.session_id
     assert snap.metadata.title == oracle.title, (
         f"Title mismatch for {oracle.session_id}: disk={snap.metadata.title!r} "
@@ -439,27 +353,17 @@ def _assert_session_disk_matches_oracle(oracle: _SessionOracle) -> None:
             f"Missing agent {agent_name!r} in continuation.agents for {oracle.session_id}"
         )
         disk_agent = snap.continuation.agents[agent_name]
-        assert disk_agent.history_file == agent_oracle.history_file, (
-            f"history_file mismatch for {oracle.session_id}/{agent_name}: "
-            f"disk={disk_agent.history_file!r} oracle={agent_oracle.history_file!r}"
-        )
-        assert disk_agent.ptc_store_file == agent_oracle.ptc_store_file, (
-            f"ptc_store_file mismatch for {oracle.session_id}/{agent_name}: "
-            f"disk={disk_agent.ptc_store_file!r} oracle={agent_oracle.ptc_store_file!r}"
-        )
+        agent = Pinned(saved, agent_name)
+        assert tuple(agent.messages()) == agent_oracle.messages
+        values = agent.history.head().root.values
+        assert tuple(value.key for value in values) == agent_oracle.store_keys
+        for value in values:
+            validated_value(saved.read(value.data))
         if agent_oracle.resolved_prompt is not None:
             assert disk_agent.resolved_prompt == agent_oracle.resolved_prompt, (
                 f"resolved_prompt mismatch for {oracle.session_id}/{agent_name}: "
                 f"disk={disk_agent.resolved_prompt!r} oracle={agent_oracle.resolved_prompt!r}"
             )
-        if agent_oracle.history_file is not None:
-            history_path = oracle.directory / agent_oracle.history_file
-            assert history_path.is_file(), f"Missing history file {history_path}"
-            json.loads(history_path.read_text(encoding="utf-8"))
-        if agent_oracle.ptc_store_file is not None:
-            ptc_path = oracle.directory / agent_oracle.ptc_store_file
-            assert ptc_path.is_file(), f"Missing ptc store file {ptc_path}"
-            json.loads(ptc_path.read_text(encoding="utf-8"))
 
 
 async def _assert_lease_exclusivity(
@@ -487,8 +391,8 @@ async def _run_fuzzer_seed(
     workspace = base_tmp / f"seed_{seed}"
     workspace.mkdir(parents=True, exist_ok=True)
 
-    manager = _v8_manager(workspace, retain_multiple=True)
-    probe_manager = _v8_manager(workspace, retain_multiple=True)
+    manager = _make_manager(workspace, retain_multiple=True)
+    probe_manager = _make_manager(workspace, retain_multiple=True)
 
     oracles: dict[str, _SessionOracle] = {}
     stores: dict[tuple[str, str], SandboxStore] = {}
@@ -609,10 +513,10 @@ async def _run_fuzzer_seed(
                         resolved_prompts={agent_name: resolved_prompt},
                         checkpoint=is_ckpt,
                     )
-                    has_ptc = len(stores[(oracle.session_id, agent_name)]) > 0
+
                     oracle.agents[agent_name] = _AgentOracle(
-                        history_file=f"history_{agent_name}.json",
-                        ptc_store_file=ptc_store_filename(agent_name) if has_ptc else None,
+                        messages=tuple(target_agent.message_history),
+                        store_keys=stores[(oracle.session_id, agent_name)].keys(),
                         resolved_prompt=resolved_prompt,
                     )
                     oracle.last_user_prompt = prompt_text
@@ -660,13 +564,13 @@ async def _run_fuzzer_seed(
                         ),
                     )
                     oracle.agents["agent_a"] = _AgentOracle(
-                        history_file="history_agent_a.json",
-                        ptc_store_file=ptc_store_filename("agent_a"),
+                        messages=tuple(agent_a.message_history),
+                        store_keys=stores[(oracle.session_id, "agent_a")].keys(),
                         resolved_prompt=f"pa-{step}",
                     )
                     oracle.agents["agent_b"] = _AgentOracle(
-                        history_file="history_agent_b.json",
-                        ptc_store_file=ptc_store_filename("agent_b"),
+                        messages=tuple(agent_b.message_history),
+                        store_keys=stores[(oracle.session_id, "agent_b")].keys(),
                         resolved_prompt=f"pb-{step}",
                     )
                     # Either agent's user prompt may win as last_user_prompt depending on order.
@@ -682,7 +586,7 @@ async def _run_fuzzer_seed(
                     agent_a = _get_agent(oracle.session_id, "agent_a")
                     saved_history_snapshot = list(agent_a.message_history)
                     agent_a.message_history.append(_user_message(f"cancelled-{step}"))
-                    with _pause_stage2(monkeypatch, match_agent_name="agent_a") as barrier:
+                    with _pause_stage2(monkeypatch) as barrier:
                         task = asyncio.create_task(
                             oracle.open_handle.save_history(cast("AgentProtocol", agent_a))
                         )
@@ -711,7 +615,7 @@ async def _run_fuzzer_seed(
                     agent_a.message_history.append(_user_message(prompt_text))
                     agent_a.message_history.append(_assistant_message(f"ra-{step}"))
                     patched_title = f"stage2-title-{seed}-{step}"
-                    with _pause_stage2(monkeypatch, match_agent_name="agent_a") as barrier:
+                    with _pause_stage2(monkeypatch) as barrier:
                         task = asyncio.create_task(
                             oracle.open_handle.save_history(
                                 cast("AgentProtocol", agent_a),
@@ -729,10 +633,10 @@ async def _run_fuzzer_seed(
                                 task.cancel()
                                 with contextlib.suppress(asyncio.CancelledError):
                                     await asyncio.wait_for(task, timeout=5.0)
-                    has_ptc = len(stores[(oracle.session_id, "agent_a")]) > 0
+
                     oracle.agents["agent_a"] = _AgentOracle(
-                        history_file="history_agent_a.json",
-                        ptc_store_file=ptc_store_filename("agent_a") if has_ptc else None,
+                        messages=tuple(agent_a.message_history),
+                        store_keys=stores[(oracle.session_id, "agent_a")].keys(),
                         resolved_prompt=f"sp-{step}",
                     )
                     oracle.title = patched_title
@@ -790,8 +694,8 @@ async def _run_fuzzer_seed(
                     fid = _session_id(forked)
                     fork_agents = {
                         k: _AgentOracle(
-                            history_file=v.history_file,
-                            ptc_store_file=v.ptc_store_file,
+                            messages=v.messages,
+                            store_keys=v.store_keys,
                             resolved_prompt=v.resolved_prompt,
                         )
                         for k, v in src.agents.items()
@@ -830,7 +734,7 @@ async def _run_fuzzer_seed(
                     p2 = f"drain2-{seed}-{step}"
                     agent_a.message_history.append(_user_message(p1))
                     agent_a.message_history.append(_assistant_message("d1"))
-                    with _pause_stage2(monkeypatch, match_agent_name="agent_a") as barrier:
+                    with _pause_stage2(monkeypatch) as barrier:
                         t1 = asyncio.create_task(
                             handle.save_history(
                                 cast("AgentProtocol", agent_a),
@@ -866,10 +770,10 @@ async def _run_fuzzer_seed(
                                     pending.cancel()
                                     with contextlib.suppress(asyncio.CancelledError):
                                         await asyncio.wait_for(pending, timeout=5.0)
-                    has_ptc = len(stores[(oracle.session_id, "agent_a")]) > 0
+
                     oracle.agents["agent_a"] = _AgentOracle(
-                        history_file="history_agent_a.json",
-                        ptc_store_file=ptc_store_filename("agent_a") if has_ptc else None,
+                        messages=tuple(agent_a.message_history),
+                        store_keys=stores[(oracle.session_id, "agent_a")].keys(),
                         resolved_prompt=f"dp2-{step}",
                     )
                     oracle.last_user_prompt = p2
@@ -894,7 +798,7 @@ async def _run_fuzzer_seed(
                     agent_a = _get_agent(oracle.session_id, "agent_a")
                     saved_hist = list(agent_a.message_history)
                     agent_a.message_history.append(_user_message(f"abort1-{seed}-{step}"))
-                    with _pause_stage2(monkeypatch, match_agent_name="agent_a") as barrier:
+                    with _pause_stage2(monkeypatch) as barrier:
                         t1 = asyncio.create_task(
                             handle.save_history(cast("AgentProtocol", agent_a))
                         )
@@ -953,7 +857,7 @@ async def _run_fuzzer_seed(
                     handle = oracle.open_handle
                     agent_a = _get_agent(oracle.session_id, "agent_a")
                     agent_a.message_history.append(_user_message(f"del1-{seed}-{step}"))
-                    with _pause_stage2(monkeypatch, match_agent_name="agent_a") as barrier:
+                    with _pause_stage2(monkeypatch) as barrier:
                         t1 = asyncio.create_task(
                             handle.save_history(cast("AgentProtocol", agent_a))
                         )
@@ -965,7 +869,7 @@ async def _run_fuzzer_seed(
                                 handle.save_history(cast("AgentProtocol", agent_a))
                             )
                             await asyncio.sleep(0)
-                            handle.delete()
+                            assert not handle.delete()
                             barrier.release()
                             results = await asyncio.wait_for(
                                 asyncio.gather(t1, t2, return_exceptions=True),
@@ -983,6 +887,7 @@ async def _run_fuzzer_seed(
                                     pending.cancel()
                                     with contextlib.suppress(asyncio.CancelledError):
                                         await asyncio.wait_for(pending, timeout=5.0)
+                    assert handle.delete()
                     oracle.open_handle = None
                     oracle.deleted = True
                     touched.append(oracle)
@@ -1005,7 +910,7 @@ async def _run_fuzzer_seed(
 
             # Post-step invariant assertions (a)-(d):
             assert _staging_files(manager.base_dir) == [], (
-                f"Leftover .staging/ files after {op} (seed={seed}, step={step})"
+                f"Leftover journal staging directories after {op} (seed={seed}, step={step})"
             )
             for o in oracles.values():
                 _assert_session_disk_matches_oracle(o)
@@ -1094,9 +999,7 @@ async def test_p0_1_metadata_mutations_do_not_clobber_fresh_save_fields(
     cwd_two.mkdir()
     home = tmp_path / ".fast-agent"
 
-    manager = SessionManager(
-        cwd=cwd_one, home_override=home, respect_env_override=False, session_format=8
-    )
+    manager = SessionManager(cwd=cwd_one, home_override=home, respect_env_override=False)
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -1154,8 +1057,9 @@ async def test_p0_1_metadata_mutations_do_not_clobber_fresh_save_fields(
         assert snap.continuation.git is not None
         assert snap.continuation.git.current is not None
         assert snap.continuation.git.current.commit == "commit-2222"
-        assert snap.continuation.agents["agent_a"].history_file == "history_agent_a.json"
-        assert snap.continuation.agents["agent_b"].history_file == "history_agent_b.json"
+        saved = inspect_session(reloaded.directory)
+        assert saved.messages("agent_a") == agent_a.message_history
+        assert saved.messages("agent_b") == agent_b.message_history
     finally:
         manager.close()
 
@@ -1173,7 +1077,7 @@ async def test_p0_2_queued_multi_agent_save_preserves_sibling_agent_files(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path)
+    manager = _make_manager(tmp_path)
     try:
         session = manager.create_session()
         store_a = SandboxStore()
@@ -1196,7 +1100,7 @@ async def test_p0_2_queued_multi_agent_save_preserves_sibling_agent_files(
             "agent_b": cast("AgentProtocol", agent_b),
         }
 
-        with _pause_stage2(monkeypatch, match_agent_name="agent_a") as barrier:
+        with _pause_stage2(monkeypatch) as barrier:
             task1 = asyncio.create_task(
                 session.save_history(
                     cast("AgentProtocol", agent_a),
@@ -1226,15 +1130,13 @@ async def test_p0_2_queued_multi_agent_save_preserves_sibling_agent_files(
                         with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.wait_for(pending, timeout=5.0)
 
-        snap = _read_disk_snapshot(session.directory)
-        assert snap.continuation.agents["agent_a"].history_file == "history_agent_a.json"
-        assert snap.continuation.agents["agent_a"].ptc_store_file == ptc_store_filename("agent_a")
-        assert snap.continuation.agents["agent_b"].history_file == "history_agent_b.json"
-        assert snap.continuation.agents["agent_b"].ptc_store_file == ptc_store_filename("agent_b")
-        assert (session.directory / "history_agent_a.json").is_file()
-        assert (session.directory / ptc_store_filename("agent_a")).is_file()
-        assert (session.directory / "history_agent_b.json").is_file()
-        assert (session.directory / ptc_store_filename("agent_b")).is_file()
+        saved = application.read_snapshot(session.directory)
+        for agent in (agent_a, agent_b):
+            pinned = Pinned(saved, agent.name)
+            assert pinned.messages() == agent.message_history
+            store = agent.ptc_store
+            assert store is not None
+            assert {value.key for value in pinned.history.head().root.values} == set(store.keys())
     finally:
         manager.close()
 
@@ -1332,7 +1234,7 @@ async def test_inv4_stage1_performs_zero_session_json_reads_before_save_gate(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path)
+    manager = _make_manager(tmp_path)
     try:
         session = manager.create_session()
         agent_a = _StubAgent(
@@ -1343,57 +1245,22 @@ async def test_inv4_stage1_performs_zero_session_json_reads_before_save_gate(
             name="agent_b",
             history=[_user_message("turn 2"), _assistant_message("reply 2")],
         )
-        session_json_path = (session.directory / "session.json").resolve()
-
-        with _pause_stage2(monkeypatch, match_agent_name="agent_a") as barrier:
+        with _pause_stage2(monkeypatch) as barrier:
             task1 = asyncio.create_task(session.save_history(cast("AgentProtocol", agent_a)))
             task2: asyncio.Task[str | None] | None = None
             try:
                 await barrier.wait_started()
 
-                # Save #1 now holds _SaveGate in Stage 2. Spy on all reads of session.json
-                # while save #2 runs Stage 1 (CAPTURED) and queues behind _SaveGate.
                 session_json_reads = 0
-                real_read_text = Path.read_text
-                real_read_bytes = Path.read_bytes
-                real_path_open = Path.open
-                real_builtin_open = builtins.open
+                real_read_manifest = local.read_manifest
 
-                def _is_session_json(candidate: Any) -> bool:
-                    try:
-                        return Path(candidate).resolve() == session_json_path
-                    except (OSError, TypeError, ValueError):
-                        return False
-
-                def _spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+                def _spy_manifest(*args: Any, **kwargs: Any) -> Any:
                     nonlocal session_json_reads
-                    if _is_session_json(self):
-                        session_json_reads += 1
-                    return real_read_text(self, *args, **kwargs)
-
-                def _spy_read_bytes(self: Path) -> bytes:
-                    nonlocal session_json_reads
-                    if _is_session_json(self):
-                        session_json_reads += 1
-                    return real_read_bytes(self)
-
-                def _spy_path_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-                    nonlocal session_json_reads
-                    if "r" in mode and _is_session_json(self):
-                        session_json_reads += 1
-                    return real_path_open(self, mode, *args, **kwargs)
-
-                def _spy_builtin_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-                    nonlocal session_json_reads
-                    if "r" in mode and _is_session_json(file):
-                        session_json_reads += 1
-                    return real_builtin_open(file, mode, *args, **kwargs)
+                    session_json_reads += 1
+                    return real_read_manifest(*args, **kwargs)
 
                 with monkeypatch.context() as mp:
-                    mp.setattr(Path, "read_text", _spy_read_text)
-                    mp.setattr(Path, "read_bytes", _spy_read_bytes)
-                    mp.setattr(Path, "open", _spy_path_open)
-                    mp.setattr(builtins, "open", _spy_builtin_open)
+                    mp.setattr(local, "read_manifest", _spy_manifest)
 
                     task2 = asyncio.create_task(
                         session.save_history(cast("AgentProtocol", agent_b))
@@ -1420,67 +1287,6 @@ async def test_inv4_stage1_performs_zero_session_json_reads_before_save_gate(
 
 
 @pytest.mark.asyncio
-async def test_inv5_non_destructive_history_rotation_never_leaves_missing_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """INV-5: history_main.json must exist and remain valid JSON at every point during rotation."""
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
-    monkeypatch.setattr(
-        git_metadata_module,
-        "capture_git_metadata",
-        lambda cwd: _make_git_metadata(cwd),
-    )
-
-    manager = _v8_manager(tmp_path)
-    try:
-        session = manager.create_session()
-        agent = _StubAgent(history=[_user_message("turn 1"), _assistant_message("reply 1")])
-        await session.save_history(cast("AgentProtocol", agent))
-
-        current_history = session.directory / "history_main.json"
-        assert current_history.is_file()
-
-        missing_observed = False
-        invalid_json_observed = False
-        real_path_replace = Path.replace
-        real_os_replace = os.replace
-
-        def _check_history_intact() -> None:
-            nonlocal missing_observed, invalid_json_observed
-            if not current_history.is_file():
-                missing_observed = True
-                return
-            try:
-                json.loads(current_history.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                invalid_json_observed = True
-
-        def _wrapped_path_replace(self: Path, target: Path | str) -> Path:
-            result = real_path_replace(self, target)
-            if Path(target).parent == session.directory:
-                _check_history_intact()
-            return result
-
-        def _wrapped_os_replace(src: Any, dst: Any) -> None:
-            real_os_replace(src, dst)
-            if Path(dst).parent == session.directory:
-                _check_history_intact()
-
-        monkeypatch.setattr(Path, "replace", _wrapped_path_replace)
-        monkeypatch.setattr(os, "replace", _wrapped_os_replace)
-
-        agent.message_history.extend([_user_message("turn 2"), _assistant_message("reply 2")])
-        await session.save_history(cast("AgentProtocol", agent))
-
-        assert not missing_observed, "history_main.json disappeared transiently during rotation"
-        assert not invalid_json_observed, "history_main.json contained invalid JSON during rotation"
-        assert (session.directory / "history_main_previous.json").is_file()
-    finally:
-        manager.close()
-
-
-@pytest.mark.asyncio
 async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1493,7 +1299,7 @@ async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path)
+    manager = _make_manager(tmp_path)
     try:
         session = manager.create_session()
         store = SandboxStore()
@@ -1505,25 +1311,16 @@ async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
         )
 
         fail_once = True
-        real_path_replace = Path.replace
-        real_os_replace = os.replace
+        real_replace = _files.replace
 
-        def _fault_path_replace(self: Path, target: Path | str) -> Path:
+        def _fault_replace(src: Path, dst: str, *, dst_dir_fd: int) -> None:
             nonlocal fail_once
-            if fail_once and Path(target) == session.directory / "session.json":
+            if fail_once and dst == "session.json":
                 fail_once = False
-                raise OSError("injected disk full on session.json replace")
-            return real_path_replace(self, target)
+                raise OSError("injected disk full on manifest publication")
+            real_replace(src, dst, dst_dir_fd=dst_dir_fd)
 
-        def _fault_os_replace(src: Any, dst: Any) -> None:
-            nonlocal fail_once
-            if fail_once and Path(dst) == session.directory / "session.json":
-                fail_once = False
-                raise OSError("injected disk full on session.json replace")
-            real_os_replace(src, dst)
-
-        monkeypatch.setattr(Path, "replace", _fault_path_replace)
-        monkeypatch.setattr(os, "replace", _fault_os_replace)
+        monkeypatch.setattr(_files, "replace", _fault_replace)
 
         before_save_disk_bytes = (session.directory / "session.json").read_bytes()
         before_save_disk_snap = _read_disk_snapshot(session.directory)
@@ -1533,7 +1330,7 @@ async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
             else None
         )
 
-        with pytest.raises(OSError, match="injected disk full"):
+        with pytest.raises(Uncertain, match="manifest durability"):
             await session.save_history(cast("AgentProtocol", agent))
 
         # INV-6: Neither disk session.json nor in-memory session.snapshot may advance on failure.
@@ -1544,21 +1341,18 @@ async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
                 "In-memory session.snapshot advanced despite failed save_history session.json replace"
             )
 
-        # The failed first publication must not leave new files behind.
-        ptc_path = session.directory / ptc_store_filename("main")
-        assert not ptc_path.exists()
-        assert not (session.directory / "history_main.json").exists()
+        assert inspect_session(session.directory).agent_names == ()
 
-        # Retry without mutating SandboxStore (same revision): must rewrite ptc_store_main.json.
-        await session.save_history(cast("AgentProtocol", agent))
+        # Reconcile the pending publication without advancing the live SandboxStore.
+        await session.journal.retry()
+        saved = application.read_snapshot(session.directory)
+        pinned = Pinned(saved, "main")
+        assert pinned.messages() == agent.message_history
+        [value] = pinned.history.head().root.values
+        assert value.key == "alpha"
+        assert validated_value(saved.read(value.data)) == 42
 
-        assert ptc_path.is_file(), (
-            "PTC store file was not rewritten on retry because revision was prematurely marked saved"
-        )
-        snap = _read_disk_snapshot(session.directory)
-        assert snap.continuation.agents["main"].ptc_store_file == ptc_store_filename("main")
-
-        # INV-6: Failed os.replace on session.json during patch_snapshot must also leave
+        # A failed manifest publication during patch_snapshot must also leave
         # both disk session.json and in-memory session.snapshot equal to their before-images.
         before_patch_disk_bytes = (session.directory / "session.json").read_bytes()
         before_patch_disk_snap = _read_disk_snapshot(session.directory)
@@ -1568,7 +1362,7 @@ async def test_inv6_failed_session_json_replace_does_not_advance_ptc_tracking(
             else None
         )
         fail_once = True
-        with pytest.raises(OSError, match="injected disk full"):
+        with pytest.raises(Uncertain, match="manifest durability"):
             _patch_title(session, "should-not-advance-in-memory")
 
         assert (session.directory / "session.json").read_bytes() == before_patch_disk_bytes
@@ -1594,7 +1388,7 @@ async def test_inv9_receipt_watermark_precedence_and_fork_isolation(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path, retain_multiple=True)
+    manager = _make_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         agent = _StubAgent(history=[_user_message("turn 1"), _assistant_message("reply 1")])
@@ -1634,25 +1428,13 @@ async def test_inv9_receipt_watermark_precedence_and_fork_isolation(
             last_updated_at="2026-12-11T12:00:05Z",
         )
         source_watermark = {"child-1": 7, "child-2": 2}
-        patch_fn = getattr(session, "patch_snapshot", None)
-        if callable(patch_fn):
 
-            def _seed_source(snap: SessionSnapshot) -> None:
-                snap.execution = non_default_execution.model_copy(deep=True)
-                snap.continuation.agents["main"].mcp_tasks = [non_empty_task.model_copy(deep=True)]
-                snap.analysis.receipt_watermark = dict(source_watermark)
+        def _seed_source(snap: SessionSnapshot) -> None:
+            snap.execution = non_default_execution.model_copy(deep=True)
+            snap.continuation.agents["main"].mcp_tasks = [non_empty_task.model_copy(deep=True)]
+            snap.analysis.receipt_watermark = dict(source_watermark)
 
-            patch_fn(_seed_source)
-        else:
-            session.persist_receipt_watermark(source_watermark)
-            seeded = _read_disk_snapshot(session.directory)
-            seeded.execution = non_default_execution.model_copy(deep=True)
-            seeded.continuation.agents["main"].mcp_tasks = [non_empty_task.model_copy(deep=True)]
-            seeded.analysis.receipt_watermark = dict(source_watermark)
-            (session.directory / "session.json").write_text(
-                json.dumps(seeded.model_dump(mode="json"), indent=2),
-                encoding="utf-8",
-            )
+        session.patch_snapshot(_seed_source)
 
         forked = manager.fork_session(_session_id(session), title="forked")
         assert forked is not None
@@ -1687,7 +1469,7 @@ def test_p1_6_cross_event_loop_save_gate_safety(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path)
+    manager = _make_manager(tmp_path)
     try:
         session = manager.create_session()
         agent = _StubAgent(history=[_user_message("loop 1"), _assistant_message("ok")])
@@ -1847,8 +1629,8 @@ async def test_inflight_save_plus_queued_save_drains_on_close_cleanly(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path, retain_multiple=True)
-    probe = _v8_manager(tmp_path, retain_multiple=True)
+    manager = _make_manager(tmp_path, retain_multiple=True)
+    probe = _make_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -1857,7 +1639,7 @@ async def test_inflight_save_plus_queued_save_drains_on_close_cleanly(
             history=[_user_message("turn-1"), _assistant_message("reply-1")],
         )
 
-        with _pause_stage2(monkeypatch, match_agent_name="main") as barrier:
+        with _pause_stage2(monkeypatch) as barrier:
             save1 = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
             save2: asyncio.Task[str | None] | None = None
             close_task: asyncio.Task[None] | None = None
@@ -1900,7 +1682,7 @@ async def test_inflight_save_plus_queued_save_cancelled_on_abort(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Machine A/C & INV-3: abort() cancels queued save, cleans .staging/, leaves valid JSON & releases lock."""
+    """Abort cancels queued saves, keeps the prior publication, and releases ownership."""
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     monkeypatch.setattr(
         git_metadata_module,
@@ -1908,8 +1690,8 @@ async def test_inflight_save_plus_queued_save_cancelled_on_abort(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path, retain_multiple=True)
-    probe = _v8_manager(tmp_path, retain_multiple=True)
+    manager = _make_manager(tmp_path, retain_multiple=True)
+    probe = _make_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -1920,7 +1702,7 @@ async def test_inflight_save_plus_queued_save_cancelled_on_abort(
         await session.save_history(cast("AgentProtocol", agent))
 
         agent.message_history.extend([_user_message("aborted-turn-1"), _assistant_message("no-1")])
-        with _pause_stage2(monkeypatch, match_agent_name="main") as barrier:
+        with _pause_stage2(monkeypatch) as barrier:
             save1 = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
             save2: asyncio.Task[str | None] | None = None
             try:
@@ -1966,11 +1748,11 @@ async def test_inflight_save_plus_queued_save_cancelled_on_abort(
 
 
 @pytest.mark.asyncio
-async def test_inflight_save_plus_queued_save_aborted_on_delete_without_resurrection(
+async def test_delete_refuses_queued_saves_then_succeeds_after_drain(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Machine A/C & INV-3: delete() aborts active/queued saves, removes dir, cleans .staging/ & releases lock."""
+    """Busy delete leaves in-flight saves alone; retry removes the committed session."""
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     monkeypatch.setattr(
         git_metadata_module,
@@ -1978,8 +1760,8 @@ async def test_inflight_save_plus_queued_save_aborted_on_delete_without_resurrec
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path, retain_multiple=True)
-    probe = _v8_manager(tmp_path, retain_multiple=True)
+    manager = _make_manager(tmp_path, retain_multiple=True)
+    probe = _make_manager(tmp_path, retain_multiple=True)
     try:
         session = manager.create_session()
         sid = _session_id(session)
@@ -1989,7 +1771,7 @@ async def test_inflight_save_plus_queued_save_aborted_on_delete_without_resurrec
             history=[_user_message("delete-turn-1"), _assistant_message("ok")],
         )
 
-        with _pause_stage2(monkeypatch, match_agent_name="main") as barrier:
+        with _pause_stage2(monkeypatch) as barrier:
             save1 = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
             save2: asyncio.Task[str | None] | None = None
             try:
@@ -2000,7 +1782,7 @@ async def test_inflight_save_plus_queued_save_aborted_on_delete_without_resurrec
                 save2 = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
                 await asyncio.sleep(0)
 
-                session.delete()
+                assert not session.delete()
                 barrier.release()
                 results = await asyncio.wait_for(
                     asyncio.gather(save1, save2, return_exceptions=True),
@@ -2019,6 +1801,8 @@ async def test_inflight_save_plus_queued_save_aborted_on_delete_without_resurrec
                         with contextlib.suppress(asyncio.CancelledError):
                             await asyncio.wait_for(pending, timeout=5.0)
 
+        assert inspect_session(session_dir).messages("main") == agent.message_history
+        assert session.delete()
         assert not session_dir.exists(), f"Deleted session directory resurrected: {session_dir}"
         assert _staging_files(manager.base_dir) == []
         assert not manager.owns_session(sid)
@@ -2041,7 +1825,7 @@ async def test_concurrent_patch_during_stage2_preserves_patch_and_turn(
         lambda cwd: _make_git_metadata(cwd),
     )
 
-    manager = _v8_manager(tmp_path)
+    manager = _make_manager(tmp_path)
     try:
         session = manager.create_session()
         agent = _StubAgent(
@@ -2049,7 +1833,7 @@ async def test_concurrent_patch_during_stage2_preserves_patch_and_turn(
             history=[_user_message("staged-turn"), _assistant_message("staged-reply")],
         )
 
-        with _pause_stage2(monkeypatch, match_agent_name="main") as barrier:
+        with _pause_stage2(monkeypatch) as barrier:
             save_task = asyncio.create_task(session.save_history(cast("AgentProtocol", agent)))
             try:
                 await barrier.wait_started()
@@ -2066,8 +1850,7 @@ async def test_concurrent_patch_during_stage2_preserves_patch_and_turn(
         snap = _read_disk_snapshot(session.directory)
         assert snap.metadata.title == "patched-during-stage2"
         assert snap.metadata.last_user_prompt == "staged-turn"
-        assert snap.continuation.agents["main"].history_file == "history_main.json"
-        assert (session.directory / "history_main.json").is_file()
+        assert inspect_session(session.directory).messages("main") == agent.message_history
         assert _staging_files(manager.base_dir) == []
     finally:
         manager.close()

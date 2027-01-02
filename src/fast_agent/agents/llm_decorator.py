@@ -50,7 +50,6 @@ from pydantic import BaseModel
 import fast_agent.trace as run_trace
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.constants import (
-    CONTROL_MESSAGE_SAVE_HISTORY,
     FAST_AGENT_ALERT_CHANNEL,
     FAST_AGENT_ERROR_CHANNEL,
     FAST_AGENT_REMOVED_METADATA_CHANNEL,
@@ -64,6 +63,7 @@ from fast_agent.core.logging.logger import get_logger
 from fast_agent.core.model_resolution import get_context_model_references, resolve_model_reference
 from fast_agent.core.queued_input import capture_steering
 from fast_agent.core.turn_scope import invocation, is_isolated_turn
+from fast_agent.history.history_exporter import history_export_target
 from fast_agent.history.turns import merged_tool_result_channels
 from fast_agent.hooks.hook_messages import show_hook_failure
 from fast_agent.interfaces import (
@@ -847,12 +847,47 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
             The LLM's response as a PromptMessageExtended
         """
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
+        if (
+            multipart_messages
+            and (target := history_export_target(multipart_messages[-1])) is not None
+        ):
+            # Export is local I/O, not a model turn. Don't admit it to the journal
+            # or let it run inference hooks.
+            use_history = (
+                final_request_params.use_history
+                if final_request_params is not None
+                else self.config.use_history
+            )
+            return self._save_history_control(
+                multipart_messages[:-1], target, use_history=use_history
+            )
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' generate"):
             async with invocation(self, multipart_messages, final_request_params):
                 result = await self.generate_impl(multipart_messages, final_request_params, tools)
                 _trace_outcome(result)
                 return result
+
+    def _save_history_control(
+        self, messages: list[PromptMessageExtended], target: str, *, use_history: bool
+    ) -> PromptMessageExtended:
+        from fast_agent.mcp.prompt_serialization import save_messages
+        from fast_agent.session.format import in_journal_store
+
+        filename = target or f"{datetime.now():%y_%m_%d_%H_%M}-conversation.json"
+        output_path = Path(filename).expanduser()
+        if in_journal_store(output_path):
+            raise ValueError("History export destination must be outside the journal store.")
+        manager = self.context.session_manager if self.context else None
+        if manager and output_path.resolve().is_relative_to(
+            (manager.home_dir / "sessions").resolve()
+        ):
+            raise ValueError("History export destination must be outside the legacy session store.")
+        history = self._message_history if use_history else self._template_prefix_messages()
+        save_messages([*history, *messages], str(output_path))
+        return PromptMessageExtended(
+            role="assistant", content=[text_content(f"History saved to {filename}")]
+        )
 
     async def generate_impl(
         self,
@@ -1001,7 +1036,9 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         multipart_messages, final_request_params = self._normalize_request(messages, request_params)
 
         with self._tracer.start_as_current_span(f"Agent: '{self._name}' structured_schema"):
-            async with invocation(self, multipart_messages, final_request_params):
+            async with invocation(
+                self, multipart_messages, final_request_params, structured_schema=True
+            ):
                 result = await self.structured_schema_impl(
                     multipart_messages,
                     schema,
@@ -1380,14 +1417,7 @@ class LlmDecorator(StreamingAgentMixin, AgentProtocol):
         *,
         steered: Sequence[PromptMessageExtended] = (),
     ) -> None:
-        """Persist the last turn unless explicitly disabled by control text."""
-        # Provider-requested follow-ups have no new user/tool input, but their
-        # assistant response must still be retained for subsequent inference.
-        if sanitized_messages and sanitized_messages[-1].first_text().startswith(
-            CONTROL_MESSAGE_SAVE_HISTORY
-        ):
-            return
-
+        """Persist the last turn, including input-free provider follow-ups."""
         history_messages = [self._strip_removed_metadata(msg) for msg in sanitized_messages]
         history_messages.extend(self._strip_removed_metadata(msg) for msg in steered)
         if assistant_message is not None:

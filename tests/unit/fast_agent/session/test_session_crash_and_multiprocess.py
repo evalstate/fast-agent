@@ -1,15 +1,12 @@
 """Subprocess SIGKILL, multi-process contention, and crash-ordering tests (WP-0.2).
 
 Verifies INV-2, INV-5, INV-7, and INV-8 using real child Python processes
-(``subprocess.Popen`` + ``SIGKILL``, never ``multiprocessing.fork``) and zero
-legacy info-view imports so the suite runs on HEAD and seamlessly validates
-Phase-1 APIs after WP-1/WP-2.
+(``subprocess.Popen`` + ``SIGKILL``, never ``multiprocessing.fork``) against the same v9 journal runtime as the host.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import random
 import signal
@@ -38,12 +35,15 @@ from fast_agent.llm.usage_tracking import (
 from fast_agent.ptc.store import SandboxStore
 from fast_agent.session import session_manager as session_manager_module
 from fast_agent.session import terminal_pointers as terminal_pointers_module
+from fast_agent.session.inspection import inspect_session
+from fast_agent.session.journal import _files, application
+from fast_agent.session.journal.conversation import read_revision
+from fast_agent.session.journal.sandbox import validated_value
 from fast_agent.session.locking import SessionBusyError, SessionLockStore, SessionOwnerLease
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.snapshot import (
     SessionChildLinkSnapshot,
     SessionSnapshot,
-    load_session_snapshot,
 )
 from fast_agent.session.subagent_runs import (
     collect_hc_child_ledger_snapshots,
@@ -77,21 +77,12 @@ def _session_id(obj: object) -> str:
 
 
 def _read_disk_snapshot(session_dir: Path) -> SessionSnapshot:
-    raw = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
-    return load_session_snapshot(raw)
+    return inspect_session(session_dir).snapshot
 
 
 def _read_session_snapshot(manager: SessionManager, session_id: str) -> SessionSnapshot | None:
-    read_session = getattr(manager, "read_session", None)
-    if callable(read_session):
-        stored = read_session(session_id)
-        if stored is None:
-            return None
-        return cast("SessionSnapshot", cast("Any", stored).snapshot)
-    session_dir = manager.base_dir / session_id
-    if not (session_dir / "session.json").is_file():
-        return None
-    return _read_disk_snapshot(session_dir)
+    stored = manager.read_session(session_id)
+    return None if stored is None else stored.snapshot
 
 
 def _is_session_owned_target(
@@ -323,35 +314,21 @@ def _close_worker_cleanly(proc: subprocess.Popen[str]) -> int:
     return proc.returncode
 
 
-def _assert_seeded_files_intact(
-    session_dir: Path,
-    snap: SessionSnapshot,
-    *,
-    label: str,
-) -> None:
-    """Require all seeded/referenced history_file and ptc_store_file entries to exist and parse."""
-    for agent_name in ("agent_a", "agent_b"):
-        assert agent_name in snap.continuation.agents, f"{label}: missing {agent_name} in snapshot"
-        agent_snap = snap.continuation.agents[agent_name]
-        assert agent_snap.history_file is not None, f"{label}: {agent_name} history_file is None"
-        hist_path = session_dir / agent_snap.history_file
-        assert hist_path.is_file(), (
-            f"{label}: referenced {agent_snap.history_file} missing after SIGKILL"
-        )
-        parsed = json.loads(hist_path.read_text(encoding="utf-8"))
-        assert isinstance(parsed.get("messages"), list), (
-            f"{label}: {agent_snap.history_file} missing messages list"
-        )
-
-        assert agent_snap.ptc_store_file is not None, (
-            f"{label}: {agent_name} ptc_store_file is None"
-        )
-        ptc_path = session_dir / agent_snap.ptc_store_file
-        assert ptc_path.is_file(), (
-            f"{label}: referenced {agent_snap.ptc_store_file} missing after SIGKILL"
-        )
-        ptc_parsed = json.loads(ptc_path.read_text(encoding="utf-8"))
-        assert isinstance(ptc_parsed, dict), f"{label}: {agent_snap.ptc_store_file} not a JSON dict"
+def _assert_seeded_publication_intact(session_dir: Path, workspace: Path) -> int:
+    """Read both agent histories and PTC values from one verified journal publication."""
+    saved = application.read_snapshot(session_dir, workspace=workspace)
+    for name in ("agent_a", "agent_b"):
+        cursor = saved.view.cursor(name)
+        conversation = read_revision(saved, workspace, name, cursor.tip)
+        store = conversation.sandbox.store
+        assert store is not None
+        # Match the sandbox value against that same publication's latest turn.
+        turn = conversation.messages[-2].first_text().rsplit(" ", 1)[-1]
+        assert conversation.messages[-1].first_text() == f"{name} assistant turn {turn}"
+        value = next(v for v in saved.view.agents[name].head().root.values if v.key == "turn")
+        assert validated_value(saved.read(value.data)) == int(turn)
+    assert saved.manifest.tip is not None
+    return saved.manifest.tip.sequence
 
 
 # ---------------------------------------------------------------------------
@@ -363,12 +340,11 @@ def test_sigkill_crash_loop_releases_lock_and_preserves_valid_snapshots(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Repeated SIGKILL mid-save releases OS FileLock immediately and leaves valid JSON."""
+    """Repeated SIGKILL mid-save releases ownership and leaves a valid committed journal."""
     runtime_dir = tmp_path / "run"
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
     home_dir = tmp_path / ".fast-agent"
     rng = random.Random(20261211)
-    json_errors: list[str] = []
     cycles = 3
 
     with _WorkerGroup() as group:
@@ -392,14 +368,12 @@ def test_sigkill_crash_loop_releases_lock_and_preserves_valid_snapshots(
         for cycle, session_id, proc in workers:
             ready = _read_ready_line(proc)
             session_dir = Path(ready.split(" ", 1)[1])
-            ready_snap = _read_disk_snapshot(session_dir)
-            ready_last_activity = ready_snap.last_activity
+            ready_sequence = _assert_seeded_publication_intact(session_dir, tmp_path)
 
             probe_mgr = SessionManager(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
-                session_format=8,
             )
             try:
                 assert _is_session_owned_target(probe_mgr, session_dir, session_id), (
@@ -416,25 +390,8 @@ def test_sigkill_crash_loop_releases_lock_and_preserves_valid_snapshots(
                 and time.monotonic() < hard_deadline
                 and proc.poll() is None
             ):
-                try:
-                    raw_snap = (session_dir / "session.json").read_text(encoding="utf-8")
-                    polled_snap = load_session_snapshot(json.loads(raw_snap))
-                    if polled_snap.last_activity > ready_last_activity:
-                        post_ready_progress = True
-                except json.JSONDecodeError as exc:
-                    json_errors.append(f"cycle {cycle} session.json: {exc}")
-                except FileNotFoundError:
-                    json_errors.append(f"cycle {cycle} session.json missing")
-                for agent_file in ("history_agent_a.json", "history_agent_b.json"):
-                    path = session_dir / agent_file
-                    try:
-                        payload = json.loads(path.read_text(encoding="utf-8"))
-                        if not isinstance(payload, dict) or "messages" not in payload:
-                            json_errors.append(f"cycle {cycle} {agent_file}: invalid shape")
-                    except FileNotFoundError:
-                        pass
-                    except json.JSONDecodeError as exc:
-                        json_errors.append(f"cycle {cycle} {agent_file}: {exc}")
+                observed = _assert_seeded_publication_intact(session_dir, tmp_path)
+                post_ready_progress |= observed > ready_sequence
 
             _assert_worker_alive_before_sigkill(proc, f"cycle {cycle}")
             assert post_ready_progress, (
@@ -450,7 +407,6 @@ def test_sigkill_crash_loop_releases_lock_and_preserves_valid_snapshots(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
-                session_format=8,
             )
             try:
                 assert not _is_session_owned_target(fresh_mgr, session_dir, session_id), (
@@ -462,11 +418,11 @@ def test_sigkill_crash_loop_releases_lock_and_preserves_valid_snapshots(
                 assert _owns_session_target(fresh_mgr, loaded.directory, loaded)
                 snap = _read_disk_snapshot(loaded.directory)
                 assert snap.session_id == session_id
-                _assert_seeded_files_intact(loaded.directory, snap, label=f"cycle {cycle}")
+                assert (
+                    _assert_seeded_publication_intact(loaded.directory, tmp_path) > ready_sequence
+                )
             finally:
                 fresh_mgr.close()
-
-    assert not json_errors, f"Observed torn/corrupt JSON during SIGKILL cycles: {json_errors[:5]}"
 
 
 @pytest.mark.asyncio
@@ -483,24 +439,14 @@ async def test_sigkill_crash_loop_hc_child_lock_free_reader_never_sees_missing_h
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
     )
     try:
         parent = parent_mgr.create_session()
         parent_id = _session_id(parent)
         rng = random.Random(20261212)
-        missing_errors: list[str] = []
-        json_errors: list[str] = []
-        rotation_errors: list[str] = []
 
-        # 1. Deterministic rotation-window check: after every os.replace touching the child
-        #    directory during a rotating save, history_agent_a.json must remain present & valid.
-        det_mgr = SessionManager(
-            cwd=tmp_path,
-            home_override=home_dir,
-            respect_env_override=False,
-            session_format=8,
-        )
+        # Verify the selected transcript on both sides of the manifest publication seam.
+        det_mgr = SessionManager(cwd=tmp_path, home_override=home_dir, respect_env_override=False)
         try:
             det_child = det_mgr.create_hc_child_session(
                 parent.directory,
@@ -518,50 +464,23 @@ async def test_sigkill_crash_loop_hc_child_lock_free_reader_never_sees_missing_h
             det_agent = _StubAgent("agent_a", model="gpt-test")
             det_agent.add_turn(1)
             await det_child.save_history(cast("AgentProtocol", det_agent))
-            assert (det_child.directory / "history_agent_a.json").is_file()
+            original = inspect_session(det_child.directory).messages("agent_a")
+            det_agent.add_turn(2)
+            expected = list(det_agent.message_history)
+            real_replace = _files.replace
+            seen = []
 
-            real_replace = os.replace
-            replace_checks = 0
-            spying = True
+            def _spy_replace(src: Path, dst: str, *, dst_dir_fd: int) -> None:
+                if dst == "session.json":
+                    assert inspect_session(det_child.directory).messages("agent_a") == original
+                real_replace(src, dst, dst_dir_fd=dst_dir_fd)
+                if dst == "session.json":
+                    seen.append(inspect_session(det_child.directory).messages("agent_a"))
 
-            def _spy_replace(src: Any, dst: Any) -> None:
-                nonlocal replace_checks
-                real_replace(src, dst)
-                if not spying:
-                    return
-                src_path = Path(os.fspath(src))
-                dst_path = Path(os.fspath(dst))
-                if (
-                    src_path.parent != det_child.directory
-                    and dst_path.parent != det_child.directory
-                ):
-                    return
-                replace_checks += 1
-                hist_path = det_child.directory / "history_agent_a.json"
-                try:
-                    parsed = json.loads(hist_path.read_text(encoding="utf-8"))
-                    if not isinstance(parsed, dict) or not isinstance(parsed.get("messages"), list):
-                        rotation_errors.append(
-                            f"invalid history shape after replace({src_path.name} -> {dst_path.name})"
-                        )
-                except FileNotFoundError:
-                    rotation_errors.append(
-                        f"history_agent_a.json transiently missing after replace({src_path.name} -> {dst_path.name})"
-                    )
-                except json.JSONDecodeError as exc:
-                    rotation_errors.append(
-                        f"torn history JSON after replace({src_path.name} -> {dst_path.name}): {exc}"
-                    )
-
-            monkeypatch.setattr(os, "replace", _spy_replace)
-            try:
-                det_agent.add_turn(2)
+            with monkeypatch.context() as patch:
+                patch.setattr(_files, "replace", _spy_replace)
                 await det_child.save_history(cast("AgentProtocol", det_agent))
-            finally:
-                spying = False
-                monkeypatch.setattr(os, "replace", real_replace)
-
-            assert replace_checks > 0, "Expected os.replace spy to observe rotating history save"
+            assert seen == [expected]
         finally:
             det_mgr.close()
 
@@ -588,10 +507,7 @@ async def test_sigkill_crash_loop_hc_child_lock_free_reader_never_sees_missing_h
             for cycle, child_id, proc in workers:
                 ready = _read_ready_line(proc)
                 child_dir = Path(ready.split(" ", 1)[1])
-                ready_snap = _read_disk_snapshot(child_dir)
-                ready_last_activity = ready_snap.last_activity
-                assert (child_dir / "history_agent_a.json").is_file()
-                assert (child_dir / "history_agent_b.json").is_file()
+                ready_sequence = _assert_seeded_publication_intact(child_dir, tmp_path)
                 assert _is_session_owned_target(parent_mgr, child_dir, child_id), (
                     f"cycle {cycle}: expected child session to be owned before SIGKILL"
                 )
@@ -609,21 +525,8 @@ async def test_sigkill_crash_loop_hc_child_lock_free_reader_never_sees_missing_h
                     if poll_count % 25 == 0:
                         rollups = collect_hc_child_usage_rollups(parent_mgr, parent=parent)
                         assert isinstance(rollups, tuple)
-                    for fname in ("session.json", "history_agent_a.json", "history_agent_b.json"):
-                        fpath = child_dir / fname
-                        try:
-                            raw = fpath.read_text(encoding="utf-8")
-                            parsed = json.loads(raw)
-                            if fname == "session.json":
-                                polled_snap = load_session_snapshot(parsed)
-                                if polled_snap.last_activity > ready_last_activity:
-                                    post_ready_progress = True
-                        except FileNotFoundError:
-                            missing_errors.append(
-                                f"cycle {cycle} poll {poll_count}: missing {fname}"
-                            )
-                        except json.JSONDecodeError as exc:
-                            json_errors.append(f"cycle {cycle} poll {poll_count}: {fname}: {exc}")
+                    observed = _assert_seeded_publication_intact(child_dir, tmp_path)
+                    post_ready_progress |= observed > ready_sequence
 
                 _assert_worker_alive_before_sigkill(proc, f"hc cycle {cycle}")
                 assert post_ready_progress, (
@@ -640,13 +543,7 @@ async def test_sigkill_crash_loop_hc_child_lock_free_reader_never_sees_missing_h
                 )
                 snap = _read_disk_snapshot(child_dir)
                 assert snap.session_id == child_id
-                _assert_seeded_files_intact(child_dir, snap, label=f"hc cycle {cycle}")
-
-        assert not json_errors, f"Torn JSON observed: {json_errors[:5]}"
-        assert not rotation_errors, (
-            f"Deterministic rotation window exposed missing/torn history: {rotation_errors[:5]}"
-        )
-        assert not missing_errors, f"Transient FileNotFoundError observed: {missing_errors[:5]}"
+                assert _assert_seeded_publication_intact(child_dir, tmp_path) > ready_sequence
     finally:
         parent_mgr.close()
 
@@ -670,7 +567,6 @@ def test_multiprocess_owner_lock_blocks_load_and_delete_but_allows_fork(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
         surface="process-b",
     )
     try:
@@ -720,7 +616,9 @@ def test_multiprocess_owner_lock_blocks_load_and_delete_but_allows_fork(
             forked_snap = _read_disk_snapshot(forked.directory)
             assert forked_snap.continuation.lineage.forked_from == session_id
             assert forked_snap.metadata.title == "Fork while owned"
-            assert (forked.directory / "history_main.json").is_file()
+            assert inspect_session(forked.directory).messages("main") == inspect_session(
+                session_dir
+            ).messages("main")
 
             # 4. Tell Process A to close cleanly; Process B can now load_session(session_id).
             returncode = _close_worker_cleanly(proc)
@@ -759,7 +657,6 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
     )
     try:
         root_session = root_mgr.create_session_with_id(shared_id)
@@ -781,7 +678,6 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
         retain_multiple=True,
     )
     try:
@@ -794,7 +690,6 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
             cwd=tmp_path,
             home_override=home_dir,
             respect_env_override=False,
-            session_format=8,
         )
         try:
             child_b = child_b_mgr.create_hc_child_session(
@@ -875,7 +770,6 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
-                session_format=8,
             )
             try:
                 with pytest.raises(ValueError, match="no longer owned"):
@@ -914,7 +808,6 @@ async def test_directory_keyed_locks_isolate_same_id_hc_children_and_root(
                 cwd=tmp_path,
                 home_override=home_dir,
                 respect_env_override=False,
-                session_format=8,
             )
             try:
                 interrupted = inspector_mgr.find_interrupted_terminal_session(
@@ -1143,7 +1036,7 @@ async def test_clean_close_persists_inactive_and_completed_before_unlink_and_unl
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """INV-8: session.json must already have active=False and completed before pointer unlink and lock release."""
+    """INV-8: publish inactive and completed before pointer unlink and lock release."""
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     home_dir = tmp_path / ".fast-agent"
 
@@ -1151,13 +1044,11 @@ async def test_clean_close_persists_inactive_and_completed_before_unlink_and_unl
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
     )
     child_mgr = SessionManager(
         cwd=tmp_path,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
     )
     try:
         parent = parent_mgr.create_session_with_id("order-parent")
@@ -1191,18 +1082,13 @@ async def test_clean_close_persists_inactive_and_completed_before_unlink_and_unl
 
         real_remove_pointer = terminal_pointers_module.remove_terminal_pointer
 
-        def _spy_remove_pointer(
-            core_id: str,
-            terminal_id: str,
-            *,
-            expected_session_id: str | None = None,
-        ) -> None:
+        def _spy_remove_pointer(core_id: str, terminal_id: str, **kwargs: Any) -> None:
             snap = _read_disk_snapshot(child.directory)
             att = snap.execution.terminal_attachment
             observed_at_unlink.append(
                 (att.active if att is not None else None, snap.execution.status)
             )
-            real_remove_pointer(core_id, terminal_id, expected_session_id=expected_session_id)
+            real_remove_pointer(core_id, terminal_id, **kwargs)
 
         monkeypatch.setattr(session_manager_module, "remove_terminal_pointer", _spy_remove_pointer)
         monkeypatch.setattr(
@@ -1281,7 +1167,6 @@ async def _run_crash_writer(
         cwd=cwd,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
         surface="crash-writer",
     )
     if parent_dir:
@@ -1308,7 +1193,7 @@ async def _run_crash_writer(
     agent_b = _StubAgent("agent_b", model="gpt-test", ptc_store=store_b)
     registry: dict[str, Any] = {"agent_a": agent_a, "agent_b": agent_b}
 
-    # Initial turn for both agents so history_<agent>.json and ptc_store files exist before READY.
+    # Publish one complete history and PTC value for each agent before READY.
     agent_a.add_turn(1)
     await store_a.functions()["store"]("turn", 1)
     await session.save_history(cast("AgentProtocol", agent_a), agent_registry=registry)
@@ -1350,7 +1235,6 @@ async def _run_hold_session(
         cwd=cwd,
         home_override=home_dir,
         respect_env_override=False,
-        session_format=8,
         surface="hold-worker",
     )
     try:

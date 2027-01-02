@@ -1,4 +1,4 @@
-"""Route full-host ACP addresses without probing more than one store format."""
+"""Route full-host ACP addresses to an exact workspace and journal instance."""
 
 from __future__ import annotations
 
@@ -12,12 +12,6 @@ if TYPE_CHECKING:
     from fast_agent.session import Session, SessionManager, StoredSession
 
 
-def uses_journal(manager: SessionManager) -> bool:
-    from fast_agent.session import SessionManager
-
-    return isinstance(manager, SessionManager) and manager.format_version == 9
-
-
 def _prefix(manager: SessionManager) -> str:
     # A slash cannot occur in a v8 ID. This is routing, not authentication.
     scope = sha256(os.fsencode(manager.base_dir) + b"\0" + os.fsencode(manager.workspace_dir))
@@ -25,36 +19,48 @@ def _prefix(manager: SessionManager) -> str:
 
 
 def wire_id(manager: SessionManager, target: Session | StoredSession) -> str:
-    if not uses_journal(manager):
-        return target.session_id
     from fast_agent.session import StoredSession
 
     if isinstance(target, StoredSession):
         instance = target.instance
     else:
-        assert target.journal is not None
         instance = target.journal.snapshot.manifest.instance
     if not instance:
         raise ValueError("Missing journal instance")
     return f"{_prefix(manager)}{target.session_id}/{instance}"
 
 
-def request_id(manager: SessionManager, address: str) -> str:
+def request_target(manager: SessionManager, address: str) -> tuple[str, str]:
     """Check untrusted protocol input before any lookup. Check the instance again under lease."""
-    if not uses_journal(manager):
-        if "/" in address or "\\" in address or address != address.strip():
-            raise RequestError.session_not_found(address)
-        return address
-
     from fast_agent.session.journal import application, wire
 
     prefix = _prefix(manager)
     if not address.startswith(prefix):
-        raise RequestError.session_not_found(address)
+        try:
+            application.SESSION_ID.validate_python(address, strict=True)
+        except ValueError:
+            raise RequestError.session_not_found(address) from None
+        # A legacy ID does not pin a workspace or instance. Never resolve it
+        # against either store, even if it would match a migrated journal.
+        raise RequestError(
+            -32002,
+            "Resource not found",
+            {
+                "sessionId": address,
+                "reason": (
+                    "Use the session ID returned by your ACP client's session list. "
+                    "For an unmigrated v8 session, first run "
+                    "`fast-agent session migrate --apply` in the original workspace and home, "
+                    "then refresh the list."
+                ),
+            },
+        )
     name, _, instance = address[len(prefix) :].partition("/")
     try:
-        wire.FILE_ID.validate_python(instance, strict=True)
-        return application.SESSION_ID.validate_python(name, strict=True)
+        return (
+            application.SESSION_ID.validate_python(name, strict=True),
+            wire.FILE_ID.validate_python(instance, strict=True),
+        )
     except ValueError as exc:
         raise RequestError.session_not_found(address) from exc
 

@@ -23,7 +23,7 @@ from fast_agent.core.agent_app import AgentApp
 from fast_agent.core.agent_instance_factory import CallableAgentInstanceFactory
 from fast_agent.core.exceptions import PromptExitError
 from fast_agent.core.fastagent import AgentInstance, RunRuntime, RunSettings
-from fast_agent.session.format import session_root, session_version
+from fast_agent.session.format import session_root
 from fast_agent.tools.execution_environment import (
     ShellExecution,
     ShellExecutionOptions,
@@ -281,7 +281,7 @@ async def test_file_harness_persistence_removes_empty_session_on_startup_error(
     with pytest.raises(ValueError, match="Agent 'missing' not found"):
         await persistence.create_or_load("customer-123", instance, "missing")
 
-    assert not (session_root(tmp_path, session_version()) / "customer-123").exists()
+    assert not (session_root(tmp_path) / "customer-123").exists()
 
 
 @pytest.mark.asyncio
@@ -871,7 +871,7 @@ async def test_harness_session_validation_failure_removes_new_empty_session(
     with pytest.raises(RuntimeError, match="invalid provider state"):
         await sessions.create("new-session")
 
-    assert not (session_root(tmp_path, session_version()) / "new-session").exists()
+    assert not (session_root(tmp_path) / "new-session").exists()
 
 
 @pytest.mark.asyncio

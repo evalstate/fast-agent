@@ -762,9 +762,7 @@ class CompletionEngine:
                 display_meta=display_meta,
                 compact_display=(
                     f"{session_id[:8]}…"
-                    if manager.format_version == 9
-                    and len(display_name) > 9
-                    and prefixes[session_id[:8]] == 1
+                    if len(display_name) > 9 and prefixes[session_id[:8]] == 1
                     else ""
                 ),
             )

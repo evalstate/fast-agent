@@ -529,7 +529,7 @@ def _history_command_completions(
 
     subcommands = dict(HISTORY_COMMAND_COMPLETION_DESCRIPTIONS)
     manager = completer.session_manager
-    if manager is not None and manager.format_version == 9:
+    if manager is not None:
         # The visible rows can include wakes or omit compacted turns. Only the
         # pinned in-memory projection supplies rewind indices; never read disk on Tab.
         session = manager.current_session

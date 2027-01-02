@@ -108,7 +108,7 @@ async def test_regular_resume_uses_selected_route_only_until_first_profile(tmp_p
     )
     assert application.profile(replay).continuation.agents == {"dev": expected}
 
-    manager = SessionManager(cwd=tmp_path, home_override=home, session_format=9)
+    manager = SessionManager(cwd=tmp_path, home_override=home)
     try:
         stored = manager.read_session(sid)
         assert stored is not None and stored.snapshot.continuation.active_agent == "dev"

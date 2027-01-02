@@ -126,11 +126,9 @@ def _resumable_session_id(session: "Session | None") -> str | None:
         or session.snapshot.requires_endpoint_options
     ):
         return None
-    if (
-        not session.snapshot.history_files
-        and not any(agent.journal for agent in session.snapshot.continuation.agents.values())
-        and not _has_persisted_event_subscriptions(session)
-    ):
+    if not any(
+        agent.journal for agent in session.snapshot.continuation.agents.values()
+    ) and not _has_persisted_event_subscriptions(session):
         return None
     return session.session_id or None
 
@@ -143,12 +141,7 @@ def report_session(
     if program_resume_configured():
         report_program_resume_session(
             _resumable_session_id(session),
-            session_format=session.snapshot.schema_version if session is not None else None,
-            session_instance=(
-                session.journal.view.instance
-                if session is not None and session.snapshot.schema_version == 9 and session.journal
-                else None
-            ),
+            session_instance=session.journal.view.instance if session is not None else None,
         )
     if not session_reporting_enabled():
         return

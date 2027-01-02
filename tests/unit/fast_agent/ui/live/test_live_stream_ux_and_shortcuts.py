@@ -237,12 +237,10 @@ async def test_f11_toggles_persistent_across_live_views_and_ctrl_x_l() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("session_format", [8, None], ids=["v8", "default"])
 @pytest.mark.parametrize("during_save", [False, True])
 @pytest.mark.parametrize("shortcut", ["on_cycle_reasoning", "on_toggle_persistent"])
 async def test_reasoning_shortcut_updates_resume_without_another_turn(
     tmp_path: Path,
-    session_format: Literal[8] | None,
     during_save: bool,
     shortcut: Literal["on_cycle_reasoning", "on_toggle_persistent"],
 ) -> None:
@@ -257,7 +255,6 @@ async def test_reasoning_shortcut_updates_resume_without_another_turn(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=session_format,
     )
     session = manager.create_session()
     agent = LlmAgent(AgentConfig("worker"), context=Context())
@@ -273,7 +270,7 @@ async def test_reasoning_shortcut_updates_resume_without_another_turn(
         cycle = callbacks[shortcut]
         if during_save:
             # The save captures the agent synchronously, then yields for staging.
-            # Change the selection on that first yield, before either format commits.
+            # Change the selection on that first yield, before the journal commits.
             asyncio.get_running_loop().call_soon(cycle)
         await session.save_history(agent)
         if not during_save:

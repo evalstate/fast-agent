@@ -129,7 +129,7 @@ To inspect what the agent did instead, use **Shift+↑** to
 ## Check what this run saves
 
 Press **F5** and look under **Capabilities → Runtime**. **Session history**
-reports the session actually attached: **Journal v9**, **Legacy v8**, or
+reports the session actually attached: **Journal v9** or
 **Not saved**. Select the row to see details such as the session's storage path.
 
 **ATIF v2** reports whether this run is recording a live trace, where it will

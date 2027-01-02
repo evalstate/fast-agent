@@ -45,9 +45,7 @@ pytestmark = [
 async def _session(
     workspace: Path, session_id: str | None = None
 ) -> AsyncGenerator[tuple[Session, McpAgent, SessionManager]]:
-    with closing(
-        SessionManager(cwd=workspace, home_override=workspace / ".fast-agent", session_format=9)
-    ) as manager:
+    with closing(SessionManager(cwd=workspace, home_override=workspace / ".fast-agent")) as manager:
         async with scripted_agent(None, None, None, None) as (agent, _):
             context = agent.context
             assert context is not None and context.config is not None

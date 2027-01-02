@@ -300,10 +300,17 @@ class ACPPromptFlow:
         if instance is None:
             raise RequestError.session_not_found(session_id)
 
+        session_state = self._host._live_sessions.session_state.get(session_id)
+        if session_state is not None and session_state.session_manager is not None:
+            persisted = session_state.persisted_session
+            if persisted is None or not session_state.session_manager.owns_session(persisted):
+                # The live address pins this handle, not any later journal that
+                # happens to take its local name.
+                raise RequestError.session_not_found(session_id)
+
         processed_prompt = inline_resources_for_slash_command(prompt)
         mcp_content_blocks = convert_acp_prompt_to_mcp_content_blocks(processed_prompt)
         prompt_message = PromptMessageExtended(role="user", content=mcp_content_blocks)
-        session_state = self._host._live_sessions.session_state.get(session_id)
         current_agent_name = self._resolve_current_agent_name(session_state, instance)
         return PromptTurn(
             instance=instance,

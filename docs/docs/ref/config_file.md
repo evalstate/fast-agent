@@ -49,16 +49,15 @@ git_aware: false
 
 --8<-- "_generated/session_history_config_snippet.md"
 
-`session_history` controls session persistence. Local POSIX sessions use
-`.fast-agent/sessions-v9/` by default; v8 uses `.fast-agent/sessions/`.
+`session_history` controls session persistence. Sessions use the v9 journal
+under `.fast-agent/sessions-v9/` on both POSIX and Windows.
 `go --atif2 PATH` disables session saving for that run, even if `session_history` is true.
 Add `--atif2-with-session` to record both a session and an [ATIF v2 trace](../guides/atif.md).
 
 `session_history_window` limits resume completions and ordinal selection
-(e.g. `/session resume 1`). Only v8 automatically prunes older sessions
-when new ones are created. See [Sessions](../guides/sessions.md) for
-migration, rewind and explicit journal maintenance.
-Set `session_history_window: 0` for an unlimited window (including no v8 auto-pruning).
+(e.g. `/session resume 1`). It does not delete old sessions. Use
+`session_history_window: 0` for an unlimited window. See [Sessions](../guides/sessions.md)
+for migration, rewind and explicit journal maintenance.
 
 You can [export a saved session as an agent trace](../guides/agent-traces.md) or
 [an ATIF v1.8 trajectory](../guides/agent-traces.md#export-atif-v18).
@@ -444,7 +443,7 @@ For a complete guide, see [Model Overlays](../models/model_overlays/).
 ## Runtime Environment Variables
 
 - `FAST_AGENT_DISABLE_UV_LOOP=1`: Disable uvloop even if installed (non-Windows). By default, uvloop is used when available.
-- `FAST_AGENT_SESSION_FORMAT=8` or `9`: Temporary store override during the platform transition. Defaults to 9 on POSIX and 8 elsewhere. Resume never switches stores. Use `fast-agent session migrate` to preview a one-time migration.
+- `FAST_AGENT_SESSION_FORMAT` no longer selects a store. Remove this setting from old launch scripts. See [upgrading older sessions](../guides/sessions.md#resume-or-import-an-older-session).
 
 ### Workspace and persistence
 

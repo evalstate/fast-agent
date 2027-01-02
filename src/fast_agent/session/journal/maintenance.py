@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from fast_agent.session.locking import SessionCheckpointBusyError, SessionLockStore
 
-from . import baseline, local, retention, storage, wire
+from . import _files, baseline, local, retention, storage, wire
 from .projection import Conflict
 
 if TYPE_CHECKING:
@@ -69,17 +69,14 @@ def summarize(snapshot: local.Snapshot) -> Summary:
 
 
 @contextmanager
-def _maintenance(home: Path, session_id: str) -> Generator[Path]:
+def _maintenance(home: Path, sid: str) -> Generator[Path]:
     """Same writer lease, but never republish an unconfirmed manifest on entry."""
-    if os.name != "posix":
-        raise NotImplementedError("session journal requires local POSIX storage")
-    sid = retention._SESSION_ID.validate_python(session_id, strict=True)
     path = home.resolve(strict=True) / "sessions-v9" / sid
     with retention._tree(path) as (top, store, _):
         if top != path:
             raise Conflict("maintenance requires a top-level session")
         with suppress(FileExistsError):
-            os.mkdir(".locks", mode=0o700, dir_fd=store)
+            _files.mkdir(".locks", dir_fd=store)
         with local.directory(".locks", parent=store):
             locks = SessionLockStore(path.parent)
 
@@ -209,10 +206,10 @@ def _estimate(snapshot: local.Snapshot, view: Projection) -> retention.Sweep:
     # Count physical packs once; obsolete optional index pages are also swept.
     with local.directory(snapshot.path) as root, local.directory("journal", parent=root) as journal:
         for name in retention._segments(snapshot):
-            sizes.append(os.stat(name, dir_fd=journal, follow_symlinks=False).st_size)
+            sizes.append(_files.stat(name, dir_fd=journal).st_size)
         for name in retention._indexes(snapshot):
             with suppress(FileNotFoundError):
-                info = os.stat(name, dir_fd=journal, follow_symlinks=False)
+                info = _files.stat(name, dir_fd=journal)
                 if retention._sweepable(info):
                     sizes.append(info.st_size)
     return retention.Sweep(orphans.files + len(sizes), orphans.bytes + sum(sizes))
@@ -236,8 +233,11 @@ def maintain(
     if gc_only and (drop_branch is not None or keep_turns is not None or agent is not None):
         raise ValueError("gc_only cannot change retention policy")
 
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("session journal requires local POSIX or Windows storage")
+    sid = retention._session_id(session_id)
     workspace = workspace.resolve(strict=True)
-    with _maintenance(home, session_id) as path:
+    with _maintenance(home, sid) as path:
         snapshot = local.recover(path, use_checkpoint=False)
         if snapshot.manifest != expected:
             raise Conflict("stale manifest; review the latest session before maintenance")

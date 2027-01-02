@@ -44,7 +44,7 @@ from fast_agent.session.subagent_runs import (
     collect_hc_child_ledger_snapshots,
     trace_active_hc_worker,
 )
-from fast_agent.session.terminal_pointers import HcParentSessionTarget
+from fast_agent.session.terminal_pointers import HcParentSessionTarget, owner_digest
 from fast_agent.trace.writer import journal_path
 
 if TYPE_CHECKING:
@@ -308,6 +308,8 @@ async def test_hc_worker_link_is_deduplicated_and_tracks_owner_loss(tmp_path: Pa
             parent_agent_name="main",
             hc_terminal_id="t31x",
             hc_name="private-worker",
+            instance=parent.journal.view.instance,
+            owner_digest=owner_digest(parent.journal.owner_token),
         ),
     )
     try:

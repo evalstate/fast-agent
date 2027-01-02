@@ -51,6 +51,7 @@ from .journal_history import history, visible
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from typing import BinaryIO
 
     from acp import Agent, Client
 
@@ -361,12 +362,48 @@ class _JournalAgent:
             self._sessions.clear()
 
 
+class _ProtocolPipe(asyncio.WriteTransport):
+    """Write complete frames to a reserved Windows descriptor, not sys.stdout."""
+
+    def __init__(self, pipe: BinaryIO) -> None:
+        super().__init__()
+        self.pipe = pipe
+        self.closed = False
+
+    def write(self, data: bytes | bytearray | memoryview) -> None:
+        self.pipe.write(data)
+        self.pipe.flush()
+
+    def close(self) -> None:
+        self.closed = True
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+
+async def _serve_windows(agent: Agent, pipe: BinaryIO) -> None:
+    # Windows ACP uses a thread for stdin and looks up sys.stdout at write
+    # time. Keep the SDK reader, but route frames independently of print().
+    from acp import stdio_streams
+
+    reader, stdout = await stdio_streams()
+    writer = asyncio.StreamWriter(
+        _ProtocolPipe(pipe), asyncio.StreamReaderProtocol(reader), None, asyncio.get_running_loop()
+    )
+    try:
+        await run_agent(agent, writer, reader, use_unstable_protocol=True)
+    finally:
+        writer.close()
+        stdout.close()
+        await stdout.wait_closed()
+
+
 async def run_server(host: JournalHost, *, exclusive: bool) -> None:
     """Serve a single trusted local stdio connection, only with explicit v9 routing."""
     if exclusive is not True or type(host) is not JournalHost:
         raise ValueError("Journal ACP requires one exclusive v9 host (--exclusive-v9)")
-    if os.name != "posix":
-        raise NotImplementedError("Journal ACP requires local POSIX storage and stdio")
+    if os.name not in ("posix", "nt"):
+        raise NotImplementedError("Journal ACP requires local POSIX or Windows storage and stdio")
     with ExitStack() as output:
         # Reserve the original pipe for the SDK. Cached writers (including fd 1
         # and subprocesses) go to stderr too, not just Python's current stdout.
@@ -382,6 +419,9 @@ async def run_server(host: JournalHost, *, exclusive: bool) -> None:
         try:
             # Unadvertised methods (including authentication) remain SDK -32601.
             # The installed SDK currently gates session/fork behind this flag.
-            await run_agent(cast("Agent", agent), use_unstable_protocol=True)
+            if sys.platform == "win32":
+                await _serve_windows(cast("Agent", agent), cast("BinaryIO", protocol.buffer))
+            else:
+                await run_agent(cast("Agent", agent), use_unstable_protocol=True)
         finally:
             await fence(agent.shutdown())

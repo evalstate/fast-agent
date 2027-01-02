@@ -89,6 +89,7 @@ def fake_hc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(executable.parent))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     monkeypatch.setenv("HC_TERMINAL_ID", "t120")
     monkeypatch.setenv("HC_TERMINAL_SOCKET", "/run/hc.sock")
 
@@ -400,7 +401,69 @@ async def test_resolve_hc_startup_recovery_resume_and_fresh_clear(
     )
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="v9 requires POSIX storage")
+@pytest.mark.asyncio
+async def test_hc_startup_will_not_recover_or_clear_a_legacy_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fast_agent.core.exceptions import AgentConfigError
+    from fast_agent.integrations.hc_children import HcEnvironment
+    from fast_agent.session.atomic_io import atomic_write_json
+    from fast_agent.session.terminal_pointers import terminal_pointer_path
+    from tests.support.legacy_session import write_legacy_session
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    home = tmp_path / ".fast-agent"
+    legacy = write_legacy_session(home, tmp_path, "same")
+    legacy_manifest = (legacy / "session.json").read_bytes()
+    manager = SessionManager(cwd=tmp_path, home_override=home)
+    try:
+        previous = manager.create_session_with_id("same")
+        previous.set_title("Earlier v9 session")
+        manager.bind_terminal("t120", core_id="core-1")
+        instance = previous.journal.view.instance
+    finally:
+        manager.close()
+
+    # A legacy pointer supersedes an older v9 binding, even when IDs match.
+    path = terminal_pointer_path("core-1", "t120")
+    assert path is not None
+    atomic_write_json(
+        path,
+        {
+            "core_id": "core-1",
+            "terminal_id": "t120",
+            "home_dir": str(home),
+            "session_id": legacy.name,
+            "session_dir": str(legacy),
+        },
+    )
+    before = path.read_bytes()
+    monkeypatch.setattr(
+        "fast_agent.cli.runtime.hc_recovery.hc_environment",
+        lambda: HcEnvironment(terminal_id="t120", socket_path="/run/hc.sock", executable="hc"),
+    )
+    monkeypatch.setattr("fast_agent.cli.runtime.hc_recovery.read_hc_core_id", lambda: "core-1")
+    monkeypatch.setattr(
+        "fast_agent.cli.runtime.hc_recovery.read_hc_terminal_children",
+        lambda _: HcTerminalChildren(stopped_by_restart=(HcChild("t121"),)),
+    )
+
+    def unexpected_prompt(plan: HcRecoveryPlan) -> Literal["fresh_clear"]:
+        pytest.fail(f"Unexpected recovery prompt for {plan.terminal_id}")
+
+    request = replace(_make_request(home=home), workspace=tmp_path)
+    with pytest.raises(AgentConfigError, match="session migrate --apply"):
+        await resolve_hc_startup_recovery(request, prompt_choice=unexpected_prompt)
+    assert request.resume is None
+    assert path.read_bytes() == before
+    assert (legacy / "session.json").read_bytes() == legacy_manifest
+    previous_binding = manager.find_interrupted_terminal_session("t120", core_id="core-1")
+    assert previous_binding is not None and previous_binding.instance == instance
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="simulated hc is a POSIX script")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("choice", ["resume", "fresh"])
 async def test_hc_stale_recovery_plan_cannot_resume_or_retire_replacement(
@@ -413,7 +476,6 @@ async def test_hc_stale_recovery_plan_cannot_resume_or_retire_replacement(
     from fast_agent.core.exceptions import AgentConfigError
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     fake_hc()
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)

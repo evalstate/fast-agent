@@ -37,6 +37,8 @@ from fast_agent.llm.model_info import ModelInfo
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.session import Session, SessionManager
+from fast_agent.session.journal.catalog import Pinned
+from fast_agent.session.journal.export import export_saved
 from fast_agent.types import LlmStopReason, PromptMessageExtended, RequestParams
 from tests.unit.fast_agent.commands.test_runtime_result_export import _make_request
 
@@ -155,7 +157,6 @@ async def test_harness_exports_compacted_tool_turn(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=8,
     )
     session = manager.create_session()
     manager.set_current_session(session)
@@ -176,9 +177,10 @@ async def test_harness_exports_compacted_tool_turn(
     async def compact(runner: ToolRunner, messages: list[PromptMessageExtended]) -> None:
         if runner.iteration == 2:
             result = await compact_conversation(
-                agent, settings=CompactionSettings(auto=False, keep_turns=0)
+                agent,
+                settings=CompactionSettings(auto=False, keep_turns=0),
+                recent_tool_exchanges=0,
             )
-            assert result.archive_file is not None
             assert result.strategy == strategy
 
     agent.tool_runner_hooks = ToolRunnerHooks(before_llm_call=compact)
@@ -216,42 +218,32 @@ async def test_harness_exports_compacted_tool_turn(
                 )
             assert caught.value is error
         assert _live_atif_session_dir(manager, harness_session) == session.directory
-        assert list(session.directory.glob("compacted_*.json"))
+        assert any(
+            revision.cause == "compact"
+            for revision in session.journal.view.agents["agent"].revisions.values()
+        )
         # The raw input remains distinct from the timestamped persisted copy.
         assert agent.last_turn_messages[0].timestamp is None
         payload = json.loads(output.read_text())
         assert "test-checkpoint" not in json.dumps(payload)
         steps = [step for step in payload["steps"] if not step.get("is_copied_context")]
-        assert [call["tool_call_id"] for step in steps for call in step.get("tool_calls", [])] == [
-            f"call-{index}" for index in range(1, terminal_call)
-        ]
-        assert [
-            result["content"]
-            for step in steps
-            for result in step.get("observation", {}).get("results", [])
-            if step["source"] != "system"
-        ] == [f"output {index}" for index in range(1, terminal_call)]
-        boundaries = [step for step in steps if step.get("extra", {}).get("context_management")]
-        assert len(boundaries) == 1
-        assert boundaries[0]["extra"]["context_management"]["strategy"] == strategy
-        # The second result completed before compaction, even if its next LLM call failed.
-        second_result = next(
-            step
-            for step in steps
-            if any(
-                result["content"] == "output 2"
-                for result in step.get("observation", {}).get("results", [])
-            )
+        if error is None:
+            # The successful live trace uses visible context and the current turn tail.
+            # Archived observations are available in the separate saved export.
+            assert any("[COMPACTED HISTORY]" in str(step["message"]) for step in steps)
+            _assert_tool_results(steps, range(2, terminal_call), has_image=media == "pending")
+        else:
+            # Failed one-shot export uses the raw turn, not a reconstructed branch.
+            assert not any("[COMPACTED HISTORY]" in str(step["message"]) for step in steps)
+            _assert_tool_results(steps, range(1, terminal_call), has_image=media != "none")
+
+        saved = tmp_path / "saved.json"
+        export_saved(Pinned(session.journal.snapshot, agent.name), saved)
+        saved_payload = json.loads(saved.read_text())
+        assert "test-checkpoint" not in json.dumps(saved_payload)
+        _assert_tool_results(
+            saved_payload["steps"], range(1, terminal_call), has_image=media != "none"
         )
-        assert second_result["step_id"] < boundaries[0]["step_id"]
-        image_parts = [
-            part
-            for step in steps
-            if isinstance(step["message"], list)
-            for part in step["message"]
-            if part["type"] == "image"
-        ]
-        assert len(image_parts) == int(media != "none")
         if error is not None:
             assert payload["extra"]["termination"] == {
                 "status": termination,
@@ -261,3 +253,23 @@ async def test_harness_exports_compacted_tool_turn(
     finally:
         await sessions._close_all()
         manager.close()
+
+
+def _assert_tool_results(steps: list[dict], indices: range, *, has_image: bool) -> None:
+    assert [call["tool_call_id"] for step in steps for call in step.get("tool_calls", [])] == [
+        f"call-{index}" for index in indices
+    ]
+    assert [
+        result["content"]
+        for step in steps
+        for result in step.get("observation", {}).get("results", [])
+        if step["source"] != "system"
+    ] == [f"output {index}" for index in indices]
+    images = [
+        part
+        for step in steps
+        if isinstance(step["message"], list)
+        for part in step["message"]
+        if part["type"] == "image"
+    ]
+    assert len(images) == int(has_image)

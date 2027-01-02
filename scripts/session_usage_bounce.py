@@ -7,6 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import fmean, pstdev
 
+from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL
+from fast_agent.mcp.prompts.prompt_load import usage_reports_from_message
+from fast_agent.session.format import is_journal, session_root
+from fast_agent.session.inspection import inspect_session
+
+DEFAULT_ROOT = session_root(Path(".cdx"))
+
 NUMERIC_FIELDS: tuple[str, ...] = (
     "input_tokens",
     "effective_input_tokens",
@@ -68,8 +75,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "sessions_root",
         nargs="?",
-        default=".cdx/sessions",
-        help="Session directory root (default: .cdx/sessions).",
+        type=Path,
+        default=DEFAULT_ROOT,
+        help=f"Session directory root (default: {DEFAULT_ROOT}).",
     )
     parser.add_argument(
         "--last",
@@ -159,7 +167,53 @@ def _select_history_files(session_dir: Path) -> list[Path]:
     )
 
 
+def _load_journal_turn_records(session_dir: Path) -> list[TurnUsageRecord]:
+    inspection = inspect_session(session_dir)
+    records: list[TurnUsageRecord] = []
+    for name in inspection.agent_names:
+        for index, message in enumerate(inspection.messages(name)):
+            channels = message.channels or {}
+            if message.role != "assistant" or FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in channels:
+                continue
+            diagnostics = (
+                _extract_text_payload(
+                    [
+                        content.model_dump()
+                        for content in channels.get("fast-agent-provider-diagnostics", ())
+                    ]
+                )
+                or {}
+            )
+            mode = diagnostics.get("websocket_request_mode")
+            outcome = diagnostics.get("websocket_turn_outcome")
+            for report in usage_reports_from_message(message):
+                usage = report.consumed
+                total, cached = usage.prompt.total, usage.prompt.cache_read
+                records.append(
+                    TurnUsageRecord(
+                        session_id=inspection.snapshot.session_id,
+                        history_file=name,
+                        message_index=index,
+                        request_mode=mode if isinstance(mode, str) else None,
+                        turn_outcome=outcome if isinstance(outcome, str) else None,
+                        input_tokens=total,
+                        effective_input_tokens=total - cached
+                        if total is not None and cached is not None
+                        else None,
+                        output_tokens=usage.completion.total,
+                        total_tokens=usage.total,
+                        reasoning_tokens=usage.completion.reasoning,
+                        tool_calls=usage.tool_calls,
+                        cache_hit_tokens=cached,
+                    )
+                )
+    return records
+
+
 def _load_turn_records(session_dir: Path) -> list[TurnUsageRecord]:
+    if is_journal(session_dir):
+        return _load_journal_turn_records(session_dir)
+    # Explicit historical report input only.
     records: list[TurnUsageRecord] = []
     for history_path in _select_history_files(session_dir):
         payload = _as_dict(_load_json(history_path))
@@ -186,21 +240,15 @@ def _load_turn_records(session_dir: Path) -> list[TurnUsageRecord]:
                 _extract_text_payload(channels.get("fast-agent-provider-diagnostics")) or {}
             )
 
+            mode = diag_payload.get("websocket_request_mode")
+            outcome = diag_payload.get("websocket_turn_outcome")
             records.append(
                 TurnUsageRecord(
                     session_id=session_dir.name,
                     history_file=history_path.name,
                     message_index=index,
-                    request_mode=(
-                        diag_payload.get("websocket_request_mode")
-                        if isinstance(diag_payload.get("websocket_request_mode"), str)
-                        else None
-                    ),
-                    turn_outcome=(
-                        diag_payload.get("websocket_turn_outcome")
-                        if isinstance(diag_payload.get("websocket_turn_outcome"), str)
-                        else None
-                    ),
+                    request_mode=mode if isinstance(mode, str) else None,
+                    turn_outcome=outcome if isinstance(outcome, str) else None,
                     input_tokens=_get_int(turn_payload.get("input_tokens")),
                     effective_input_tokens=_get_int(turn_payload.get("effective_input_tokens")),
                     output_tokens=_get_int(turn_payload.get("output_tokens")),
@@ -332,16 +380,21 @@ def _compute_accounting_stats(records: list[TurnUsageRecord]) -> AccountingStats
 
 def main() -> int:
     args = _parse_args()
-    sessions_root = Path(args.sessions_root)
+    sessions_root = args.sessions_root.expanduser().absolute()
     if not sessions_root.exists():
         print(f"session root not found: {sessions_root}")
         return 1
 
-    session_dirs = sorted(
-        (path for path in sessions_root.iterdir() if path.is_dir()),
-        key=lambda path: path.name,
-        reverse=True,
-    )[: args.last]
+    dirs = [
+        path for path in sessions_root.iterdir() if path.is_dir() and not path.name.startswith(".")
+    ]
+    if sessions_root.name == DEFAULT_ROOT.name:
+        # Journal IDs are random; use the manifest's modification time instead.
+        dirs = [path for path in dirs if (path / "session.json").is_file()]
+        dirs.sort(key=lambda path: (path / "session.json").stat().st_mtime_ns, reverse=True)
+    else:
+        dirs.sort(key=lambda path: path.name, reverse=True)
+    session_dirs = dirs[: args.last]
     if not session_dirs:
         print(f"no session directories found in {sessions_root}")
         return 1

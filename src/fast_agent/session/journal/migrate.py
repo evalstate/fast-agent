@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import os
 import re
 import stat
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -25,6 +29,8 @@ from fast_agent.constants import FAST_AGENT_COMPACTION_CHANNEL
 from fast_agent.history.atif_reconstruction import _count, _same_sequence
 from fast_agent.history.turns import is_user_prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
+from fast_agent.session.atomic_io import atomic_write_bytes
+from fast_agent.session.format import session_root
 from fast_agent.session.locking import (
     SessionBusyError,
     SessionCheckpointBusyError,
@@ -32,15 +38,14 @@ from fast_agent.session.locking import (
 )
 from fast_agent.session.ptc_checkpoint import HelperScope
 
-from . import local, wire
+from . import _files, checkpoint, local, packing, retention, wire
 from .copy import _prepare_observed, _scope
 from .legacy import _MAX_HISTORY, Baseline, _checkpoint, _document, _history
-from .records import Batch, Profiled, Ref, Titled
+from .records import AttemptObserved, Batch, Initialized, Profiled, Ref, Titled
 from .runtime import fence, owned
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from pathlib import Path
 
     from fast_agent.session.snapshot import SessionSnapshot
 
@@ -50,6 +55,8 @@ if TYPE_CHECKING:
 
 def _probe(path: Path, session_id: str) -> None:
     """Check a legacy lock without creating, truncating or publishing owner files."""
+    if os.name != "posix":
+        raise NotImplementedError("POSIX lock probe only")
     import fcntl
 
     try:
@@ -67,6 +74,12 @@ def _probe(path: Path, session_id: str) -> None:
 @contextmanager
 def _guard(directory: Path, *, preview: bool) -> Generator[os.stat_result]:
     """Use the manager's directory key, without invoking any v8 load or save."""
+    if sys.platform == "win32":
+        from . import _windows_legacy
+
+        with _windows_legacy.guard(directory, preview=preview) as before:
+            yield before
+        return
     root = directory.parent
     if not stat.S_ISDIR(root.lstat().st_mode) or (root / ".locks").is_symlink():
         raise ValueError("unsafe legacy sessions directory")
@@ -78,7 +91,7 @@ def _guard(directory: Path, *, preview: bool) -> Generator[os.stat_result]:
         yield before
         return
 
-    locks = SessionLockStore(root)
+    locks = SessionLockStore(root, create=not preview)
     key = locks.lock_key_for(directory)
     # The lock protocol is the only writer here. Don't let a supplied store
     # redirect even a lock write (or a busy-owner metadata read) elsewhere.
@@ -255,11 +268,15 @@ async def import_session(
 
 
 class ReceiptError(RuntimeError):
-    """Publication succeeded but a subsequent deletion might allow re-import."""
+    """Could not durably record a detached migration before publication."""
 
 
 class MigrationSkipped(ValueError):
     """A safe, user-facing reason to leave a legacy session alone."""
+
+
+class MigrationCompleted(MigrationSkipped):
+    """The receipt is complete and its v9 copy has been deleted."""
 
 
 # Source path problems are per-session skips. Do not hide storage failures
@@ -302,6 +319,17 @@ def _present(path: Path) -> bool:
     return True
 
 
+def matches_workspace(saved: str | None, workspace: Path) -> bool:
+    """Never resolve a path supplied by an old checkpoint (it could be a share)."""
+    if not saved or saved == str(workspace):
+        return True
+    if sys.platform == "win32" and len(workspace.drive) == 2:
+        # Earlier shells could record a lowercase drive letter. Match only
+        # that alias, not differently cased names on case-sensitive volumes.
+        return saved[:2].upper() == workspace.drive.upper() and saved[2:] == str(workspace)[2:]
+    return False
+
+
 def _eligible(directory: Path, saved: SessionSnapshot, workspace: Path) -> None:
     if saved.execution.child_link or _present(directory / "children"):
         raise MigrationSkipped("child session or parent with children")
@@ -311,7 +339,7 @@ def _eligible(directory: Path, saved: SessionSnapshot, workspace: Path) -> None:
         raise MigrationSkipped("multi-agent checkpoint; use session journal import --name")
     if not saved.history_files:
         raise MigrationSkipped("empty or missing agent history")
-    if saved.continuation.cwd and saved.continuation.cwd != str(workspace):
+    if not matches_workspace(saved.continuation.cwd, workspace):
         raise MigrationSkipped("different workspace")
 
 
@@ -349,33 +377,214 @@ def _with_profile(
 
 
 _RECEIPTS = ".migrated-v8"
+_INTENT = "intent"
+_SEPARATE_COPY = "; use session journal import for a separate copy"
 
 
-def _check_destination(home: Path, session_id: str) -> None:
-    base = home / "sessions-v9"
+def _check_destination(destination: Path) -> Path | None:
+    base = destination.parent
+    receipts_path = base / _RECEIPTS
+    receipt_path = receipts_path / destination.name
     if not _present(base):
-        return
+        return None
     with local.directory(base) as parent:
-        if _present(base / session_id):
+        if _present(destination):
             raise MigrationSkipped("v9 ID already exists")
-        if _present(base / _RECEIPTS):
-            with local.directory(_RECEIPTS, parent=parent):
-                if _present(base / _RECEIPTS / session_id):
-                    raise MigrationSkipped("previously migrated; not restoring deleted v9 session")
+        if _present(receipts_path):
+            with local.directory(_RECEIPTS, parent=parent) as receipts:
+                if _present(receipt_path):
+                    with local.directory(destination.name, parent=receipts):
+                        pending = receipt_path / destination.name
+                        if _present(pending):
+                            return pending
+                    raise MigrationCompleted(
+                        "previously migrated; not restoring deleted v9 session"
+                    )
+    return None
 
 
-def _receipt(home: Path, session_id: str) -> None:
-    # Finalize while still holding the destination lease, before another
-    # manager can delete this journal. The receipt outlives the journal.
-    with local.directory(home / "sessions-v9") as parent:
+def _source_digest(observed: dict[str, str]) -> bytes:
+    return sha256(json.dumps(observed, sort_keys=True).encode()).digest()
+
+
+def _receipt(
+    destination: Path, staged: Path, manifest: wire.Manifest, source_digest: bytes
+) -> Path:
+    """Durably install a receipt *containing* the committed journal."""
+    base = destination.parent
+    receipts_path = base / _RECEIPTS
+    receipt_path = receipts_path / destination.name
+    intent = sha256(manifest.encoded()).digest() + source_digest
+    with local.directory(base) as parent:
         try:
-            os.mkdir(_RECEIPTS, mode=0o700, dir_fd=parent)
+            _files.mkdir(_RECEIPTS, dir_fd=parent)
         except FileExistsError:
             pass
-        os.fsync(parent)
+        _files.sync(parent)
         with local.directory(_RECEIPTS, parent=parent) as receipts:
-            os.mkdir(session_id, mode=0o700, dir_fd=receipts)
-            os.fsync(receipts)
+            slot = "." + uuid4().hex
+            _files.mkdir(slot, dir_fd=receipts)
+            temporary = receipts_path / slot
+            with (
+                local.directory(slot, parent=receipts) as folder,
+                local.directory(staged.parent) as staging,
+            ):
+                staged.rename(temporary / destination.name)
+                atomic_write_bytes(temporary / _INTENT, intent)
+                _files.sync(folder)
+                _files.sync(staging)
+            if _present(receipt_path):
+                raise FileExistsError(receipt_path)
+            temporary.rename(receipt_path)
+            _files.sync(receipts)
+    return receipt_path / destination.name
+
+
+def _read_intent(
+    destination: Path, pending: Path, *, workspace: str | None
+) -> tuple[wire.Manifest, Batch, bytes]:
+    with (
+        local.directory(destination.parent) as store,
+        local.directory(_RECEIPTS, parent=store) as receipts,
+        local.directory(destination.name, parent=receipts) as receipt,
+        local.directory(destination.name, parent=receipt) as folder,
+    ):
+        intent = local.read_file(receipt, _INTENT, 64)
+        manifest = local.read_manifest(folder, destination.name)
+        if len(intent) != 64 or sha256(manifest.encoded()).digest() != intent[:32]:
+            raise ValueError("pending journal does not match the receipt")
+        if manifest.workspace != workspace:
+            raise MigrationSkipped("pending migration belongs to a different workspace")
+        if (
+            manifest.tip is None
+            or manifest.tip.sequence != 1
+            or manifest.baseline is not None
+            or manifest.profile is None
+            or manifest.profile_dirty
+        ):
+            raise ValueError("expected a complete initial migration commit")
+        if set(_files.listdir(folder)) - {"session.json", "objects", "journal", checkpoint.ACTIVE}:
+            raise ValueError("unexpected files in pending migration")
+        local.recover(pending, use_checkpoint=False)
+        with local.directory("journal", parent=folder) as segments:
+            raw = packing.Reader(segments, manifest).segment(manifest.tip)
+        _, batch, _ = wire.decode(manifest, manifest.tip, raw)
+        return manifest, batch, intent[32:]
+
+
+def _matches_pending(expected: Batch, actual: Batch) -> bool:
+    # Compare every record and reachable object hash, ignoring only freshly
+    # allocated operation / attempt / action IDs. A forged receipt does not
+    # authorize any content not independently rebuilt from the locked source.
+    if expected.instance != actual.instance or len(expected.events) != len(actual.events):
+        return False
+    seen: set[str] = set()
+    action = None
+    for fresh, saved in zip(expected.events, actual.events, strict=True):
+        if isinstance(fresh, AttemptObserved) and isinstance(saved, AttemptObserved):
+            if saved.attempt in seen or (action is not None and saved.origin.action != action):
+                return False
+            seen.add(saved.attempt)
+            action = saved.origin.action
+            fresh = fresh.model_copy(
+                update={
+                    "attempt": saved.attempt,
+                    "origin": fresh.origin.model_copy(update={"action": action}),
+                }
+            )
+        if fresh != saved:
+            return False
+    return True
+
+
+@contextmanager
+def _destination_lease(destination: Path) -> Generator[SessionLockStore]:
+    base = destination.parent
+    with local.directory(base) as parent:
+        try:
+            _files.mkdir(".locks", dir_fd=parent)
+        except FileExistsError:
+            pass
+        with local.directory(".locks", parent=parent):
+            locks = SessionLockStore(base)
+            lease = locks.acquire_owner(
+                destination,
+                started_at=datetime.now(UTC).isoformat(),
+                surface="journal-migration",
+                token=uuid4().hex,
+                timeout=0,
+            )
+            try:
+                yield locks
+            finally:
+                lease.release()
+
+
+def _publish_ready(
+    destination: Path, pending: Path, locks: SessionLockStore, manifest: wire.Manifest
+) -> None:
+    # The directory move consumes the pending journal and leaves a tombstone
+    # in a single step. A process death cannot turn a deletion into a retry.
+    with (
+        locks.checkpoint(destination, timeout=0),
+        local.directory(destination.parent) as store,
+        local.directory(_RECEIPTS, parent=store) as receipts,
+        local.directory(destination.name, parent=receipts) as receipt,
+    ):
+        with local.directory(destination.name, parent=receipt) as folder:
+            if local.read_manifest(folder, destination.name) != manifest:
+                raise ValueError("pending journal changed before publication")
+        if _present(destination):
+            raise MigrationSkipped("v9 ID already exists")
+        # Even a previous attempt whose receipt rename succeeded but sync failed
+        # must make the receipt durable before publishing.
+        _files.sync(receipts)
+        retention.prepare_publication(destination)
+        pending.rename(destination)
+        _files.sync(receipt)
+        _files.sync(store)
+
+
+async def _apply_migration(
+    home: Path,
+    target: wire.Manifest,
+    request: tuple[Batch, tuple[bytes, ...]],
+    observed: dict[str, str],
+    pending: Path | None,
+    pending_manifest: wire.Manifest | None,
+) -> wire.Manifest:
+    destination = await asyncio.to_thread(local.location, home, target.session_id, create=True)
+    # The lease protects conflict detection, receipt installation and publication
+    # from ordinary v9 create/delete, even for callers not using bulk._scan.
+    with _destination_lease(destination) as locks:
+        if _check_destination(destination) != pending:
+            raise MigrationSkipped("pending migration changed; retry")
+        if pending is None:
+            # Windows requires the staged Journal's sessions-v9 to be its
+            # outermost store, not nested inside the public v9 store. Both
+            # locations are on the same volume as the destination.
+            scratch = home if sys.platform == "win32" else destination.parent
+            with TemporaryDirectory(
+                dir=scratch, prefix=".migration-v8-", ignore_cleanup_errors=True
+            ) as slot:
+                stage_home = Path(slot)
+                async with owned(stage_home, target) as journal:
+                    await journal.commit(*request)
+                    manifest = journal.snapshot.manifest
+                    staged = journal.snapshot.path
+                try:
+                    pending = await asyncio.to_thread(
+                        _receipt, destination, staged, manifest, _source_digest(observed)
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise ReceiptError(
+                        "could not save the migration receipt; no v9 copy published"
+                    ) from exc
+        else:
+            assert pending_manifest is not None
+            manifest = pending_manifest
+        await asyncio.to_thread(_publish_ready, destination, pending, locks, manifest)
+        return manifest
 
 
 async def import_checkpoint(
@@ -392,18 +601,29 @@ async def import_checkpoint(
 ) -> wire.Manifest:
     """Copy a verified checkpoint. Preview only returns the proposed identity.
 
-    The one-off migration keeps the public ID, profile and a durable receipt.
+    A one-off migration keeps the public ID, profile and a durable receipt.
+    A detached journal is never resume-visible before its receipt exists.
     Explicit imports always make independent copies under fresh IDs.
     """
-    if os.name != "posix":
-        raise NotImplementedError("legacy import requires local POSIX storage")
+    if sys.platform == "win32":
+        from . import _windows
+
+        _windows.validate_id(session_id)
+    elif os.name != "posix":
+        raise NotImplementedError("legacy import requires local journal storage")
     if migration not in (None, "preview", "apply"):
         raise ValueError("expected preview or apply")
+    if migration is not None and session_id.casefold() == "sessions-v9":
+        raise MigrationSkipped("unsafe or unsupported ID")
     if not re.fullmatch(r"[\w-][\w.-]{0,254}", session_id) or session_id.casefold() == "latest":
         raise ValueError("expected an exact legacy session ID")
     workspace = workspace.resolve(strict=True)
     root = (source_home or home).resolve(strict=True) / "sessions"
     home = home.resolve()
+    if sys.platform == "win32":
+        _windows.prepare(root.parent, create=False)
+        if source_home is not None:
+            _windows.prepare(home, create=False)
     if home.is_relative_to(root):
         raise ValueError("journal destination must be outside the legacy sessions directory")
     target = wire.Manifest.empty(
@@ -411,17 +631,37 @@ async def import_checkpoint(
     )
     directory = root / session_id
 
+    pending = None
+    pending_manifest = None
+    pending_batch = None
+    pending_source = None
+    revision = None
+    destination = session_root(home) / session_id
+    observed: dict[str, str] = {}
     if migration is not None:
         if name is not None or source_home is not None or visible_only or data_only:
             raise ValueError("migration requires a full local checkpoint")
-        _check_destination(home, session_id)
+        pending = _check_destination(destination)
+        if pending is not None:
+            pending_manifest, pending_batch, pending_source = await asyncio.to_thread(
+                _read_intent, destination, pending, workspace=target.workspace
+            )
+            first = pending_batch.events[0]
+            if not isinstance(first, Initialized):
+                raise ValueError("expected initialized pending migration")
+            revision = first.revision
+            target = pending_manifest.model_copy(
+                update={"tip": None, "profile": None, "updated": pending_manifest.created}
+            )
 
-    def prepare():
+    def prepare() -> tuple[Batch, tuple[bytes, ...]]:
         from .application import import_bootstrap
 
         with (
             _guard(directory, preview=migration == "preview") as before,
-            _checkpoint(directory, expected=before) as source,
+            _checkpoint(
+                directory, expected=before, observed=observed if migration else None
+            ) as source,
         ):
             if source.snapshot.session_id != directory.name:
                 raise ValueError("legacy session ID does not match its directory")
@@ -431,14 +671,25 @@ async def import_checkpoint(
             if name is None and len(agents) != 1:
                 raise ValueError("select a single legacy agent by name")
             agent = name if name is not None else next(iter(agents))
-            original = HelperScope(workspace, directory, agent)
+            # No helper authorization on Windows. Refuse the registry before
+            # parsing unless explicitly stripping it in an independent import.
+            original = HelperScope(workspace, directory, agent) if os.name == "posix" else None
             baseline = source.select(agent, data_only=data_only, original=original)
             baseline, usage = _archives(source, baseline, visible_only=visible_only)
             bootstrap = import_bootstrap(agents[agent]) if source_home is None else None
 
+        if pending_source is not None and pending_source != _source_digest(observed):
+            raise MigrationSkipped(
+                "legacy checkpoint changed since migration began" + _SEPARATE_COPY
+            )
+
         # Everything is now detached. Re-seal under a fresh destination scope
         # and preflight the complete batch before allocating a directory.
         scope = _scope(home, target, workspace, agent)
+        if migration == "preview":
+            scope = replace(scope, create_key=False)
+        if revision is not None:
+            scope = replace(scope, revision=revision)
         _, request = _prepare_observed(
             target, scope, baseline, usage, source_id=session_id, bootstrap=bootstrap
         )
@@ -458,17 +709,16 @@ async def import_checkpoint(
         ):
             raise
         raise MigrationSkipped(_reason(exc)) from exc
+    if pending_batch is not None and not _matches_pending(request[0], pending_batch):
+        raise MigrationSkipped(
+            "pending journal does not match the verified legacy checkpoint" + _SEPARATE_COPY
+        )
     if migration == "preview":
-        return target
+        return pending_manifest or target
+    if migration == "apply":
+        return await fence(
+            _apply_migration(home, target, request, observed, pending, pending_manifest)
+        )
     async with owned(home, target) as journal:
-
-        async def publish() -> None:
-            await journal.commit(*request)
-            if migration:
-                try:
-                    await asyncio.to_thread(_receipt, home, session_id)
-                except (OSError, ValueError) as exc:
-                    raise ReceiptError("v9 copy committed but could not save receipt") from exc
-
-        await fence(publish())
+        await fence(journal.commit(*request))
         return journal.snapshot.manifest

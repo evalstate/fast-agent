@@ -40,7 +40,7 @@ class Summary:
         self, session: Session, agent: CompactableAgent, before: list[PromptMessageExtended]
     ) -> None:
         journal = session.journal
-        if journal is None or session.manager.get_owned_session(session) is not session:
+        if session.manager.get_owned_session(session) is not session:
             raise Conflict("compaction requires an owned journal")
         self.session = session
         self.journal = journal

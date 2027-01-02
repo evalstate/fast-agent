@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -16,19 +16,9 @@ from fast_agent.cli.runtime.run_request import AgentRunRequest
 from fast_agent.config import Settings
 from fast_agent.core.exceptions import AgentConfigError
 from fast_agent.integrations.hc_children import HcSelfInfo, is_hc_child_terminal
-from fast_agent.session.locking import SessionLockStore
-from fast_agent.session.snapshot import (
-    SessionAgentSnapshot,
-    SessionContinuationSnapshot,
-    SessionExecutionSnapshot,
-    SessionSnapshot,
-    SessionTerminalAttachmentSnapshot,
-)
-from fast_agent.session.terminal_pointers import (
-    HcParentSessionTarget,
-    HcTerminalPointer,
-    write_terminal_pointer,
-)
+from fast_agent.session.session_manager import SessionManager
+from fast_agent.session.snapshot import SessionAgentSnapshot
+from fast_agent.session.terminal_pointers import HcParentSessionTarget
 
 
 def _make_request(
@@ -196,6 +186,8 @@ async def test_hc_child_inherits_parent_model_instead_of_opening_picker(
             parent_terminal_id="t1",
             core_id="core-1",
             parent_model="copilot.gemini-4-hydrogen",
+            instance="1" * 32,
+            owner_digest="2" * 64,
         ),
     )
 
@@ -279,47 +271,6 @@ def test_resolve_hc_parent_session_populates_parent_model(
 ) -> None:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
     home_dir = tmp_path / ".fast-agent"
-    sessions_dir = home_dir / "sessions"
-    session_dir = sessions_dir / "2611291200-parent"
-    session_dir.mkdir(parents=True)
-
-    now = datetime.now(UTC)
-    snapshot = SessionSnapshot(
-        session_id="2611291200-parent",
-        created_at=now,
-        last_activity=now,
-        execution=SessionExecutionSnapshot(
-            terminal_attachment=SessionTerminalAttachmentSnapshot(
-                terminal_id="t1",
-                core_id="core-1",
-                active=True,
-            )
-        ),
-        continuation=SessionContinuationSnapshot(
-            active_agent="lead",
-            agents={
-                "lead": SessionAgentSnapshot(
-                    model_spec="copilot.claude-opus-5.5?reasoning=high",
-                )
-            },
-        ),
-    )
-    (session_dir / "session.json").write_text(
-        snapshot.model_dump_json(),
-        encoding="utf-8",
-    )
-
-    write_terminal_pointer(
-        HcTerminalPointer(
-            core_id="core-1",
-            terminal_id="t1",
-            home_dir=home_dir,
-            session_id="2611291200-parent",
-            session_dir=session_dir,
-            agent_name="lead",
-        )
-    )
-
     monkeypatch.setattr(
         "fast_agent.cli.runtime.hc_recovery.read_hc_self_info",
         lambda: HcSelfInfo(terminal_id="t2", parent="t1", name="worker"),
@@ -328,8 +279,17 @@ def test_resolve_hc_parent_session_populates_parent_model(
         "fast_agent.cli.runtime.hc_recovery.read_hc_core_id",
         lambda: "core-1",
     )
-    monkeypatch.setattr(SessionLockStore, "is_owned", lambda self, session_id: True)
+    with closing(SessionManager(home_override=home_dir)) as manager:
+        parent = manager.create_session_with_id("parent")
 
-    target = resolve_hc_parent_session(_make_request(home=home_dir))
-    assert target is not None
-    assert target.parent_model == "copilot.claude-opus-5.5?reasoning=high"
+        def configure_agent(snapshot):
+            snapshot.continuation.active_agent = "lead"
+            snapshot.continuation.agents["lead"] = SessionAgentSnapshot(
+                model_spec="copilot.claude-opus-5.5?reasoning=high",
+            )
+
+        parent.patch_snapshot(configure_agent)
+        manager.bind_terminal("t1", core_id="core-1")
+        target = resolve_hc_parent_session(_make_request(home=home_dir))
+        assert target is not None
+        assert target.parent_model == "copilot.claude-opus-5.5?reasoning=high"

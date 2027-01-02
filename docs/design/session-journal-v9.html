@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<meta name="description" content="Explore fast-agent session journal v9: rewind a turn, inspect the files, interrupt a save and compare the Windows and POSIX defaults.">
+<meta name="description" content="Explore fast-agent session journal v9: rewind a turn, inspect the files, interrupt a save and check Windows and POSIX storage requirements.">
 <title>What survives a restart? · fast-agent session journal v9</title>
 <style>
 :root {
@@ -293,7 +293,7 @@ footer {border-top:1px solid var(--line);padding:22px 0 32px}
 <section id="defaults">
   <div class="kicker">04 / Configuration</div>
   <h2>Which store will fast-agent use?</h2>
-  <p>History is on by default. The operating system running <strong>Python</strong> determines the default format. Windows Terminal can run either native Windows Python or Linux Python in WSL.</p>
+  <p>History is on by default. Every supported platform uses the same v9 journal. Windows Terminal can run either native Windows Python or Linux Python in WSL.</p>
   <div class="card grid">
     <div>
       <div class="setting">
@@ -304,20 +304,13 @@ footer {border-top:1px solid var(--line);padding:22px 0 32px}
             <option value="win">Native Windows</option>
           </select>
         </label>
-        <label>Format override
-          <select id="format">
-            <option value="auto">Unset (default)</option>
-            <option value="8">Pin v8</option>
-            <option value="9">Pin v9</option>
-          </select>
-        </label>
       </div>
       <div class="result" id="result" aria-live="polite" aria-atomic="true">
         <h3 id="store">v9 · session journal</h3>
         <code id="root">.fast-agent/sessions-v9/</code>
         <p id="reason">Use a private local filesystem with POSIX locks, hard links, atomic rename and directory sync. Only one writer may hold a session.</p>
       </div>
-      <p class="small">Example only. The override is <code>FAST_AGENT_SESSION_FORMAT</code>. Pinning either format disables automatic import; it doesn’t convert an existing store.</p>
+      <p class="small">Remove <code>FAST_AGENT_SESSION_FORMAT</code> from old launch scripts. It no longer selects a store.</p>
     </div>
     <div class="dark">
       <div class="tag">.fast-agent/fast-agent.yaml</div>
@@ -332,17 +325,17 @@ ptc:
       <p class="small">These are defaults, not required configuration. Set <code>session_history: false</code> to disable persistence, or use <code>--no-home</code> for a run without a fast-agent home.</p>
     </div>
   </div>
-  <p class="print">Local POSIX and Linux in WSL default to v9. Native Windows defaults to v8 under .fast-agent/sessions/ and rejects v9.</p>
+  <p class="print">Local POSIX, WSL and native Windows use the v9 journal.</p>
   <aside class="note">
     <h3>The 30-session picker is not a v9 retention limit.</h3>
-    <p>In v9, the window limits resume suggestions and numbered choices, not retention. Automatic context compaction shortens what the model sees, not your rewind history. v8 can prune older sessions as new ones are created.</p>
+    <p>In v9, the window limits resume suggestions and numbered choices, not retention. Automatic context compaction shortens what the model sees, not your rewind history.</p>
   </aside>
   <details>
     <summary>How do I resume an older session?</summary>
-    <p>Close the old session, stay in the same workspace and home, then use the original ID. With no format override on POSIX, the ordinary CLI tries v9 first. If only a matching v8 checkpoint exists, it can copy it to v9 under the same ID. The old store is unchanged; the two copies don’t sync.</p>
+    <p>Close the old session, stay in the same workspace and home, then use the original ID. The ordinary CLI tries v9 first. If only a matching v8 checkpoint exists, it can copy it to v9 under the same ID. The old store is unchanged; the two copies don’t sync.</p>
     <pre class="command">fast-agent export --list
 fast-agent --resume SESSION_ID</pre>
-    <p>Imported messages form the starting point. Only new typed turns become rewind targets. An explicitly selected format, an ACP client or a pinned terminal won’t automatically switch stores.</p>
+    <p>Imported messages form the starting point. Only new typed turns become rewind targets. For ACP and pinned terminals, migrate first with <code>fast-agent session migrate --apply</code>.</p>
   </details>
   <details>
     <summary>What is kept, and how do I check space?</summary>
@@ -357,7 +350,7 @@ fast-agent --resume SESSION_ID</pre>
   <div class="kicker">Review notes / J6.1 · 2 Jan 2027</div>
   <h2>What was tested?</h2>
   <p>35 checks passed on Linux in WSL across journal crash, interruption and history command tests. They include killing a writer during publication and switching branches across compaction. The power-loss cases above explain the filesystem contract, not a physical power-cut test.</p>
-  <p>The same format selector ran under Linux Python 3.15.1 and native Windows Python 3.15.2. Windows selected v8 and rejected a forced v9. That’s a selector check, not a Windows journal test.</p>
+  <p>The <a href="../docs/guides/sessions.md#native-windows">Windows storage checks</a> cover process interruption on local NTFS and ReFS, not sudden power loss.</p>
   <p class="small">Repository references: <code>docs/design/session-journal-v9.md</code>, <code>docs/docs/guides/sessions.md</code> and <code>src/fast_agent/session/</code> (<code>format.py</code>, <code>journal/storage.py</code>, <code>journal/local.py</code>).</p>
 </section>
 </main>
@@ -449,26 +442,16 @@ const stops = [
 chooser("lab", i => show(stops[i]));
 
 function resolveStore() {
-  const runtime = byId("platform").value, pin = byId("format").value;
+  const runtime = byId("platform").value;
   const windows = runtime === "win";
-  const unsupported = windows && pin === "9";
-  byId("result").dataset.error = String(unsupported);
-  if (unsupported) {
-    show({store:"v9 is unavailable", root:"No store opened",
-      reason:"Native Windows Python rejects v9. Remove the override to use v8, or run Linux Python in WSL with a private Linux filesystem."});
-  } else if (windows || pin === "8") {
-    show({store:"v8 · legacy checkpoints", root:windows ? ".fast-agent\\sessions\\" : ".fast-agent/sessions/",
-      reason:(windows ? "Native Windows defaults to v8. " : "The override selects the older store. ") +
-        "The v9 branch and durability examples above don’t apply here."});
-  } else {
-    show({store:"v9 · session journal", root:".fast-agent/sessions-v9/",
-      reason:runtime === "wsl" ?
-        "Use the Linux filesystem inside WSL, such as a project under ~/src. Don’t assume a mounted Windows drive provides the same storage guarantees." :
-        "Use a private local filesystem with POSIX locks, hard links, atomic rename and directory sync. Only one writer may hold a session."});
-  }
+  show({store:"v9 · session journal", root:windows ? ".fast-agent\\sessions-v9\\" : ".fast-agent/sessions-v9/",
+    reason:windows ?
+      "Use a private home on local NTFS or ReFS with hard links and POSIX rename support. Avoid network shares and junctions." :
+      runtime === "wsl" ?
+      "Keep projects on the Linux filesystem inside WSL, not a mounted Windows drive." :
+      "Use a private local filesystem with POSIX locks, hard links, atomic rename and directory sync. Only one writer may hold a session."});
 }
 byId("platform").addEventListener("change", resolveStore);
-byId("format").addEventListener("change", resolveStore);
 resolveStore();
 </script>
 </body>

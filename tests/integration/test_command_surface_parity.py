@@ -108,7 +108,7 @@ async def test_live_and_acp_review_latest_turn_after_rewind() -> None:
     acp_provider = CommandSurfaceProvider(
         {"main": CommandSurfaceAgent(name="main", message_history=_four_turn_history())}
     )
-    handler = build_acp_handler(acp_provider)
+    handler = build_acp_handler(acp_provider, no_home=True)
 
     await handler.execute_command("history", "rewind 4")
     response = await handler.execute_command("history", "review")

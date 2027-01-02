@@ -164,28 +164,25 @@ async def test_one_owner_many_readers_and_no_stale_writes(tmp_path: Path) -> Non
         assert other.view.sequence == 0
 
 
-async def test_v8_listing_and_explicit_id_cleanup_cannot_reach_the_journal(tmp_path: Path) -> None:
-    async with Journal.create(tmp_path) as writer:
-        sid = writer.session_id
-        await writer.commit(Batch(instance=writer.view.instance, events=(Titled(title="v9"),)))
-        manager = SessionManager(
-            cwd=tmp_path, home_override=tmp_path, respect_env_override=False, session_format=8
-        )
-        try:
-            assert not manager.list_sessions()
-            assert manager.load_session(sid) is None
-            # Synthetic local IDs are not external/ACP identities, even when spelled alike.
-            v8 = manager.create_session_with_id(sid)
-            assert v8.session_id == sid
-            assert v8.directory == tmp_path / "sessions" / sid
-            v8.set_title("legacy")
-            assert read_session(tmp_path, sid).view == writer.view
-            assert v8.delete()
-            assert manager.load_session(sid) is None
-            manager.prune_empty_sessions()
-        finally:
-            manager.close()
-    assert read_session(tmp_path, sid).view.title == "v9"
+async def test_same_id_in_legacy_store_is_neither_listed_nor_deleted(tmp_path: Path) -> None:
+    from tests.support.legacy_session import write_legacy_session
+
+    sid = "2601010000-aBc123"
+    legacy = write_legacy_session(tmp_path, tmp_path, sid)
+    original = {p: p.read_bytes() for p in legacy.iterdir()}
+    manager = SessionManager(cwd=tmp_path, home_override=tmp_path, respect_env_override=False)
+    try:
+        assert not manager.list_sessions()
+        assert manager.load_session(sid) is None
+        current = manager.create_session_with_id(sid)
+        assert current.directory == tmp_path / "sessions-v9" / sid
+        current.set_title("journal")
+        assert current.delete()
+        assert manager.load_session(sid) is None
+        manager.prune_empty_sessions()
+    finally:
+        manager.close()
+    assert {p: p.read_bytes() for p in legacy.iterdir()} == original
 
 
 async def test_listing_excludes_staging_and_reports_broken_manifests(tmp_path: Path) -> None:

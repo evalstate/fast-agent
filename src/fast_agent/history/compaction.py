@@ -12,11 +12,7 @@ Used by the ``/compact`` command and the automatic post-turn trigger
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import tempfile
-import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -590,7 +586,7 @@ def _session_persistence_enabled(agent: CompactableAgent) -> bool:
     return not config._fast_agent_no_home and config.session_history
 
 
-def _archive_manager(agent: CompactableAgent) -> SessionManager:
+def _compaction_manager(agent: CompactableAgent) -> SessionManager:
     from fast_agent.context import get_current_context
     from fast_agent.session import get_session_manager
 
@@ -600,7 +596,7 @@ def _archive_manager(agent: CompactableAgent) -> SessionManager:
     return get_session_manager()
 
 
-def _archive_session(agent: CompactableAgent, manager: SessionManager) -> Session:
+def _compaction_session(agent: CompactableAgent, manager: SessionManager) -> Session:
     from fast_agent.context import get_current_context
     from fast_agent.session.identity import (
         SessionSaveContext,
@@ -631,68 +627,19 @@ def _archive_session(agent: CompactableAgent, manager: SessionManager) -> Sessio
 def _summary_owner(
     agent: CompactableAgent, history: list[PromptMessageExtended]
 ) -> AbstractAsyncContextManager[Summary | None]:
-    if _session_persistence_enabled(agent):
-        manager = _archive_manager(agent)
-        if manager.format_version == 9:
-            from fast_agent.session.journal.managed_compaction import summarize
+    if not _session_persistence_enabled(agent):
+        return nullcontext()
+    from fast_agent.session.journal.managed_compaction import summarize
 
-            return summarize(_archive_session(agent, manager), agent, history)
-    return nullcontext()
-
-
-def _archive_history(
-    agent: CompactableAgent,
-    history: list[PromptMessageExtended],
-) -> str | None:
-    """Publish a legacy v8 archive outside history rotation and resume."""
-    try:
-        from fast_agent.mcp.prompt_serialization import save_messages
-
-        if not _session_persistence_enabled(agent):
-            return None
-        manager = _archive_manager(agent)
-        if manager.format_version != 8:
-            raise ValueError("file archives require a v8 session")
-        session = _archive_session(agent, manager)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        safe_agent = "".join(c if c.isalnum() or c in "-_" else "_" for c in agent.name)
-        filename = f"compacted_{stamp}_{uuid.uuid4().hex}_{safe_agent}.json"
-        filepath = session.directory / filename
-        with tempfile.NamedTemporaryFile(
-            dir=session.directory, prefix=".compaction-", suffix=".json", delete=False
-        ) as handle:
-            temporary = Path(handle.name)
-        try:
-            save_messages(history, str(temporary))
-            # Publish only complete bytes, without overwriting an existing archive.
-            os.link(temporary, filepath)
-        finally:
-            temporary.unlink(missing_ok=True)
-        session.manager.set_current_session(session)
-        return str(filepath)
-    except RuntimeError as exc:
-        if "session manager" in str(exc).lower():
-            raise
-        logger.warning(
-            "Failed to archive pre-compaction history",
-            data={"error": str(exc), "error_type": type(exc).__name__},
-        )
-        return None
-    except Exception as exc:
-        logger.warning(
-            "Failed to archive pre-compaction history",
-            data={"error": str(exc), "error_type": type(exc).__name__},
-        )
-        return None
+    manager = _compaction_manager(agent)
+    return summarize(_compaction_session(agent, manager), agent, history)
 
 
 def _resolve_active_session_manager(
     manager: "SessionManager", cwd: Path | None
 ) -> "SessionManager":
     if cwd is not None and cwd.resolve() != manager.workspace_dir:
-        raise RuntimeError(
-            "Compaction archive requested a different cwd than the active session manager."
-        )
+        raise RuntimeError("Compaction requested a different cwd than the active session manager.")
     return manager
 
 
@@ -1065,14 +1012,7 @@ async def compact_conversation(
                     tools=summary_tools,
                 )
 
-        archive_file = None
-        if summary is None and _session_persistence_enabled(agent):
-            archive_file = _archive_history(agent, history)
-            if archive_file is None:
-                raise CompactionError("Compaction archive failed; history unchanged.")
-        archive_name = Path(archive_file).name if archive_file else None
-        summary_text = checkpoint.visible_text("session journal" if summary else archive_name)
-
+        summary_text = checkpoint.visible_text("session journal" if summary is not None else None)
         summary_message = build_summary_message(
             summary_text,
             strategy=checkpoint.strategy,
@@ -1085,12 +1025,10 @@ async def compact_conversation(
             model=usage.model if usage else None,
             trigger=trigger,
             archive_metadata={
-                "archive_file": archive_name,
-                "archive_sha256": (
-                    hashlib.sha256(Path(archive_file).read_bytes()).hexdigest()
-                    if archive_file
-                    else None
-                ),
+                # The journal owns archives. A standalone transcript must not
+                # guess a matching legacy file when replaying this checkpoint.
+                "archive_file": None,
+                "archive_sha256": None,
                 "template_messages": len(plan.templates),
                 "retained_messages": len(plan.retained),
                 "retained_prompt_index": plan.retained_prompt_index,
@@ -1145,7 +1083,6 @@ async def compact_conversation(
             "messages_after": len(new_history),
             "tokens_before": tokens_before,
             "tokens_after_estimate": tokens_after_estimate,
-            "archive_file": archive_file,
         },
     )
 
@@ -1157,7 +1094,7 @@ async def compact_conversation(
         tokens_before=tokens_before,
         tokens_after_estimate=tokens_after_estimate,
         context_window=context_window,
-        archive_file=archive_file,
+        archive_file=None,
         strategy=checkpoint.strategy,
         checkpoint_bytes=checkpoint.checkpoint_bytes,
     )

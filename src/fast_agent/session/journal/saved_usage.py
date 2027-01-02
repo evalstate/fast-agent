@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 
 def _offset(session: Session, name: str, source: object | None) -> int | None:
     """Only a standalone agent's cumulative direct ledger belongs to this writer."""
-    assert session.journal is not None
     view = session.journal.view
     history = view.agents.get(name)
     if history is not None and (history.source is not None or history.bases or history.forks):
@@ -68,7 +67,6 @@ class SavedUsage:
     def capture(
         cls, session: Session, name: str, usage: UsageAccumulator | None
     ) -> SavedUsage | None:
-        assert session.journal is not None
         source = usage.turns if isinstance(usage, UsageAccumulator) else None
         if not source:
             return cls(source, 0, ()) if name not in session.journal.view.agents else None
@@ -88,7 +86,6 @@ class SavedUsage:
         messages: tuple[Ref, ...],
         objects: Objects,
     ) -> tuple[tuple[AttemptObserved, ...], tuple[object, int] | None]:
-        assert session.journal is not None
         view = session.journal.view
         # Another frozen save may have published first. Use cumulative positions,
         # never timestamps or value equality (identical attempts are still paid).

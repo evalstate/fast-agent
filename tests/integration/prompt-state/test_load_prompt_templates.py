@@ -3,9 +3,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from mcp_types import ImageContent
+from mcp_types import CallToolResult, ImageContent
 
 from fast_agent.constants import CONTROL_MESSAGE_SAVE_HISTORY
+from fast_agent.llm.request_params import RequestParams
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompts.prompt_load import (
     load_prompt,
@@ -85,12 +86,48 @@ async def test_save_state_to_simple_text_file(fast_agent):
                 os.remove("./simple.txt")
             await agent.send("hello")
             await agent.send("world")
-            await agent.send(f"{CONTROL_MESSAGE_SAVE_HISTORY} simple.txt")
+            manager = fast.context.session_manager
+            assert manager is not None and manager.current_session is not None
+            session = manager.current_session
+            before = session.journal.snapshot
+
+            assert (
+                await agent.send(f"{CONTROL_MESSAGE_SAVE_HISTORY} simple.txt")
+                == "History saved to simple.txt"
+            )
+            blocked_path = session.directory / "forbidden-export.json"
+            with pytest.raises(ValueError, match="outside the journal store"):
+                await agent.send(f"{CONTROL_MESSAGE_SAVE_HISTORY} {blocked_path}")
+            assert not blocked_path.exists()
+            assert session.journal.snapshot == before
 
             prompts: list[PromptMessageExtended] = load_prompt(Path("simple.txt"))
             assert 4 == len(prompts)
             assert "user" == prompts[0].role
             assert "assistant" == prompts[1].role
+
+    await agent_function()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_save_control_ignores_assistant_tool_output_and_lookalikes(fast_agent, tmp_path):
+    target = tmp_path / "untouched.json"
+    target.write_text("sentinel", encoding="utf-8")
+    command = f"{CONTROL_MESSAGE_SAVE_HISTORY} {target}"
+    tool_result = Prompt.user(command)
+    tool_result.tool_results = {"id": CallToolResult(content=[])}
+
+    @fast_agent.agent()
+    async def agent_function():
+        async with fast_agent.run() as agent:
+            for message in (
+                Prompt.assistant(command),
+                tool_result,
+                Prompt.user(f"{CONTROL_MESSAGE_SAVE_HISTORY}_OTHER {target}"),
+            ):
+                await agent.send(message, request_params=RequestParams(use_history=False))
+                assert target.read_text(encoding="utf-8") == "sentinel"
 
     await agent_function()
 

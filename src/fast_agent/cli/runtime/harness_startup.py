@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from typing import TYPE_CHECKING, Protocol
 
 from fast_agent.core.exceptions import (
@@ -16,7 +17,6 @@ from fast_agent.core.exceptions import (
     ServerInitializationError,
 )
 from fast_agent.core.harness_app import AppOpenRequest
-from fast_agent.session.format import is_journal
 from fast_agent.session.locking import SessionBusyError
 from fast_agent.tools.environment_registry import UnknownEnvironmentError
 from fast_agent.ui.usage_display import collect_agents_from_provider, finalize_usage_report
@@ -127,50 +127,17 @@ def should_use_harness_startup(request: AgentRunRequest) -> bool:
 
 
 def _session_has_assistant_preview(session: "Session | StoredSession") -> bool:
-    from fast_agent.mcp.prompt_serialization import load_messages
-    from fast_agent.session.preview import find_last_assistant_preview_text
+    from fast_agent.session.journal.application import has_assistant_preview
 
-    if is_journal(session.directory):
-        journal_agents = [
-            name for name, agent in session.snapshot.continuation.agents.items() if agent.journal
-        ]
-        if not journal_agents:
-            return False
-
-        from fast_agent.session.journal.application import has_assistant_preview
-
-        return has_assistant_preview(session.directory, journal_agents)
-
-    history_files = list(session.snapshot.history_files)
-    if not history_files:
-        history_files = [path.name for path in session.directory.glob("history_*.json")]
-
-    for filename in history_files:
-        if filename.endswith("_previous.json"):
-            continue
-        history_path = session.directory / filename
-        if not history_path.exists():
-            continue
-        try:
-            history = load_messages(str(history_path))
-        except Exception:
-            continue
-        if find_last_assistant_preview_text(history):
-            return True
-    return False
+    journal_agents = [
+        name for name, agent in session.snapshot.continuation.agents.items() if agent.journal
+    ]
+    return bool(journal_agents) and has_assistant_preview(session.directory, journal_agents)
 
 
 def _stored_session_has_persisted_content(stored: "StoredSession") -> bool:
-    if is_journal(stored.directory):
-        if any(agent.journal for agent in stored.snapshot.continuation.agents.values()):
-            return True
-    else:
-        for filename in stored.snapshot.history_files:
-            if (stored.directory / filename).is_file():
-                return True
-        for entry in stored.directory.glob("history_*.json"):
-            if not entry.name.endswith("_previous.json") and entry.is_file():
-                return True
+    if any(agent.journal for agent in stored.snapshot.continuation.agents.values()):
+        return True
     trajectory_dir = stored.directory / "trajectories"
     if trajectory_dir.is_dir() and any(trajectory_dir.iterdir()):
         return True
@@ -184,13 +151,16 @@ def latest_resumable_session(
     manager: SessionManager,
     *,
     eligible: Callable[[StoredSession], bool] | None = None,
+    include_busy: bool = False,
 ) -> StoredSession | None:
     """Match --resume latest without activating or leasing the displayed session."""
     fallback = None
     for stored in manager.list_sessions():
+        if not stored.snapshot.execution.resumable:
+            continue
         if eligible is not None and not eligible(stored):
             continue
-        if manager.owned_elsewhere(stored.session_id):
+        if not include_busy and manager.owned_elsewhere(stored.session_id):
             continue
         if _session_has_assistant_preview(stored):
             return stored
@@ -202,23 +172,42 @@ def latest_resumable_session(
 def initial_harness_session_id(
     request: AgentRunRequest, *, hc_parent: HcParentSessionTarget | None = None
 ) -> str:
+    from fast_agent.utils.async_utils import run_sync
+
+    session_id = run_sync(_initial_harness_session_id, request, hc_parent=hc_parent)
+    assert session_id is not None
+    return session_id
+
+
+def _resume_manager(request: AgentRunRequest) -> SessionManager:
+    from fast_agent.session.session_manager import SessionManager
+
+    home = request.home
+    if home is None and request.resume is not None and request.config_path is not None:
+        from .model_bootstrap import load_request_settings
+
+        # An explicit config can choose a different home than cwd discovery.
+        return SessionManager(home_override=load_request_settings(request).home)
+    return SessionManager(home_override=home)
+
+
+async def _initial_harness_session_id(
+    request: AgentRunRequest, *, hc_parent: HcParentSessionTarget | None
+) -> str:
     from fast_agent.session.session_manager import SessionManager
     from fast_agent.ui.console import error_console
 
-    # Fresh hc children must not even initialize a different store to allocate their ID.
-    if hc_parent is not None:
-        return SessionManager(
-            home_override=hc_parent.home_dir, session_format=hc_parent.format_version
-        ).generate_session_id()
-    manager = SessionManager(home_override=request.home)
     try:
-        stored = _bind_harness_resume_session(
-            request, manager, _resolve_harness_resume_session(request, manager)
-        )
+        # A fresh hc child must not initialize a different store to allocate its ID.
+        if hc_parent is not None:
+            with closing(SessionManager(home_override=hc_parent.home_dir)) as manager:
+                return manager.generate_session_id()
+        with closing(_resume_manager(request)) as manager:
+            stored = await _select_harness_resume_session(request, manager)
+            return stored.session_id if stored is not None else manager.generate_session_id()
     except AgentConfigError as exc:
         error_console.print(str(exc), markup=False, highlight=False)
         raise SystemExit(1) from exc
-    return stored.session_id if stored is not None else manager.generate_session_id()
 
 
 def _resolve_harness_resume_session(
@@ -233,17 +222,13 @@ def _resolve_harness_resume_session(
     stored = None
     if request.resume_instance is not None:
         # A pin names an exact journal, never an ordinal, alias or a new "latest".
-        if manager.format_version != 9:
-            return None
         session_id = request.resume
     else:
         requested_id = resume_session_id(request)
         if requested_id is None:
             return latest_resumable_session(manager)
-        session_id, selection = manager.resolve_session_selection(requested_id)
-        if manager.format_version == 9:
-            # Bind model bootstrap to the journal the selector actually found.
-            stored = selection
+        # Bind model bootstrap to the journal the selector actually found.
+        session_id, stored = manager.resolve_session_selection(requested_id)
     if session_id is None or HARNESS_SESSION_ID_PATTERN.fullmatch(session_id) is None:
         return None
     try:
@@ -253,6 +238,8 @@ def _resolve_harness_resume_session(
         return None
     except Conflict as exc:
         raise AgentConfigError(f"Cannot resume session {session_id!r}: {exc}.") from exc
+    except (OSError, ValueError) as exc:
+        raise AgentConfigError(f"Cannot resume session {session_id!r}: invalid journal.") from exc
     if stored is None or stored.session_id != session_id:
         return None
     if request.resume_instance is not None and stored.instance != request.resume_instance:
@@ -261,7 +248,7 @@ def _resolve_harness_resume_session(
 
 
 def _bind_harness_resume_session(
-    request: AgentRunRequest, manager: SessionManager, stored: StoredSession | None
+    request: AgentRunRequest, stored: StoredSession | None
 ) -> StoredSession | None:
     """Bind the route lookup and subsequent harness open to one journal lifetime."""
     if stored is None:
@@ -269,27 +256,86 @@ def _bind_harness_resume_session(
             raise AgentConfigError(
                 f"Cannot resume session {request.resume!r}: removed or replaced."
             )
-        requested_id = resume_session_id(request)
-        if requested_id is not None or (request.resume is not None and manager.format_version == 9):
-            raise AgentConfigError(
-                resume_not_found_message(requested_id or "latest", manager.format_version)
-            )
+        if request.resume is not None:
+            raise AgentConfigError(resume_not_found_message(resume_session_id(request) or "latest"))
         return None
-    if manager.format_version == 9:
-        if stored.instance is None:
-            raise AgentConfigError(f"Missing journal identity for session {stored.session_id!r}.")
-        request.resume = stored.session_id
-        request.resume_instance = stored.instance
+    if stored.instance is None:
+        raise AgentConfigError(f"Missing journal identity for session {stored.session_id!r}.")
+    if not stored.snapshot.execution.resumable:
+        raise AgentConfigError(
+            f"Cannot resume session {stored.session_id!r}: non-resumable session."
+        )
+    request.resume = stored.session_id
+    request.resume_instance = stored.instance
     return stored
+
+
+async def _select_harness_resume_session(
+    request: AgentRunRequest, manager: SessionManager
+) -> StoredSession | None:
+    stored = _resolve_harness_resume_session(request, manager)
+    if (
+        stored is None
+        and request.resume is not None
+        and request.resume_instance is None
+        and should_use_harness_startup(request)
+    ):
+        stored = await _upgrade_harness_resume_session(request, manager)
+    return _bind_harness_resume_session(request, stored)
+
+
+async def _upgrade_harness_resume_session(
+    request: AgentRunRequest, manager: SessionManager
+) -> StoredSession | None:
+    import typer
+
+    from fast_agent.core.harness import HARNESS_SESSION_ID_PATTERN
+    from fast_agent.session.journal.upgrade import LegacyUpgradeError, upgrade_legacy_session
+
+    from .model_bootstrap import load_request_settings
+
+    if not load_request_settings(request).session_history:
+        raise AgentConfigError(
+            "Cannot resume with session history disabled. Set session_history: true to resume."
+        )
+    selector = resume_session_id(request)
+    if selector is None:
+        latest = latest_resumable_session(manager, include_busy=True)
+        if latest is not None:
+            if manager.owned_elsewhere(latest.session_id):
+                raise AgentConfigError(
+                    "Cannot resume latest journal: busy; close the session and retry."
+                )
+            return latest
+
+    try:
+        manifest = await upgrade_legacy_session(
+            manager.home_dir,
+            selector.strip() if selector is not None else None,
+            workspace=manager.workspace_dir,
+            accepts_id=lambda name: HARNESS_SESSION_ID_PATTERN.fullmatch(name) is not None,
+        )
+    except LegacyUpgradeError as exc:
+        raise AgentConfigError(
+            f"Cannot upgrade legacy session {selector or 'latest'!r}: {exc}.",
+            "Run fast-agent session migrate to preview older sessions.",
+        ) from exc
+    if manifest is None:
+        return None
+
+    typer.echo(
+        f"Upgraded legacy session {manifest.session_id!r} to v9; kept the original checkpoint.",
+        err=True,
+    )
+    request.resume = manifest.session_id
+    request.resume_instance = manifest.instance
+    return _resolve_harness_resume_session(request, manager)
 
 
 async def resume_bootstrap_model(request: AgentRunRequest) -> str | None:
     """Resolve the saved route before constructing a resumed agent instance."""
-    from fast_agent.session.session_manager import SessionManager
-
-    manager = SessionManager(home_override=request.home)
-    stored = _resolve_harness_resume_session(request, manager)
-    stored = _bind_harness_resume_session(request, manager, stored)
+    with closing(_resume_manager(request)) as manager:
+        stored = await _select_harness_resume_session(request, manager)
     if stored is None:
         if request.resume_endpoint:
             raise AgentConfigError(f"No session found to reconnect: {request.resume!r}.")
@@ -441,7 +487,7 @@ async def _run_harness_session(
     from fast_agent.session.journal.sandbox import SandboxPolicyError
 
     hc_parent = await asyncio.to_thread(resolve_hc_parent_session, request)
-    session_id = initial_harness_session_id(request, hc_parent=hc_parent)
+    session_id = await _initial_harness_session_id(request, hc_parent=hc_parent)
     disabled_resume, original_resume = _disable_core_resume_for_harness_startup(fast)
     try:
         if request.resume_model_override or request.resume_instance is not None:

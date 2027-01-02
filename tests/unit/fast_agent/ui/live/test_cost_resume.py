@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, cast
 
@@ -39,7 +38,6 @@ if TYPE_CHECKING:
 
     from fast_agent.interfaces import AgentProtocol
     from fast_agent.llm.turn_summary import ReceiptWatermark
-    from fast_agent.session.format import SessionVersion
     from fast_agent.session.session_manager import Session
 
 _BASE = datetime(2027, 1, 1, 10, 0, 0, tzinfo=UTC)
@@ -130,13 +128,12 @@ def _row(ledger: str, label: str) -> list[str]:
 
 
 class _Harness:
-    def __init__(self, tmp_path: Path, *, session_format: SessionVersion | None = None) -> None:
+    def __init__(self, tmp_path: Path) -> None:
         self.tmp_path, self.home = tmp_path, tmp_path / ".fast-agent"
         self.manager = SessionManager(
             cwd=tmp_path,
             home_override=self.home,
             respect_env_override=False,
-            session_format=session_format,
         )
         self.session = self.manager.create_session()
         self.lead = _PersistedAgent("lead")
@@ -215,7 +212,6 @@ class _Harness:
             cwd=self.tmp_path,
             home_override=self.home,
             respect_env_override=False,
-            session_format=self.manager.format_version,
         )
         try:
             lead = _PersistedAgent("lead")
@@ -330,16 +326,14 @@ async def test_in_process_subagent_cost_and_session_total_survive_resume(
 
 
 @pytest.mark.asyncio
-async def test_delegated_receipts_use_v8_extension_not_a_new_analysis_field(tmp_path: Path) -> None:
-    h = _Harness(tmp_path, session_format=8)
+async def test_delegated_receipts_survive_resume(tmp_path: Path) -> None:
+    h = _Harness(tmp_path)
     NativeWorkerLedger(
         harness="codex", agent="lead", name="review", attempts=[_attempt(0.14, 100, 20, 15)]
     ).save(h.session.directory, "review")
     await h.run_turn("delegate", "done", [_attempt(0.11, 90, 20, 50)])
 
-    # Older v8 readers reject extra fields in analysis but preserve metadata extras.
-    payload = json.loads((h.session.directory / "session.json").read_text())
-    assert "turn_costs" not in payload["analysis"]
+    assert _row(_cost_tab(h.store), "1 · lead total")[-1] == "$0.2500"
     assert await h.close_and_resume_ledger() == _cost_tab(h.store)
 
 
@@ -435,13 +429,12 @@ async def test_missing_turn_does_not_assign_worker_costs_to_its_successor(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "posix", reason="private POSIX journal")
 async def test_explicit_saves_preserve_paid_attempts_once_across_resume_and_fork(
     tmp_path: Path,
 ) -> None:
     from fast_agent.session.journal.conversation import read_spend
 
-    h = _Harness(tmp_path, session_format=9)
+    h = _Harness(tmp_path)
     try:
         # Two identical paid calls cannot be deduplicated by value or timestamp.
         attempt = _attempt(0.11, 90, 20, 50)
@@ -464,7 +457,7 @@ async def test_explicit_saves_preserve_paid_attempts_once_across_resume_and_fork
         # A save after hydration is not an inference. Another paid attempt can
         # arrive without a new visible message, and must survive that same save.
         session = h.manager.current_session
-        assert session is not None and session.journal is not None
+        assert session is not None
         await session.save_history(lead)
         h.lead.usage_accumulator.add_turn(_attempt(0.07, 10, 0, 8))
         await session.save_history(lead)
@@ -475,7 +468,7 @@ async def test_explicit_saves_preserve_paid_attempts_once_across_resume_and_fork
         ]
 
         fork = h.manager.fork_current_session()
-        assert fork is not None and fork.journal is not None
+        assert fork is not None
         await fork.save_history(lead)
         assert not read_spend(fork.journal.snapshot).turns
     finally:
@@ -483,12 +476,11 @@ async def test_explicit_saves_preserve_paid_attempts_once_across_resume_and_fork
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "posix", reason="private POSIX journal")
 async def test_only_the_initial_preloaded_history_can_seed_spend(tmp_path: Path) -> None:
     from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL
     from fast_agent.session.journal.conversation import read_spend
 
-    h = _Harness(tmp_path, session_format=9)
+    h = _Harness(tmp_path)
     try:
         paid = _asst("done", [_attempt(0.21, 100, 20, 10)], h.next_at())
         synthetic = paid.model_copy(
@@ -499,18 +491,16 @@ async def test_only_the_initial_preloaded_history_can_seed_spend(tmp_path: Path)
         await h.session.save_history(lead)
         h.lead.message_history = [_asst("edited", [_attempt(0.35, 120, 20, 10)], h.next_at())]
         await h.session.save_history(lead)
-        assert h.session.journal is not None
         assert [t.cost_usd for t in read_spend(h.session.journal.snapshot).turns] == [0.21]
     finally:
         h.manager.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "posix", reason="private POSIX journal")
 async def test_seeded_history_does_not_consume_new_paid_inferences(tmp_path: Path) -> None:
     from fast_agent.session.journal.conversation import read_spend
 
-    h = _Harness(tmp_path, session_format=9)
+    h = _Harness(tmp_path)
     try:
         h.lead.message_history = [_asst("seed", [_attempt(0.21, 90, 20, 10)], h.next_at())]
         lead = cast("AgentProtocol", h.lead)
@@ -518,7 +508,6 @@ async def test_seeded_history_does_not_consume_new_paid_inferences(tmp_path: Pat
         assert not h.lead.usage_accumulator.turns
         h.lead.usage_accumulator.add_turn(_attempt(0.32, 100, 20, 10))
         await asyncio.gather(h.session.save_history(lead), h.session.save_history(lead))
-        assert h.session.journal is not None
         paid = read_spend(h.session.journal.snapshot)
         assert [t.cost_usd for t in paid.turns] == [0.21, 0.32]
 

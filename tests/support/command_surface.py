@@ -165,6 +165,7 @@ def build_acp_handler(
     provider: CommandSurfaceProvider,
     *,
     agent_name: str = "main",
+    no_home: bool = False,
 ) -> SlashCommandHandler:
     instance = AgentInstance(
         app=cast("Any", provider),
@@ -173,6 +174,7 @@ def build_acp_handler(
     )
     return SlashCommandHandler(
         session_id="test-session",
+        no_home=no_home,
         instance=instance,
         primary_agent_name=agent_name,
     )

@@ -119,6 +119,10 @@ def _maintenance_snapshot(host: JournalHost, session_id: str) -> Snapshot:
     sid = application.SESSION_ID.validate_python(session_id, strict=True)
     if sid == "latest":
         raise ValueError("maintenance requires an exact session ID, not latest")
+    if sys.platform == "win32":
+        from fast_agent.session.journal import _windows
+
+        _windows.validate_id(sid)
     path = host.home / "sessions-v9" / sid
     if path.resolve(strict=True) != path:
         raise ValueError("expected a canonical journal path")
@@ -318,7 +322,7 @@ def fork(
 def _import_hint(ctx: typer.Context, host: JournalHost, sid: str) -> str:
     from fast_agent.session.session_manager import SessionManager, display_session_name
 
-    manager = SessionManager(cwd=host.workspace, home_override=host.home, session_format=9)
+    manager = SessionManager(cwd=host.workspace, home_override=host.home)
     label = display_session_name(sid)
     if manager.resolve_session_name(label) != sid:
         label = sid
@@ -329,12 +333,7 @@ def _import_hint(ctx: typer.Context, host: JournalHost, sid: str) -> str:
     if options.get("explicit_home"):
         args.extend(["--home", str(host.home)])
     args.extend(["--resume", label])
-    prefix = (
-        "FAST_AGENT_SESSION_FORMAT=9 "
-        if os.getenv("FAST_AGENT_SESSION_FORMAT", "").strip() == "8"
-        else ""
-    )
-    return f"Imported v9 session {label}. Resume with:\n  {prefix}{shlex.join(args)}"
+    return f"Imported v9 session {label}. Resume with:\n  {shlex.join(args)}"
 
 
 def _start_import(ctx: typer.Context, host: JournalHost, sid: str, instance: str) -> None:
@@ -343,33 +342,25 @@ def _start_import(ctx: typer.Context, host: JournalHost, sid: str, instance: str
 
     command = typer.main.get_command(go.app)
     args = ["--home", str(host.home), "--resume", f"journal-v9/{instance}/{sid}"]
-    previous = os.environ.get("FAST_AGENT_SESSION_FORMAT")
-    try:
-        # A journal import explicitly targets v9 even from a v8 shell.
-        os.environ["FAST_AGENT_SESSION_FORMAT"] = "9"
-        with command.make_context("go", args, parent=ctx.find_root()) as run:
-            command.invoke(run)
-    finally:
-        if previous is None:
-            os.environ.pop("FAST_AGENT_SESSION_FORMAT", None)
-        else:
-            os.environ["FAST_AGENT_SESSION_FORMAT"] = previous
+    with command.make_context("go", args, parent=ctx.find_root()) as run:
+        command.invoke(run)
 
 
 def _legacy_id(home: Path, selector: str) -> str:
     """Expand a unique v8 display label only for the explicit import command."""
+    from fast_agent.session.journal.bulk import _scan
     from fast_agent.session.session_manager import SESSION_ID_LENGTH, SESSION_ID_PATTERN
 
     if len(selector) != SESSION_ID_LENGTH or not SESSION_ID_PATTERN.fullmatch(selector):
         return selector
-    root = home / "sessions"
-    if root.is_symlink() or not root.is_dir() or (root / selector).exists(follow_symlinks=False):
-        return selector
-    matches = [
-        path.name
-        for path in root.iterdir()
-        if path.name.endswith(f"-{selector}") and SESSION_ID_PATTERN.fullmatch(path.name)
-    ]
+    with _scan(home.expanduser().resolve() / "sessions", apply=False) as names:
+        if selector in names:
+            return selector
+        matches = [
+            name
+            for name in names
+            if name.endswith(f"-{selector}") and SESSION_ID_PATTERN.fullmatch(name)
+        ]
     if len(matches) > 1:
         raise ValueError("ambiguous v8 session label; use the full session ID")
     return matches[0] if matches else selector

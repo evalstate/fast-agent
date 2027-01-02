@@ -32,6 +32,7 @@ from fast_agent.session.journal.migrate import import_checkpoint, import_session
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.types import LlmStopReason
 from tests.support.journal import scripted_agent, scripted_session
+from tests.support.legacy_session import write_legacy_session
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -69,33 +70,54 @@ async def test_retained_max_tokens_context_survives_purge_and_fork(workspace: Pa
             assert not should_auto_compact(usage, CompactionSettings(auto=True))
 
 
+# Frozen v8 transcript, including an assistant report distinct from its text estimate.
+_LEGACY_REPORTED_CONTEXT = rb"""{
+  "messages": [
+    {
+      "role": "user",
+      "content": [{"type": "text", "text": "A typed question longer than the reported context would suggest. The measured context must survive import and fork instead of falling back to the text estimate."}]
+    },
+    {
+      "role": "assistant",
+      "content": [{"type": "text", "text": "done"}],
+      "stop_reason": "endTurn",
+      "channels": {
+        "fast-agent-usage": [{
+          "type": "text",
+          "text": "{\"schema\":\"fast-agent.usage/v2\",\"provider_attempts\":[{\"provider\":\"fast-agent\",\"usage_schema\":\"openai-chat\",\"model\":\"scripted\",\"prompt\":{\"total\":10},\"completion\":{\"total\":2},\"cost_usd\":0.01,\"timestamp\":1000.0,\"context_tokens\":12}]}"
+        }]
+      }
+    }
+  ]
+}"""
+
+
 async def test_migration_import_and_manager_fork_retain_reported_context(workspace: Path) -> None:
     home = workspace / ".fast-agent"
-    async with scripted_session(workspace, None) as (live, _):
-        await live.send("typed question " * 100)
-        history = list(live.agent.message_history)
+    sid = "legacy-reported-context"
+    legacy = write_legacy_session(home, workspace, sid, agent="coder")
+    history = legacy / "history_coder.json"
+    history.write_bytes(_LEGACY_REPORTED_CONTEXT)
+    metadata = (legacy / "session.json").read_bytes()
+
+    imported = await import_session(home, sid, workspace=workspace)
+    migrated = await import_checkpoint(home, sid, workspace=workspace, migration="apply")
+    assert history.read_bytes() == _LEGACY_REPORTED_CONTEXT
+    assert (legacy / "session.json").read_bytes() == metadata
 
     async with scripted_agent() as (agent, llm):
-        agent.load_message_history(history)
-        with closing(SessionManager(cwd=workspace, home_override=home, session_format=8)) as old:
-            source = old.create_session()
-            await source.save_history(agent)
-            sid = source.session_id
-
-        imported = await import_session(home, sid, workspace=workspace)
-        migrated = await import_checkpoint(home, sid, workspace=workspace, migration="apply")
-        with closing(SessionManager(cwd=workspace, home_override=home, session_format=9)) as new:
-            fork = new.fork_session(migrated.session_id)
+        with closing(SessionManager(cwd=workspace, home_override=home)) as manager:
+            fork = manager.fork_session(migrated.session_id)
             assert fork is not None
-            for selected, charges in (
-                (imported, 1),
-                (migrated.session_id, 1),
-                (fork.session_id, 0),
+            for selected, costs in (
+                (imported, [0.01]),
+                (migrated.session_id, [0.01]),
+                (fork.session_id, []),
             ):
-                resumed = await new.resume_session_agents_async({agent.name: agent}, selected)
-                assert resumed is not None
+                assert await manager.resume_session_agents_async({agent.name: agent}, selected)
                 usage = llm.usage_accumulator
-                assert (usage.current_context_tokens, len(usage.turns)) == (12, charges)
+                assert usage.current_context_tokens == 12
+                assert [turn.cost_usd for turn in usage.turns] == costs
 
 
 @pytest.mark.parametrize("failed_dispatch", [False, True], ids=["unmetered", "rolled-back"])
@@ -138,7 +160,7 @@ async def test_direct_save_usage_fills_only_an_absent_tail_report(
     workspace: Path, reported: int | None
 ) -> None:
     home = workspace / ".fast-agent"
-    with closing(SessionManager(cwd=workspace, home_override=home, session_format=9)) as manager:
+    with closing(SessionManager(cwd=workspace, home_override=home)) as manager:
         async with scripted_agent() as (agent, llm):
             reply = Prompt.assistant("answer")
             if reported is not None:
@@ -171,7 +193,7 @@ async def test_trimming_unsent_input_exposes_the_same_report_after_fork(workspac
             await live.send("unsent followup")
         sid = live.session_id
 
-    with closing(SessionManager(cwd=workspace, home_override=home, session_format=9)) as manager:
+    with closing(SessionManager(cwd=workspace, home_override=home)) as manager:
         async with scripted_agent() as (agent, llm):
             assert await manager.resume_session_agents_async({agent.name: agent}, sid)
             session = manager.current_session

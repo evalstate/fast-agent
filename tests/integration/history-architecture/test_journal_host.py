@@ -30,7 +30,6 @@ pytest.importorskip("pydantic_monty")
 pytestmark = [
     pytest.mark.integration,
     pytest.mark.asyncio,
-    pytest.mark.skipif(os.name != "posix", reason="local journal requires POSIX storage"),
 ]
 
 
@@ -284,6 +283,7 @@ def _sandbox(code: str) -> str:
     return f"***CALL_TOOL {PTC_TOOL_NAME} {json.dumps({'code': code})}"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="local PTC sandbox")
 async def test_command_fork_owns_only_selected_branch_even_after_parent_deletion(
     host: JournalHost,
 ) -> None:
@@ -380,6 +380,7 @@ async def test_unreadable_manifest_never_redirects_latest(host: JournalHost) -> 
     assert host.read(older.session_id).cursor == older.cursor
 
 
+@pytest.mark.skipif(os.name != "posix", reason="local PTC sandbox")
 async def test_host_respects_workspace_ptc_policy_on_reopen(host: JournalHost) -> None:
     async with host.session() as live:
         await live.send(

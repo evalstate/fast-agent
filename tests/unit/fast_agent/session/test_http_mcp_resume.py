@@ -18,9 +18,7 @@ from fast_agent.session import (
     SessionHttpMcpServerSnapshot,
     SessionHydrator,
     SessionManager,
-    SessionSaveIdentity,
     SessionSnapshot,
-    capture_session_snapshot,
     load_session_snapshot,
 )
 from tests.support.mcp_lifecycle import seed_attachment
@@ -108,7 +106,8 @@ def _save_continuation(session: Session, snapshot: SessionSnapshot) -> None:
     session.patch_snapshot(lambda draft: setattr(draft, "continuation", snapshot.continuation))
 
 
-def test_capture_persists_only_credential_free_http_and_sse_servers(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_capture_persists_only_credential_free_http_and_sse_servers(tmp_path: Path) -> None:
     manager = SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
@@ -176,20 +175,8 @@ def test_capture_persists_only_credential_free_http_and_sse_servers(tmp_path: Pa
         },
     )
 
-    snapshot = capture_session_snapshot(
-        session=session,
-        active_agent=cast("AgentProtocol", agent),
-        agent_registry={"worker": cast("AgentProtocol", agent)},
-        identity=SessionSaveIdentity(
-            manager=manager,
-            session=session,
-            created=False,
-            acp_session_id=None,
-            session_cwd=tmp_path,
-            session_store_scope="workspace",
-            session_store_cwd=tmp_path,
-        ),
-    )
+    await session.save_history(cast("AgentProtocol", agent))
+    snapshot = session.load_snapshot()
     agent_snapshot = snapshot.continuation.agents["worker"]
 
     assert agent_snapshot.http_mcp_servers == [
@@ -442,26 +429,13 @@ async def test_ambient_hf_space_auth_header_is_persisted_without_secrets_and_rea
         },
     )
 
-    snapshot = capture_session_snapshot(
-        session=session,
-        active_agent=cast("AgentProtocol", source_agent),
-        agent_registry={"worker": cast("AgentProtocol", source_agent)},
-        identity=SessionSaveIdentity(
-            manager=manager,
-            session=session,
-            created=False,
-            acp_session_id=None,
-            session_cwd=tmp_path,
-            session_store_scope="workspace",
-            session_store_cwd=tmp_path,
-        ),
-    )
+    await session.save_history(cast("AgentProtocol", source_agent))
+    snapshot = session.load_snapshot()
     persisted = snapshot.continuation.agents["worker"].http_mcp_servers
     assert [entry.name for entry in persisted] == ["hf-ambient"]
     assert persisted[0].url == space_url
     assert "hf_test_ambient_token" not in snapshot.model_dump_json()
 
-    _save_continuation(session, snapshot)
     runtime_agent = _FakeMcpAgent(registered_servers={})
     result = await SessionHydrator().hydrate_session(
         session=session,

@@ -33,7 +33,7 @@ def migrate(
         False, "--apply", help="Copy eligible sessions instead of previewing."
     ),
 ) -> None:
-    """Preview copying closed, single-agent v4–8 checkpoints to v9 on POSIX.
+    """Preview copying closed, single-agent v4–8 checkpoints to v9.
 
     Copies verified history, linked archives, sandbox state and safe display
     metadata, not live connections or runtime configuration. Keeps public IDs

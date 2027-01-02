@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -13,16 +12,14 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ValidationError
 
 import fast_agent.trace as trace
-from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL, FAST_AGENT_USAGE
+from fast_agent.constants import FAST_AGENT_SYNTHETIC_FINAL_CHANNEL
 from fast_agent.llm.pricing import aggregate_priced_attempts
 from fast_agent.llm.usage_tracking import (
     TurnUsage,
     UsageAccumulator,
     UsageLedger,
-    UsageReport,
     UserTurnUsage,
 )
-from fast_agent.session.format import is_journal
 from fast_agent.session.locking import SessionLockStore
 from fast_agent.session.snapshot import StoredSession
 
@@ -341,80 +338,6 @@ def collect_hc_child_usage_rollups(
     return tuple(rollups)
 
 
-_USAGE_SCHEMA_V2 = "fast-agent.usage/v2"
-
-
-_HISTORY_USAGE_CACHE_MAX = 512
-_history_usage_cache: dict[str, tuple[tuple[int, int], tuple[TurnUsage, ...]]] = {}
-
-
-def _load_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]:
-    """Provider attempts from one persisted history file, cached by ``(mtime_ns, size)``.
-
-    Sealing a turn re-reads every ``hc`` child; only files that changed are re-parsed.
-    The returned attempts are shared with the cache and must not be mutated.
-    """
-    try:
-        stat = history_path.stat()
-    except OSError:
-        return ()
-    key = str(history_path)
-    identity = (stat.st_mtime_ns, stat.st_size)
-    cached = _history_usage_cache.get(key)
-    if cached is not None and cached[0] == identity:
-        return cached[1]
-    attempts = _parse_history_usage_attempts(history_path)
-    _history_usage_cache.pop(key, None)
-    while len(_history_usage_cache) >= _HISTORY_USAGE_CACHE_MAX:
-        del _history_usage_cache[next(iter(_history_usage_cache))]
-    _history_usage_cache[key] = (identity, attempts)
-    return attempts
-
-
-def _parse_history_usage_attempts(history_path: "Path") -> tuple[TurnUsage, ...]:
-    """Extract validated ``TurnUsage`` provider attempts from one persisted history file."""
-    try:
-        raw = json.loads(history_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
-        return ()
-    if not isinstance(raw, dict):
-        return ()
-    messages = raw.get("messages")
-    if not isinstance(messages, list):
-        return ()
-
-    attempts: list[TurnUsage] = []
-    for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            continue
-        channels = message.get("channels")
-        if not isinstance(channels, dict):
-            continue
-        if FAST_AGENT_SYNTHETIC_FINAL_CHANNEL in channels:
-            continue
-        blocks = channels.get(FAST_AGENT_USAGE)
-        if not isinstance(blocks, list):
-            continue
-        for block in blocks:
-            if not isinstance(block, dict):
-                continue
-            text = block.get("text")
-            if not isinstance(text, str):
-                continue
-            try:
-                payload = json.loads(text)
-            except ValueError:
-                continue
-            if not isinstance(payload, dict) or payload.get("schema") != _USAGE_SCHEMA_V2:
-                continue
-            try:
-                report = UsageReport.model_validate(payload)
-            except (ValidationError, TypeError, ValueError):
-                continue
-            attempts.extend(report.provider_attempts)
-    return tuple(attempts)
-
-
 def _journal_child_attempts(path: Path) -> tuple[TurnUsage, ...]:
     from fast_agent.mcp.prompts.prompt_load import usage_reports_from_message
     from fast_agent.session.journal import application, retention
@@ -439,38 +362,13 @@ def _journal_child_attempts(path: Path) -> tuple[TurnUsage, ...]:
         )
 
 
-def _child_attempts(
-    child: SessionLike, snapshot: "SessionSnapshot | None" = None
-) -> tuple[TurnUsage, ...]:
+def _child_attempts(child: SessionLike) -> tuple[TurnUsage, ...]:
     """Provider attempts across all agents of one child session."""
-    if is_journal(child.directory):
-        try:
-            return _journal_child_attempts(child.directory)
-        except (OSError, ValueError):
-            # Usage display is best-effort; never fall back to legacy files.
-            return ()
-    if snapshot is None:
-        snapshot = _snapshot_of(child)
     try:
-        child_root = child.directory.resolve()
-    except OSError:
+        return _journal_child_attempts(child.directory)
+    except (OSError, ValueError):
+        # Usage display is best-effort, but only a verified journal can report it.
         return ()
-
-    attempts: list[TurnUsage] = []
-    seen_files: set[str] = set()
-    for agent_snapshot in snapshot.continuation.agents.values():
-        history_file = agent_snapshot.history_file
-        if not history_file or history_file in seen_files:
-            continue
-        seen_files.add(history_file)
-        try:
-            candidate = (child.directory / history_file).resolve()
-        except OSError:
-            continue
-        if not candidate.is_relative_to(child_root) or not candidate.is_file():
-            continue
-        attempts.extend(_load_history_usage_attempts(candidate))
-    return tuple(attempts)
 
 
 def collect_subagent_attempts(
@@ -478,17 +376,15 @@ def collect_subagent_attempts(
 ) -> dict[str, list[TurnUsage]]:
     """Read direct built-in subagents once, grouped by their invoking agent.
 
-    HC workers have independent ledgers. The returned attempts share the history
-    cache and must be copied before adding them to an agent's usage.
+    HC workers have independent ledgers.
     """
     # Mirrored attempts were installed with the parent ledger. Only exclude
     # those children; other built-in runs still have independent receipts.
-    mirrored: set[str] = set()
-    journal = parent.journal
-    if journal is not None and (view := journal.view).children:
-        mirrored.update(
-            item.child.session_id for item in view.attempts.values() if item.child is not None
-        )
+    mirrored = {
+        item.child.session_id
+        for item in parent.journal.view.attempts.values()
+        if item.child is not None
+    }
     by_agent: dict[str, list[TurnUsage]] = {}
     for child in parent.manager.list_child_sessions(parent):
         if child.session_id in mirrored:
@@ -511,9 +407,6 @@ async def restore_subagent_usage(session: Session, agents: Mapping[str, AgentPro
         total = agent.usage_accumulator
         subtotal = getattr(agent, "subagent_usage_accumulator", None)
         if isinstance(total, UsageAccumulator) and isinstance(subtotal, UsageAccumulator):
-            # Journal install already reset the subtotal and loaded mirrored receipts.
-            if session.journal is None:
-                subtotal.reset()
             ledgers[name] = (total, subtotal)
     if not ledgers:
         return
@@ -528,7 +421,7 @@ async def restore_subagent_usage(session: Session, agents: Mapping[str, AgentPro
 def _hc_child_usage_ledger(child: SessionLike) -> UsageLedger | None:
     snapshot = _snapshot_of(child)
     link = snapshot.execution.child_link
-    attempts = _child_attempts(child, snapshot)
+    attempts = _child_attempts(child)
     if not attempts:
         return None
 
@@ -652,7 +545,7 @@ def collect_hc_child_ledger_snapshots(
                 child_session_id=child.session_id,
                 display_name=display_name,
                 running=running,
-                attempts=_child_attempts(child, snapshot),
+                attempts=_child_attempts(child),
                 harness="fast-agent",
             )
         )

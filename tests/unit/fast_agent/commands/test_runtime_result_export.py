@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -49,6 +48,7 @@ from fast_agent.config import Settings, ShellSettings
 from fast_agent.core.exceptions import AgentConfigError, EnvironmentStartupError, PromptExitError
 from fast_agent.core.harness_app import DefaultHarnessApp
 from fast_agent.core.harness_persistence import FileHarnessSessionPersistence
+from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.prompt_serialization import load_messages
 from fast_agent.session import ResumeSessionAgentsResult, SessionBusyError, SessionManager
@@ -643,14 +643,12 @@ async def test_missing_explicit_resume_never_opens_a_new_harness_session(tmp_pat
     assert fast.harness_calls == 0
 
 
-@pytest.mark.skipif(os.name != "posix", reason="v9 requires POSIX storage")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["deleted", "replaced", "workspace"])
 async def test_journal_resume_is_load_only_after_harness_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
     session_id = "selected"
     _seed_resume_session(tmp_path, session_id)
     request = _make_request(result_file=None)
@@ -721,53 +719,51 @@ def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path:
     manager.close()
 
 
+async def _save_preview_session(home: Path, session_id: str) -> None:
+    agent = ToolAgent(AgentConfig("agent"))
+    manager = SessionManager(home_override=home)
+    try:
+        session = manager.create_session_with_id(session_id)
+        agent.load_message_history([Prompt.assistant("previous answer")])
+        await session.save_history(agent, checkpoint=True)
+    finally:
+        manager.close()
+        await agent.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [RESUME_LATEST_SENTINEL, "latest"])
-def test_initial_harness_session_id_uses_latest_resume_alias(
-    tmp_path: Path,
-    resume: str,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_initial_harness_session_id_uses_latest_resume_alias(
+    tmp_path: Path, resume: str
 ) -> None:
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
-    manager = SessionManager(home_override=tmp_path, session_format=8)
-    session = manager.create_session_with_id("2607032031-AiS7lt")
-    (session.directory / "history_agent.json").write_text("[]", encoding="utf-8")
+    await _save_preview_session(tmp_path, "previous")
     request = _make_request(result_file=None, message=None)
     request.home = tmp_path
     request.resume = resume
-    manager.close()
 
-    assert initial_harness_session_id(request) == "2607032031-AiS7lt"
+    assert initial_harness_session_id(request) == "previous"
 
 
-def test_initial_harness_session_id_skips_latest_without_assistant_preview(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_initial_harness_session_id_skips_latest_without_assistant_preview(
+    tmp_path: Path,
 ) -> None:
-    from fast_agent.mcp.prompt_serialization import save_messages
-
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
-    manager = SessionManager(home_override=tmp_path, session_format=8)
-    assistant_session = manager.create_session_with_id("2607032031-AiS7lt")
-    save_messages(
-        [
-            PromptMessageExtended(
-                role="assistant",
-                content=[TextContent(type="text", text="previous answer")],
-            )
-        ],
-        str(assistant_session.directory / "history_agent.json"),
-    )
-    empty_session = manager.create_session_with_id("2607042031-Empty1")
-    (empty_session.directory / "history_agent.json").write_text(
-        '{"messages":[]}',
-        encoding="utf-8",
-    )
-    manager.close()
+    await _save_preview_session(tmp_path, "previous")
+    agent = ToolAgent(AgentConfig("agent"))
+    manager = SessionManager(home_override=tmp_path)
+    try:
+        newer = manager.create_session_with_id("newer")
+        agent.load_message_history([Prompt.user("not answered yet")])
+        await newer.save_history(agent, checkpoint=True)
+    finally:
+        manager.close()
+        await agent.shutdown()
 
     request = _make_request(result_file=None, message=None)
     request.home = tmp_path
     request.resume = RESUME_LATEST_SENTINEL
 
-    assert initial_harness_session_id(request) == "2607032031-AiS7lt"
+    assert initial_harness_session_id(request) == "previous"
 
 
 @pytest.mark.parametrize("resume", [RESUME_LATEST_SENTINEL, "latest", ""])
@@ -2090,32 +2086,27 @@ async def test_live_atif_exports_cached_mcp_and_local_tools_after_server_loss(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("termination", ["success", "error", "cancelled"])
-async def test_live_atif_reconstructs_compaction_and_preserves_transient_results(
+async def test_live_atif_uses_transient_results_not_saved_journal_context(
     tmp_path: Path, termination: str
 ) -> None:
     from fast_agent.cli.runtime.agent_setup import (
         _export_failed_one_shot_atif,
         _export_live_atif_trajectory,
     )
-    from fast_agent.session import SessionManager
-    from tests.unit.fast_agent.history.test_atif_reconstruction import (
-        _checkpoint,
-        _exchange,
-        _message,
-    )
+    from tests.unit.fast_agent.history.test_atif_reconstruction import _exchange, _message
 
     manager = SessionManager(
         cwd=tmp_path,
         home_override=tmp_path / ".fast-agent",
         respect_env_override=False,
-        session_format=8,
     )
     session = manager.create_session()
     manager.set_current_session(session)
     agent = ToolAgent(AgentConfig("agent"))
-    archived = [_message(0), *_exchange(1), _message(2)]
-    current = _checkpoint(session.directory, archived)
-    agent.load_message_history(current + _exchange(3))
+    saved = [_message(0), *_exchange(1), _message(2)]
+    agent.load_message_history(saved)
+    await session.save_history(agent, checkpoint=True)
+    agent.load_message_history([_message(2), *_exchange(3)])
     agent.last_turn_messages = [_message(2), *_exchange(3), *_exchange(4)]
     app = SimpleNamespace(_agent=lambda _: agent)
     output = tmp_path / "trajectory.json"
@@ -2134,8 +2125,8 @@ async def test_live_atif_reconstructs_compaction_and_preserves_transient_results
             agent,
             "prompt",
             request,
-            # Larger than the compacted history: slicing at this length loses evidence.
-            history_before=archived * 3,
+            # Slicing the live history at this length would lose the transient results.
+            history_before=saved * 3,
             session_manager=manager,
             harness_session=None,
             error=asyncio.CancelledError() if termination == "cancelled" else RuntimeError("test"),
@@ -2145,12 +2136,12 @@ async def test_live_atif_reconstructs_compaction_and_preserves_transient_results
         call["tool_call_id"]
         for step in _original_steps(payload)
         for call in step.get("tool_calls", [])
-    ] == ["call-1", "call-3", "call-4"]
+    ] == ["call-3", "call-4"]
     assert [
         result["content"]
         for step in _original_steps(payload)
         for result in step.get("observation", {}).get("results", [])
-    ] == ["output 1\n", "output 3\n", "output 4\n"]
+    ] == ["output 3\n", "output 4\n"]
     if termination != "success":
         assert payload["extra"]["termination"]["status"] == termination
 

@@ -7,7 +7,6 @@ import os
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
@@ -18,6 +17,7 @@ from acp.stdio import spawn_agent_process
 from mcp_types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from fast_agent.acp import ACPCommand
+from fast_agent.acp.session_address import wire_id
 from fast_agent.acp.slash_commands import SlashCommandHandler
 from fast_agent.agents.agent_types import AgentConfig, AgentType
 from fast_agent.command_actions import PluginCommandActionSpec
@@ -36,13 +36,8 @@ from fast_agent.core.agent_app import AgentCardLoadResult
 from fast_agent.llm.compaction_support import CompactionSupport
 from fast_agent.llm.provider_types import Provider
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-from fast_agent.mcp.prompt_serialization import save_json
 from fast_agent.session import (
-    SessionAgentSnapshot,
-    SessionContinuationSnapshot,
     SessionManager,
-    SessionRequestSettingsSnapshot,
-    SessionSnapshot,
     reset_session_manager,
     set_session_manager,
 )
@@ -1113,7 +1108,7 @@ async def test_slash_command_session_disabled_in_no_home(tmp_path: Path) -> None
         response = await handler.execute_command("session", "list")
 
         assert "disabled in --no-home mode" in response.lower()
-        assert not (home / "sessions").exists()
+        assert not (home / "sessions-v9").exists()
     finally:
         update_global_settings(old_settings)
         reset_session_manager()
@@ -1175,12 +1170,11 @@ async def test_slash_command_session_export_writes_trace_for_current_session(
     reset_session_manager()
 
     try:
-        session_id = "2604201303-x5MNlH"
-        session_dir = home / "sessions" / session_id
-        session_dir.mkdir(parents=True)
-
-        save_json(
-            [
+        manager = SessionManager(home_override=home)
+        set_session_manager(manager)
+        session = manager.create_session()
+        stub_agent = StubAgent(
+            message_history=[
                 PromptMessageExtended(
                     role="user",
                     content=[TextContent(type="text", text="hello")],
@@ -1189,42 +1183,17 @@ async def test_slash_command_session_export_writes_trace_for_current_session(
                     role="assistant",
                     content=[TextContent(type="text", text="done")],
                 ),
-            ],
-            str(session_dir / "history_test-agent.json"),
+            ]
         )
-        snapshot = SessionSnapshot(
-            session_id=session_id,
-            created_at=datetime(2026, 4, 20, 13, 3, 0),
-            last_activity=datetime(2026, 4, 20, 13, 8, 0),
-            continuation=SessionContinuationSnapshot(
-                active_agent="test-agent",
-                agents={
-                    "test-agent": SessionAgentSnapshot(
-                        history_file="history_test-agent.json",
-                        resolved_prompt="You are test-agent.",
-                        model="gpt-5.4",
-                        provider="codexresponses",
-                        request_settings=SessionRequestSettingsSnapshot(use_history=True),
-                    )
-                },
-            ),
-        )
-        (session_dir / "session.json").write_text(
-            json.dumps(snapshot.model_dump(mode="json"), indent=2),
-            encoding="utf-8",
-        )
-
-        output_path = tmp_path / "slash-trace.jsonl"
-        manager = SessionManager(home_override=home, session_format=8)
-        set_session_manager(manager)
-        stub_agent = StubAgent(message_history=[])
         stub_agent.context = SimpleNamespace(session_manager=manager)
+        await session.save_history(cast("AgentProtocol", stub_agent))
         instance = StubAgentInstance(agents={"test-agent": stub_agent})
         handler = SlashCommandHandler(
-            session_id,
+            wire_id(manager, session),
             cast("AgentInstance", instance),
             "test-agent",
         )
+        output_path = tmp_path / "slash-trace.jsonl"
 
         response = await handler.execute_command(
             "session",
@@ -1239,7 +1208,7 @@ async def test_slash_command_session_export_writes_trace_for_current_session(
             if line.strip()
         ]
         assert records[0]["type"] == "session_meta"
-        assert records[0]["payload"]["id"] == session_id
+        assert records[0]["payload"]["id"] == session.session_id
     finally:
         update_global_settings(old_settings)
         reset_session_manager()

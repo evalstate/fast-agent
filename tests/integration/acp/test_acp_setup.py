@@ -80,7 +80,7 @@ async def test_unconfigured_acp_is_local_and_tool_free_until_reconnect(
 
     assert not (tmp_path / "started").exists()
     assert not (tmp_path / "draft").exists()
-    assert not (home / "sessions").exists()
+    assert not (home / "sessions-v9").exists()
 
     # Reconnect with a deliberate model choice. Setup must not consume the draft.
     client.reset()

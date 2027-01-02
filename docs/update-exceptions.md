@@ -537,6 +537,14 @@ Upgrade `mcp[skills]` and `mcp-types` together.
 
 ## `agent-client-protocol` (`acp`)
 
+- **Native journal stdio (`src/fast_agent/acp/server/journal.py`)**
+  - The Windows SDK writer consults `sys.stdout` on each send, unlike the POSIX
+    writer which duplicates the pipe at startup. The journal reserves a protocol
+    descriptor before redirecting diagnostics, then supplies an explicit writer
+    and the public `stdio_streams()` reader to `run_agent` on Windows.
+  - Recheck whether both platforms pin stdout at startup on upgrade. Verify real
+    pipes and EOF with `tests/integration/history-architecture/test_windows_journal_acp.py`.
+
 - **`field_meta` attribute for wire `_meta` (`src/fast_agent/acp/tool_progress.py`, `src/fast_agent/acp/tool_permissions.py`)**
   - Relies on the ACP Python SDK's `field_meta` attribute name for nested tool
     updates and the tool call in a permission request.

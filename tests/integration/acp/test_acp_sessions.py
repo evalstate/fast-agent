@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 from contextlib import asynccontextmanager, contextmanager
@@ -28,8 +27,10 @@ from fast_agent.mcp.common import create_namespaced_name
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.session import SessionManager
 from fast_agent.session import session_manager as session_manager_module
-from fast_agent.session.snapshot import SESSION_SNAPSHOT_SCHEMA_VERSION
+from fast_agent.session.journal import application, local
+from fast_agent.session.journal.migrate import import_checkpoint
 from tests.support.acp_helpers import get_session_update_type as _get_session_update_type
+from tests.support.legacy_session import write_legacy_session
 
 TEST_DIR = Path(__file__).parent
 if str(TEST_DIR) not in sys.path:
@@ -49,40 +50,9 @@ pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 
 def _local_id(address: str) -> str:
-    if "/" not in address:
-        return address
     version, scope, name, instance = address.split("/")
     assert version == "acp-v9" and len(scope) == 64 and len(instance) == 32
     return name
-
-
-def _as_object_dict(value: object) -> dict[str, object] | None:
-    if not isinstance(value, dict):
-        return None
-    return {key: item for key, item in value.items() if isinstance(key, str)}
-
-
-def _persisted_history_files(payload: dict[str, object]) -> list[str]:
-    history_files = payload.get("history_files")
-    if isinstance(history_files, list):
-        return [item for item in history_files if isinstance(item, str)]
-
-    continuation = _as_object_dict(payload.get("continuation"))
-    if continuation is None:
-        return []
-    agents = _as_object_dict(continuation.get("agents"))
-    if agents is None:
-        return []
-
-    selected: list[str] = []
-    for agent_payload in agents.values():
-        agent_entry = _as_object_dict(agent_payload)
-        if agent_entry is None:
-            continue
-        history_file = agent_entry.get("history_file")
-        if isinstance(history_file, str) and history_file not in selected:
-            selected.append(history_file)
-    return selected
 
 
 CONFIG_PATH = TEST_DIR / "fastagent.config.yaml"
@@ -120,6 +90,7 @@ async def _connected_agent(
 ) -> AsyncGenerator[tuple[ClientSideConnection, TestClient]]:
     """Spawn the ACP server and yield an initialized connection plus its recording client."""
     client = TestClient()
+    spawn_kwargs["env"] = {**os.environ, **spawn_kwargs.get("env", {})}
     async with spawn_agent_process(lambda _: client, *cmd, **spawn_kwargs) as (
         connection,
         _process,
@@ -130,7 +101,7 @@ async def _connected_agent(
 
 @contextmanager
 def _seeded_session_store(
-    cwd: Path, home: Path | str, *, export_home: bool = False, legacy: bool = False
+    cwd: Path, home: Path | str, *, export_home: bool = False
 ) -> Generator[SessionManager]:
     """Yield a SessionManager rooted at ``cwd`` for seeding sessions before the server starts."""
     original_cwd = Path.cwd()
@@ -141,7 +112,7 @@ def _seeded_session_store(
     session_manager_module._session_manager = None
     manager = None
     try:
-        manager = SessionManager(cwd=cwd, home_override=home, session_format=8 if legacy else None)
+        manager = SessionManager(cwd=cwd, home_override=home)
         yield manager
     finally:
         if manager is not None:
@@ -235,46 +206,51 @@ async def test_acp_new_session_response_precedes_its_available_commands(tmp_path
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(os.name != "posix", reason="POSIX journal")
-async def test_default_acp_journal_reopens_without_claiming_v8_ids(tmp_path: Path) -> None:
+async def test_acp_rejects_a_moved_v8_address_until_the_client_refreshes(tmp_path: Path) -> None:
     home = tmp_path / "home"
     cwd = str(tmp_path)
-    cmd = [*_serve_cmd(), "--home", str(home)]
-    async with _connected_agent(cmd, cwd=tmp_path) as (connection, _):
-        address = (await connection.new_session(cwd=cwd, mcp_servers=[])).session_id
-        await connection.prompt(session_id=address, prompt=[TextContentBlock(text="journal turn")])
+    name = "2601010000-v8test"
+    alpha_card = _write_agent_card(tmp_path / "cards", "alpha", default=True)
+    cmd = [*_serve_cmd(agent_cards=(alpha_card,)), "--home", str(home)]
+    source = write_legacy_session(home, tmp_path, name, agent="alpha")
+    source_files = {p.name: p.read_bytes() for p in source.iterdir()}
 
-    name = _local_id(address)
-    journal = home / "sessions-v9" / name
-    assert json.loads((journal / "session.json").read_bytes())["version"] == 9
-    assert not list(journal.glob("history_*.json"))
-    assert not (home / "sessions").exists()
-    with _seeded_session_store(tmp_path, home, legacy=True) as manager:
-        manager.create_session_with_id(name).set_title("Legacy session")
+    async def check_old_address(connection: ClientSideConnection) -> None:
+        for method in (connection.load_session, connection.resume_session):
+            with pytest.raises(RequestError) as exc:
+                await method(session_id=name, cwd=cwd, mcp_servers=[])
+            assert exc.value.code == -32002
+            data = exc.value.data
+            assert isinstance(data, dict)
+            assert data["sessionId"] == name
+            assert "migrate --apply" in data["reason"]
+            assert "refresh the list" in data["reason"]
 
-    async with _connected_agent(cmd, cwd=tmp_path) as (connection, client):
-        [listed] = (await connection.list_sessions(cwd=cwd)).sessions
-        assert listed.session_id == address
-        with pytest.raises(RequestError) as exc:
-            await connection.load_session(session_id=name, cwd=cwd, mcp_servers=[])
-        assert exc.value.code == -32002
-        await connection.load_session(session_id=address, cwd=cwd, mcp_servers=[])
-        assert "journal turn" in str(client.notifications)
-        assert all(note["session_id"] == address for note in client.notifications)
-
+    # Even a launch script requesting the retired writer must not expose it.
     async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_SESSION_FORMAT": "8"}) as (
         connection,
-        _,
+        client,
     ):
-        [legacy] = (await connection.list_sessions(cwd=cwd)).sessions
-        assert legacy.session_id == name and legacy.title == "Legacy session"
-        with pytest.raises(RequestError) as exc:
-            await connection.resume_session(session_id=address, cwd=cwd, mcp_servers=[])
-        assert exc.value.code == -32002
+        assert not (await connection.list_sessions(cwd=cwd)).sessions
+        await check_old_address(connection)
+        assert client.notifications == []
+    assert not list((home / "sessions-v9").glob("*/session.json"))
+
+    await import_checkpoint(home, name, workspace=tmp_path, migration="apply")
+    async with _connected_agent(cmd, cwd=tmp_path) as (connection, client):
+        await check_old_address(connection)
+        assert client.notifications == []
+        [listed] = (await connection.list_sessions(cwd=cwd)).sessions
+        address = listed.session_id
+        assert _local_id(address) == name
+        await connection.load_session(session_id=address, cwd=cwd, mcp_servers=[])
+        assert "imported message" in str(client.notifications)
+        assert all(note["session_id"] == address for note in client.notifications)
+
+    assert {p.name: p.read_bytes() for p in source.iterdir()} == source_files
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(os.name != "posix", reason="POSIX journal")
 async def test_live_acp_journal_rejects_a_second_writer(tmp_path: Path) -> None:
     cmd = _serve_cmd()
     cwd = str(tmp_path)
@@ -292,17 +268,10 @@ async def test_live_acp_journal_rejects_a_second_writer(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-async def test_acp_prompt_saves_v8_session_history(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
+async def test_acp_prompt_saves_journal_session_history(tmp_path: Path) -> None:
     cmd = _serve_cmd(name="fast-agent-acp-session-test")
 
-    async with _connected_agent(cmd, env={"FAST_AGENT_SESSION_FORMAT": "8"}) as (
-        connection,
-        client,
-    ):
+    async with _connected_agent(cmd, cwd=tmp_path) as (connection, client):
         session_response = await connection.new_session(mcp_servers=[], cwd=str(tmp_path))
         prompt_text = "session history integration test"
         await connection.prompt(
@@ -311,33 +280,23 @@ async def test_acp_prompt_saves_v8_session_history(
         )
         await _wait_for_session_info_update(client, session_response.session_id)
 
-    sessions_root = tmp_path / ".fast-agent" / "sessions"
-    assert sessions_root.exists()
-    assert not list((sessions_root / ".locks").glob("*.owner.json"))
-    session_dirs = [
-        path
-        for path in sessions_root.iterdir()
-        if path.is_dir() and (path / "session.json").exists()
-    ]
-    assert len(session_dirs) == 1
-    session_dir = session_dirs[0]
-    session_meta_path = session_dir / "session.json"
-    assert session_meta_path.exists()
-    metadata = json.loads(session_meta_path.read_text())
-    assert metadata["schema_version"] == SESSION_SNAPSHOT_SCHEMA_VERSION
-    active_agent = metadata["continuation"]["active_agent"]
-    assert isinstance(active_agent, str)
-    assert active_agent
-    active_agent_payload = metadata["continuation"]["agents"][active_agent]
-    assert active_agent_payload["resolved_prompt"]
-    assert active_agent_payload["model"] == "passthrough"
-    assert active_agent_payload["provider"] == "fast-agent"
-    assert isinstance(active_agent_payload["request_settings"], dict)
-    assert metadata["continuation"]["lineage"]["acp_session_id"] == session_response.session_id
-    history_files = _persisted_history_files(metadata)
-    assert history_files
-    for filename in history_files:
-        assert (session_dir / filename).exists()
+    home = tmp_path / ".fast-agent"
+    session_id = _local_id(session_response.session_id)
+    assert not (home / "sessions").exists()
+    journal = local.read_session(home, session_id)
+    assert journal.manifest.version == 9
+    assert not list(journal.path.glob("history_*.json"))
+    profile = application.profile(journal)
+    assert profile.continuation.active_agent is not None
+    active_agent = profile.continuation.active_agent
+    saved_agent = profile.continuation.agents[active_agent]
+    assert saved_agent.resolved_prompt
+    assert saved_agent.model == "passthrough"
+    assert saved_agent.provider == "fast-agent"
+    assert saved_agent.request_settings is not None
+    assert profile.continuation.lineage.acp_session_id == session_id
+    messages = application.read_messages(journal.path, active_agent)
+    assert any(message.first_text() == prompt_text for message in messages)
 
     info_updates = [
         note["update"]
@@ -474,15 +433,14 @@ async def test_acp_prompt_emits_session_info_update_when_only_updated_at_changes
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 2.0
         while loop.time() < deadline:
-            update_count = len(
-                [
-                    note
-                    for note in client.notifications
-                    if note["session_id"] == session_response.session_id
-                    and _get_session_update_type(note["update"]) == "session_info_update"
-                ]
-            )
-            if update_count > first_count:
+            info_updates = [
+                note["update"]
+                for note in client.notifications
+                if note["session_id"] == session_response.session_id
+                and _get_session_update_type(note["update"]) == "session_info_update"
+            ]
+            if len(info_updates) > first_count:
+                assert _get_update_title(info_updates[first_count]) is None
                 break
             await asyncio.sleep(0.05)
         else:
@@ -490,15 +448,7 @@ async def test_acp_prompt_emits_session_info_update_when_only_updated_at_changes
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("version", [8, 9])
-async def test_acp_session_resume_emits_current_mode_update(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    version: int,
-) -> None:
-    if version == 9 and os.name != "posix":
-        pytest.skip("POSIX journal")
-    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", str(version))
+async def test_acp_session_resume_emits_current_mode_update(tmp_path: Path) -> None:
     alpha_card = _write_agent_card(tmp_path / "cards", "alpha")
     beta_card = _write_agent_card(tmp_path / "cards", "beta", default=True)
 
@@ -516,20 +466,15 @@ async def test_acp_session_resume_emits_current_mode_update(
 
     cmd = _serve_cmd(agent_cards=(alpha_card, beta_card))
 
-    env = {"FAST_AGENT_HOME": str(home), "FAST_AGENT_SESSION_FORMAT": str(version)}
+    env = {"FAST_AGENT_HOME": str(home)}
     async with _connected_agent(cmd, cwd=tmp_path, env=env) as (connection, client):
-        if version == 8:
-            # Legacy ACP permits importing a saved checkpoint into another tab.
-            address = (await connection.new_session(mcp_servers=[], cwd=str(tmp_path))).session_id
-        else:
-            # A v9 attachment owns exactly one journal. Open it via ACP, switch
-            # to beta, then ask the slash command to restore the persisted mode.
-            [listed] = (await connection.list_sessions(cwd=str(tmp_path))).sessions
-            address = listed.session_id
-            assert _local_id(address) == session.session_id
-            await connection.load_session(session_id=address, cwd=str(tmp_path), mcp_servers=[])
-            await connection.set_session_mode(session_id=address, mode_id="beta")
-            client.notifications.clear()
+        # Open the pinned journal, switch modes, then restore the persisted mode.
+        [listed] = (await connection.list_sessions(cwd=str(tmp_path))).sessions
+        address = listed.session_id
+        assert _local_id(address) == session.session_id
+        await connection.load_session(session_id=address, cwd=str(tmp_path), mcp_servers=[])
+        await connection.set_session_mode(session_id=address, mode_id="beta")
+        client.notifications.clear()
         await connection.prompt(
             session_id=address,
             prompt=[TextContentBlock(text=f"/session resume {session.session_id}")],
@@ -863,7 +808,7 @@ server.run()
 async def test_acp_restore_reports_unreadable_history_instead_of_success(tmp_path: Path) -> None:
     home = tmp_path / ".fast-agent"
     alpha_card = _write_agent_card(tmp_path / "cards", "alpha", default=True)
-    with _seeded_session_store(tmp_path, home, legacy=True) as manager:
+    with _seeded_session_store(tmp_path, home) as manager:
         session = manager.create_session(metadata={"title": "Corrupt history"})
         messages = [
             PromptMessageExtended(
@@ -871,18 +816,16 @@ async def test_acp_restore_reports_unreadable_history_instead_of_success(tmp_pat
             )
         ]
         await session.save_history(cast("AgentProtocol", _AlphaHistoryAgent(messages)))
-        metadata = json.loads((session.directory / "session.json").read_text())
-        [history_name] = _persisted_history_files(metadata)
-        (session.directory / history_name).write_text("{ invalid JSON")
+    journal = local.read_session(home, session.session_id)
+    ref = journal.view.agents["alpha"].head().root.messages[0]
+    (journal.path / "objects" / ref.digest).write_bytes(b"damaged transcript")
 
     cmd = _serve_cmd(agent_cards=(alpha_card,))
-    async with _connected_agent(cmd, cwd=tmp_path, env={"FAST_AGENT_SESSION_FORMAT": "8"}) as (
-        connection,
-        client,
-    ):
+    async with _connected_agent(cmd, cwd=tmp_path) as (connection, client):
+        [listed] = (await connection.list_sessions(cwd=str(tmp_path))).sessions
         for method in (connection.load_session, connection.resume_session):
             with pytest.raises(RequestError) as exc_info:
-                await method(session_id=session.session_id, cwd=str(tmp_path), mcp_servers=[])
+                await method(session_id=listed.session_id, cwd=str(tmp_path), mcp_servers=[])
             assert exc_info.value.code == -32603
 
     assert not any(
@@ -948,8 +891,11 @@ async def test_acp_load_session_reads_workspace_scoped_session_when_server_runs_
 @pytest.mark.integration
 async def test_acp_missing_session_errors_agree_on_wire(tmp_path: Path) -> None:
     cmd = _serve_cmd(name="fast-agent-acp-missing-session")
-    missing = "missing-session"
     async with _connected_agent(cmd, cwd=tmp_path) as (connection, _):
+        # A well-formed ID in this store that pins a nonexistent journal.
+        created = await connection.new_session(cwd=str(tmp_path), mcp_servers=[])
+        version, scope, _, instance = created.session_id.split("/")
+        missing = f"{version}/{scope}/missing-session/{instance}"
         for request in [
             partial(connection.load_session, session_id=missing, cwd=str(tmp_path), mcp_servers=[]),
             partial(

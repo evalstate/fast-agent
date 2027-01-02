@@ -45,14 +45,11 @@ A compaction does three things:
 3. **Replaces.** History becomes `templates + summary + recent turns`. The
    summary is a clearly-marked message (it shows as `compacted` in `/history`),
    not an ordinary user message. With [session history](sessions.md) enabled,
-   v9 retains the prior context as journal objects; v8 writes a
-   `compacted_*.json` archive in the session directory.
+   the journal retains the prior context as immutable objects.
 
 If the summarization call fails or returns nothing, history is left untouched.
 With session history enabled, an archive failure also leaves history unchanged.
 A v9 compaction publishes the archive references and new context together.
-In v8 each new summary records the archive filename, SHA-256 digest and
-retention boundaries. Prior summaries in that archive link to earlier archives.
 
 ## Automatic compaction
 
@@ -118,8 +115,8 @@ turns off server-side threshold compaction in favour of fast-agent's summary.
 - Templates and the most recent `keep_turns` turns stay verbatim around the
   checkpoint, exactly as with a summary. Archiving, `/compact`, `/compact preview`,
   mid-turn compaction, and session save/resume work the same way.
-- The checkpoint is not human-readable. The visible history shows its strategy,
-  encrypted size and, for v8, the archive filename. The
+- The checkpoint is not human-readable. The visible history shows its strategy
+  and encrypted size. The
   compaction result shows `—` for the size afterwards, because an opaque
   checkpoint's token cost is only known once the next request reports usage.
 - Compaction quality / recall is model dependent with larger models performing better.
@@ -226,13 +223,6 @@ been summarized. To start an alternative before a particular input, use
 that input, **not** the instant before summarization. The original branch
 remains available. See [Sessions](sessions.md#rewind-and-switch).
 
-On v8, `/history` shows the checkpoint as a `compacted` row. To recover
-the pre-compaction transcript, load the archive:
-
-```
-/history load compacted_20260613-120000_default.json
-```
-
 ## ATIF export after compaction
 
 A saved v9 export follows retained compactions on the selected ancestry
@@ -240,9 +230,9 @@ only. At an edit, a baseline (including an import or fork), or a purge
 boundary it uses the context available there, including any summary.
 It does not search sibling branches or follow archive filenames in messages.
 
-For v8 [ATIF v1.8](agent-traces.md#export-atif-v18), `--trajectory-output` and `fast-agent export --format atif`
-reconstruct archived history through the same verifier. Original messages and tool results appear once, in
-their original positions. Each summary becomes an ATIF `context_management`
+For [ATIF v1.8](agent-traces.md#export-atif-v18), use `fast-agent export --format atif`
+to include the saved history before compaction. `--trajectory-output` works from
+the in-memory run, which can already contain a summary. Each summary becomes an ATIF `context_management`
 boundary (`type: "compaction"`, `boundary: "replace"`) following the ATIF v1.7
 convention:
 
@@ -267,20 +257,9 @@ embedded call is the provider's compaction request, and
 `final_metrics.extra.provider_checkpoint_compactions` counts these boundaries. Process-poll fold audits are still
 expanded, including when reconciling a raw transient final turn.
 
-v8 recovery follows linked archives and verifies exact template and retained-tail
-sequences; it does not concatenate current/previous snapshots or globally
-deduplicate messages. Legacy unlinked archives require a unique exact positive
-tail overlap, timestamped originals, and an archive filename timestamp within
-five seconds before the summary. Missing, malformed, conflicting, or ambiguous
-evidence fails the full export rather than silently producing a partial trace.
-This includes legacy summary-only histories and retained tails whose exact
-overlap can no longer be verified.
-
-A v8 session fork copies the verified archive chain for each saved agent. Deleting
-the source session does not break the fork's full export. A broken archive link
-or ambiguous match stops the fork. If archiving was disabled or a legacy
-checkpoint has no matching archive, the fork logs a warning and can still
-resume, but full export remains unavailable.
+For [older checkpoints](sessions.md#resume-or-import-an-older-session),
+migration verifies archive links before importing history. Missing, conflicting or
+ambiguous evidence can prevent migration.
 
 Disabling session history still permits ordinary compaction, but a full ATIF
 export cannot recover discarded history. Persisted recovery covers saved

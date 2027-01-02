@@ -345,7 +345,7 @@ def encode_active(snapshot: Snapshot) -> bytes | None:
     return hmac.digest(key, b"active-v1:" + body, "sha256") + body
 
 
-def read_active(folder: int, manifest: wire.Manifest) -> dict[str, Window] | None:
+def read_active(folder: local.Directory, manifest: wire.Manifest) -> dict[str, Window] | None:
     """An older tip, even on the same branch, cannot answer a preview query."""
     try:
         data = local.read_file(folder, ACTIVE, MAX_ACTIVE_BYTES)
@@ -390,7 +390,9 @@ def encode_page(snapshot: Snapshot) -> bytes:
     return hmac.digest(checkpoint_key("journal", create=True), b"index:" + body, "sha256") + body
 
 
-def read_page(folder: int, manifest: wire.Manifest, tip: wire.Tip, key: bytes) -> Page | None:
+def read_page(
+    folder: local.Directory, manifest: wire.Manifest, tip: wire.Tip, key: bytes
+) -> Page | None:
     try:
         data = local.read_file(folder, page_name(tip), MAX_PAGE_BYTES)
         tag, body = data[:32], data[32:]

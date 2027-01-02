@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from fast_agent.session import Session
 
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name != "posix", reason="POSIX journal")]
+pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture(autouse=True)
@@ -149,6 +149,7 @@ async def test_concurrent_prompts_list_reload_and_replay(tmp_path: Path) -> None
     ]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="PTC session helpers require POSIX")
 async def test_slash_resume_cannot_import_another_journal_into_a_live_tab(tmp_path: Path) -> None:
     pytest.importorskip("pydantic_monty")
     cwd = str(tmp_path)
@@ -180,6 +181,7 @@ async def test_slash_resume_cannot_import_another_journal_into_a_live_tab(tmp_pa
     assert application.read_messages(root / donor.split("/")[2], "coder") == donor_before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="PTC checkpoint creation requires POSIX")
 async def test_acp_terminal_cannot_load_a_data_only_ptc_checkpoint(tmp_path: Path) -> None:
     pytest.importorskip("pydantic_monty")
     cwd = str(tmp_path)
@@ -221,13 +223,12 @@ async def test_acp_terminal_cannot_load_a_data_only_ptc_checkpoint(tmp_path: Pat
 
 
 async def test_full_acp_rejects_foreign_unknown_busy_and_legacy_addresses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     cwd = str(tmp_path)
     other = tmp_path / "other"
     other.mkdir()
     async with _server() as (server, _), _server() as (another, _):
-        monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
         address = (await server.new_session(cwd)).session_id
         prefix, scope, name, instance = address.split("/")
         await server.prompt(address, [TextContentBlock(text="journal")])
@@ -261,19 +262,7 @@ async def test_full_acp_rejects_foreign_unknown_busy_and_legacy_addresses(
             other_id
         ]
 
-        legacy = SessionManager(cwd=tmp_path, home_override=tmp_path / "home")
-        legacy.create_session_with_id(name)
-        legacy.close()
-        async with _server() as (v8, _):
-            monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "9")
-            with pytest.raises(RequestError) as foreign:
-                await v8.load_session(cwd, address)
-            assert foreign.value.code == -32002
-            await v8.resume_session(cwd=cwd, session_id=name)
-            await v8.prompt(name, [TextContentBlock(text="legacy")])
-            assert [r.session_id for r in (await v8.list_sessions(cwd=cwd)).sessions] == [name]
         assert (await server.list_sessions(cwd=cwd)).sessions[0].title == "journal"
-        assert list((legacy.base_dir / name).glob("history_*.json"))
 
 
 async def test_replaced_instance_between_listing_and_attachment_is_not_resumed(
@@ -288,14 +277,16 @@ async def test_replaced_instance_between_listing_and_attachment_is_not_resumed(
         manager = second._get_session_manager(cwd=tmp_path)
         load = manager.load_session
 
-        def replace_then_attach(name: str, *, activate: bool) -> Session | None:
+        def replace_then_attach(
+            name: str, *, activate: bool, expected_instance: str | None = None
+        ) -> Session | None:
             writer = SessionManager(cwd=tmp_path, home_override=tmp_path / "home")
             try:
                 assert writer.delete_session(name)
                 writer.create_session_with_id(name).set_title("Replacement")
             finally:
                 writer.close()
-            return load(name, activate=activate)
+            return load(name, activate=activate, expected_instance=expected_instance)
 
         with monkeypatch.context() as patch:
             patch.setattr(manager, "load_session", replace_then_attach)
@@ -308,6 +299,31 @@ async def test_replaced_instance_between_listing_and_attachment_is_not_resumed(
             await second.resume_session(cwd=cwd, session_id=previous)
         assert unknown.value.code == -32002
         assert manager.list_sessions()[0].snapshot.metadata.title == "Replacement"
+
+
+async def test_stale_live_address_cannot_write_to_or_release_replacement(tmp_path: Path) -> None:
+    async with _server() as (server, updates):
+        address = (await server.new_session(str(tmp_path))).session_id
+        await server.prompt(address, [TextContentBlock(text="original")])
+        state = server._session_state[address]
+        manager = state.session_manager
+        original = state.persisted_session
+        assert manager is not None and original is not None
+        assert manager.delete_owned_session(original, only_if_empty=False)
+        replacement = manager.create_session_with_id(original.session_id)
+        replacement.set_title("Replacement")
+
+        updates.reset_mock()
+        for text in ("do not append", "/session title do not rename"):
+            with pytest.raises(RequestError) as stale:
+                await server.prompt(address, [TextContentBlock(text=text)])
+            assert stale.value.code == -32002
+        assert not updates.await_args_list
+
+        await server._cleanup_session_state(address, state)
+        assert manager.owns_session(replacement)
+        assert replacement.snapshot.metadata.title == "Replacement"
+        assert not replacement.snapshot.continuation.agents
 
 
 async def test_no_home_and_failed_setup_leave_no_session(

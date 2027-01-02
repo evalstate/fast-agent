@@ -30,7 +30,6 @@ from pydantic_core import from_json
 from rich.text import Text
 
 import fast_agent.trace as trace
-from fast_agent.constants import CONTROL_MESSAGE_SAVE_HISTORY
 from fast_agent.context_dependent import ContextDependent
 from fast_agent.core.exceptions import (
     AgentConfigError,
@@ -40,6 +39,7 @@ from fast_agent.core.exceptions import (
 )
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.event_progress import ProgressAction
+from fast_agent.history.history_exporter import history_export_target
 from fast_agent.history.tool_activities import message_tool_call_count
 from fast_agent.interfaces import (
     FastAgentLLMProtocol,
@@ -1294,22 +1294,10 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
         Raises:
             asyncio.CancelledError: If the operation is cancelled via task.cancel()
         """
-        # TODO -- create a "fast-agent" control role rather than magic strings
-
         if not messages:
             raise ValueError("generate requires at least one message")
-
-        if messages[-1].first_text().startswith(CONTROL_MESSAGE_SAVE_HISTORY):
-            parts: list[str] = messages[-1].first_text().split(" ", 1)
-            if len(parts) > 1:
-                filename: str = parts[1].strip()
-            else:
-                from datetime import datetime
-
-                timestamp = datetime.now().strftime("%y_%m_%d_%H_%M")
-                filename = f"{timestamp}-conversation.json"
-            await self._save_history(filename, messages)
-            return Prompt.assistant(f"History saved to {filename}")
+        if history_export_target(messages[-1]) is not None:
+            raise ValueError("Send the history export command through the agent's send() method.")
 
         final_request_params = self.get_request_params(request_params)
         prepared_messages, prepared_request_params = self._prepare_structured_request(
@@ -2407,25 +2395,6 @@ class FastAgentLLM(ContextDependent, FastAgentLLMProtocol, Generic[MessageParamT
             )
             finish(result)
         return result.first_text()
-
-    async def _save_history(self, filename: str, messages: list[PromptMessageExtended]) -> None:
-        """
-        Save the Message History to a file in a format determined by the file extension.
-
-        Uses JSON format for .json files (MCP SDK compatible format) and
-        delimited text format for other extensions.
-        """
-        from fast_agent.mcp.prompt_serialization import save_messages
-
-        # Drop control messages like ***SAVE_HISTORY before persisting
-        filtered = [
-            msg.model_copy(deep=True)
-            for msg in messages
-            if not msg.first_text().startswith(CONTROL_MESSAGE_SAVE_HISTORY)
-        ]
-
-        # Save messages using the unified save function that auto-detects format
-        save_messages(filtered, filename)
 
     @property
     def message_history(self) -> list[PromptMessageExtended]:

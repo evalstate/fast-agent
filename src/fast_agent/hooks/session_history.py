@@ -245,7 +245,10 @@ async def _send_session_info_update(
     try:
         new_title = extract_session_title(session)
         updated_at = session.snapshot.last_activity.isoformat()
-        if new_title != previous_title:
+        # Managed turns can publish their title before this hook runs. Supply
+        # it to ACP even if this particular save did not change it; the
+        # connection suppresses titles it has already sent.
+        if new_title is not None or new_title != previous_title:
             await acp_context.send_session_info_update(title=new_title, updated_at=updated_at)
             return
         await acp_context.send_session_info_update(updated_at=updated_at)

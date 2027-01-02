@@ -1,4 +1,4 @@
-"""Compare explicit v8 sessions with the POSIX default (v9), offline.
+"""Benchmark the v9 session journal offline.
 
     uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py
     uv run --frozen --offline --no-sync scripts/benchmark_session_journal.py --turns 8 --reads 2 --creates 2 --live 2
@@ -24,7 +24,7 @@ every fourth turn. Its store holds a stable 64 KiB string and a 4 KiB string
 updated every fifth turn. Batch saves this same history every four turns.
 
 JSON lines: timing pairs are [median, nearest-rank p95] in milliseconds; sizes
-are bytes. Alternate format order, discard warmups and use fresh managers for
+are bytes. Discard warmups and use fresh managers for
 each create and read. Save times cover save_history(checkpoint=True). Live reads
 precede clean close; read (unleased) and lease measurements follow it. Total
 includes open and full hydration, not setup, round-trip checks or close. OS
@@ -34,7 +34,7 @@ not cumulative bytes written. Paths in session metadata vary with the temp root.
 --managed selects only offline chat via McpAgent.send and the stock save hook.
 A local PassthroughLLM echoes one 1 KiB user message each turn. The v9 report
 counts journal attempts, commits and retained bytes after close, bypassing
-the checkpoint cache. v8 has no journal; attempts count live model responses.
+the checkpoint cache.
 Resume times cover opening and hydrating a fresh owned session; one extra
 post-resume send verifies continuation outside the measurements.
 """
@@ -50,8 +50,6 @@ import os
 import sys
 import tempfile
 from contextlib import (
-    AsyncExitStack,
-    ExitStack,
     asynccontextmanager,
     chdir,
     closing,
@@ -143,21 +141,14 @@ def _messages(n: int, mixed: bool) -> list[PromptMessageExtended]:
     return messages
 
 
-def _manager(workspace: Path, version: int) -> SessionManager:
+def _manager(workspace: Path) -> SessionManager:
     from fast_agent.session.session_manager import SessionManager
 
-    manager = SessionManager(
+    return SessionManager(
         cwd=workspace,
         home_override=workspace / ".fast-agent",
         respect_env_override=False,
-        session_format=8 if version == 8 else None,
     )
-    assert manager.format_version == version
-    return manager
-
-
-def _order(i: int) -> tuple[int, int]:
-    return (8, 9) if i % 2 == 0 else (9, 8)
 
 
 def _ms(start: int) -> float:
@@ -173,67 +164,61 @@ def _report(case: str, **metrics: object) -> None:
         print(json.dumps({"case": case, **metrics}), flush=True)
 
 
-async def _create(root: Path, pairs: int) -> None:
-    samples: dict[int, list[float]] = {8: [], 9: []}
-    for i in range(-2, pairs):
+async def _create(root: Path, count: int) -> None:
+    samples: list[float] = []
+    for i in range(-2, count):
         workspace = root / f"create{i}"
         workspace.mkdir()
-        for version in _order(i):
-            with closing(_manager(workspace, version)) as manager:
-                start = perf_counter_ns()
-                session = manager.create_session()
-                elapsed = _ms(start)
-                if i >= 0:
-                    samples[version].append(elapsed)
-                await session.close_cleanly()
-    _report("create", pairs=pairs, v8=_stats(samples[8]), v9=_stats(samples[9]))
+        with closing(_manager(workspace)) as manager:
+            start = perf_counter_ns()
+            session = manager.create_session()
+            elapsed = _ms(start)
+            if i >= 0:
+                samples.append(elapsed)
+            await session.close_cleanly()
+    _report("create", samples=count, v9=_stats(samples))
 
 
-async def _reads(workspace: Path, trials: dict[int, _Trial], mode: str, pairs: int) -> None:
+async def _reads(workspace: Path, trial: _Trial, mode: str, count: int) -> None:
     from fast_agent.session.hydrator import SessionHydrator
     from fast_agent.session.session_manager import Session
 
-    samples: dict[int, list[tuple[float, float]]] = {8: [], 9: []}
-    for i in range(-1, pairs):
-        for version in _order(i):
-            trial = trials[version]
-            source = trial.agent
-            agent = _Agent(source.ptc_store is not None)
-            hydrator = SessionHydrator()
-            with closing(_manager(workspace, version)) as manager:
-                load = manager.load_session if mode == "lease" else manager.read_session
-                gc.collect()
-                start = perf_counter_ns()
-                stored = load(trial.session.session_id)
-                opened = _ms(start)
-                assert stored is not None
-                result = await hydrator.hydrate_session(
-                    session=stored,
-                    agents={agent.name: cast("AgentProtocol", agent)},
-                    fallback_agent_name=agent.name,
-                )
-                total = _ms(start)
-                if i >= 0:
-                    samples[version].append((opened, total))
-                assert not result.warnings and not result.missing_history_files, result
-                assert agent.message_history == source.message_history
-                if source.ptc_store is not None:
-                    assert agent.ptc_store is not None
-                    assert agent.ptc_store.to_state() == source.ptc_store.to_state()
-                if isinstance(stored, Session):
-                    if trial.session.journal is not None:
-                        assert stored.journal is not None
-                        assert stored.journal.view.sequence == trial.session.journal.view.sequence
-                    await stored.close_cleanly()
+    samples: list[tuple[float, float]] = []
+    for i in range(-1, count):
+        source = trial.agent
+        agent = _Agent(source.ptc_store is not None)
+        hydrator = SessionHydrator()
+        with closing(_manager(workspace)) as manager:
+            load = manager.load_session if mode == "lease" else manager.read_session
+            gc.collect()
+            start = perf_counter_ns()
+            stored = load(trial.session.session_id)
+            opened = _ms(start)
+            assert stored is not None
+            result = await hydrator.hydrate_session(
+                session=stored,
+                agents={agent.name: cast("AgentProtocol", agent)},
+                fallback_agent_name=agent.name,
+            )
+            total = _ms(start)
+            if i >= 0:
+                samples.append((opened, total))
+            assert not result.warnings and not result.missing_history_files, result
+            assert agent.message_history == source.message_history
+            if source.ptc_store is not None:
+                assert agent.ptc_store is not None
+                assert agent.ptc_store.to_state() == source.ptc_store.to_state()
+            if isinstance(stored, Session):
+                assert stored.journal.view.sequence == trial.session.journal.view.sequence
+                await stored.close_cleanly()
 
-    for version, values in samples.items():
-        _report(
-            f"{workspace.name}-{mode}-v{version}",
-            pairs=pairs,
-            open=_stats([opened for opened, _ in values]),
-            total=_stats([total for _, total in values]),
-            hydrate=_stats([total - opened for opened, total in values]),
-        )
+    _report(
+        f"{workspace.name}-{mode}-v9",
+        samples=count,
+        open=_stats([opened for opened, _ in samples]),
+        total=_stats([total for _, total in samples]),
+        hydrate=_stats([total - opened for opened, total in samples]),
+    )
 
 
 async def _finish(trial: _Trial, label: str) -> None:
@@ -242,17 +227,10 @@ async def _finish(trial: _Trial, label: str) -> None:
     session = trial.session
     times = trial.saves
     quarter = max(1, len(times) // 4)
-    journal = {}
-    if session.journal is not None:
-        snapshot = session.journal.snapshot
-        assert snapshot.view.sequence == 1 + len(times)
-        journal = dict(
-            sequence=snapshot.view.sequence,
-            reachable_bytes=snapshot.retained,
-            objects=len(snapshot.reachable),
-        )
+    snapshot = session.journal.snapshot
+    assert snapshot.view.sequence == 1 + len(times)
     _report(
-        f"{label}-save-v{session.format_version}",
+        f"{label}-save-v9",
         messages=len(trial.agent.message_history),
         saves=len(times),
         save=_stats(times),
@@ -260,28 +238,25 @@ async def _finish(trial: _Trial, label: str) -> None:
         first_quarter=_stats(times[:quarter]),
         last_quarter=_stats(times[-quarter:]),
         sum_ms=round(sum(times), 1),
-        **journal,
+        sequence=snapshot.view.sequence,
+        reachable_bytes=snapshot.retained,
+        objects=len(snapshot.reachable),
     )
     start = perf_counter_ns()
     await session.close_cleanly()
     elapsed = _ms(start)
     files = [p.stat() for p in session.directory.rglob("*") if p.is_file()]
-    cache = {}
-    if session.journal is not None:
-        path = session.directory / checkpoint.NAME
-        cache = dict(
-            cached_sequence=local.recover(session.directory).cached_sequence,
-            checkpoint_bytes=path.stat().st_size if path.exists() else 0,
-        )
+    path = session.directory / checkpoint.NAME
     _report(
-        f"{label}-footprint-v{session.format_version}",
+        f"{label}-footprint-v9",
         close=round(elapsed, 2),
         files=len(files),
         logical=sum(f.st_size for f in files),
         allocated=sum(f.st_blocks * 512 for f in files)
         if hasattr(os.stat_result, "st_blocks")
         else None,
-        **cache,
+        cached_sequence=local.recover(session.directory).cached_sequence,
+        checkpoint_bytes=path.stat().st_size if path.exists() else 0,
     )
 
 
@@ -289,37 +264,29 @@ async def _run(
     workspace: Path, turns: int, mixed: bool, stride: int, reads: int, live: int = 0
 ) -> None:
     workspace.mkdir()
-    trials: dict[int, _Trial] = {}
-    with ExitStack() as stack:
-        for version in _order(turns + stride):
-            manager = stack.enter_context(closing(_manager(workspace, version)))
-            trial = _Trial(manager.create_session(), _Agent(mixed))
-            if trial.agent.ptc_store is not None:
-                await trial.agent.ptc_store.functions()["store"]("stable", "v" * 65536)
-            trials[version] = trial
+    with closing(_manager(workspace)) as manager:
+        trial = _Trial(manager.create_session(), _Agent(mixed))
+        store = trial.agent.ptc_store
+        if store is not None:
+            await store.functions()["store"]("stable", "v" * 65536)
         for n in range(1, turns + 1):
-            messages = _messages(n, mixed)
-            for version in _order(n // stride):
-                trial = trials[version]
-                trial.agent.message_history.extend(messages)
-                store = trial.agent.ptc_store
-                if store is not None and n % 5 == 0:
-                    await store.functions()["store"]("rolling", f"Output {n}: ".ljust(4096, "w"))
-                if n % stride == 0 or n == turns:
-                    cpu = process_time_ns()
-                    start = perf_counter_ns()
-                    saved = await trial.session.save_history(
-                        cast("AgentProtocol", trial.agent), checkpoint=True
-                    )
-                    trial.saves.append(_ms(start))
-                    trial.cpu.append((process_time_ns() - cpu) / 1e6)
-                    assert saved
+            trial.agent.message_history.extend(_messages(n, mixed))
+            if store is not None and n % 5 == 0:
+                await store.functions()["store"]("rolling", f"Output {n}: ".ljust(4096, "w"))
+            if n % stride == 0 or n == turns:
+                cpu = process_time_ns()
+                start = perf_counter_ns()
+                saved = await trial.session.save_history(
+                    cast("AgentProtocol", trial.agent), checkpoint=True
+                )
+                trial.saves.append(_ms(start))
+                trial.cpu.append((process_time_ns() - cpu) / 1e6)
+                assert saved
         if live:
-            await _reads(workspace, trials, "live", live)
-        for trial in trials.values():
-            await _finish(trial, workspace.name)
-    await _reads(workspace, trials, "read", reads)
-    await _reads(workspace, trials, "lease", reads)
+            await _reads(workspace, trial, "live", live)
+        await _finish(trial, workspace.name)
+    await _reads(workspace, trial, "read", reads)
+    await _reads(workspace, trial, "lease", reads)
 
 
 @asynccontextmanager
@@ -356,16 +323,6 @@ async def _managed_agent(
         await agent.shutdown()
 
 
-@dataclass
-class _ManagedTrial:
-    session: Session
-    agent: McpAgent
-    llm: PassthroughLLM
-    sends: list[float] = field(default_factory=list)
-    cpu: list[float] = field(default_factory=list)
-    resumes: list[float] = field(default_factory=list)
-
-
 def _chat_messages(messages: list[PromptMessageExtended]) -> list[tuple[str, str]]:
     return [(m.role, m.first_text()) for m in messages]
 
@@ -373,8 +330,6 @@ def _chat_messages(messages: list[PromptMessageExtended]) -> list[tuple[str, str
 def _managed_cold(session: Session, agent: McpAgent, turns: int) -> dict[str, int]:
     from fast_agent.session.journal import catalog, local
 
-    if session.journal is None:
-        return {}
     snapshot = local.recover(session.directory, use_checkpoint=False)
     pinned = catalog.Pinned(snapshot, agent.name)
     assert not pinned.history.head().in_progress
@@ -396,77 +351,67 @@ async def _run_managed(workspace: Path, turns: int, reads: int) -> None:
     workspace.mkdir()
     prompts = [f"User message {i}: ".ljust(1024, "u") for i in range(1, turns + 1)]
     expected = [(role, text) for text in prompts for role in ("user", "assistant")]
-    trials: dict[int, _ManagedTrial] = {}
-    async with AsyncExitStack() as stack:
-        for version in _order(turns):
-            manager = stack.enter_context(closing(_manager(workspace, version)))
-            agent, llm = await stack.enter_async_context(_managed_agent(manager))
-            trials[version] = _ManagedTrial(manager.create_session(), agent, llm)
-        for n, text in enumerate(prompts):
-            for version in _order(n):
-                trial = trials[version]
-                cpu = process_time_ns()
-                start = perf_counter_ns()
-                reply = await trial.agent.send(text)
-                trial.sends.append(_ms(start))
-                trial.cpu.append((process_time_ns() - cpu) / 1e6)
+    sends: list[float] = []
+    cpu: list[float] = []
+    with closing(_manager(workspace)) as manager:
+        async with _managed_agent(manager) as (agent, llm):
+            source = manager.create_session()
+            for text in prompts:
+                started_cpu = process_time_ns()
+                started = perf_counter_ns()
+                reply = await agent.send(text)
+                sends.append(_ms(started))
+                cpu.append((process_time_ns() - started_cpu) / 1e6)
                 assert reply == text
-        for version, trial in trials.items():
-            assert trial.llm.chat_turn() - 1 == turns
-            assert _chat_messages(trial.agent.message_history) == expected
-            await trial.session.close_cleanly()
-            journal = {
-                "attempts": trial.llm.chat_turn() - 1,
-                "commits": None,
-                **_managed_cold(trial.session, trial.agent, turns),
-            }
-            files = [p.stat() for p in trial.session.directory.rglob("*") if p.is_file()]
+            assert llm.chat_turn() - 1 == turns
+            assert _chat_messages(agent.message_history) == expected
+            await source.close_cleanly()
+            journal = _managed_cold(source, agent, turns)
+            files = [p.stat() for p in source.directory.rglob("*") if p.is_file()]
             quarter = max(1, turns // 4)
             _report(
-                f"{workspace.name}-send-v{version}",
+                f"{workspace.name}-send-v9",
                 turns=turns,
                 messages=len(expected),
-                send=_stats(trial.sends),
-                cpu=_stats(trial.cpu),
-                first_quarter=_stats(trial.sends[:quarter]),
-                last_quarter=_stats(trial.sends[-quarter:]),
-                sum_ms=round(sum(trial.sends), 1),
+                send=_stats(sends),
+                cpu=_stats(cpu),
+                first_quarter=_stats(sends[:quarter]),
+                last_quarter=_stats(sends[-quarter:]),
+                sum_ms=round(sum(sends), 1),
                 files=len(files),
                 logical=sum(f.st_size for f in files),
                 **journal,
             )
 
+    resumes: list[float] = []
     for i in range(-1, reads):
-        for version in _order(i):
-            trial = trials[version]
-            with closing(_manager(workspace, version)) as manager:
-                async with _managed_agent(manager) as (agent, llm):
-                    gc.collect()
-                    start = perf_counter_ns()
-                    session = manager.load_session(trial.session.session_id)
-                    assert session is not None
-                    result = await SessionHydrator().hydrate_session(
-                        session=session, agents={agent.name: agent}, fallback_agent_name=agent.name
-                    )
-                    elapsed = _ms(start)
-                    if i >= 0:
-                        trial.resumes.append(elapsed)
-                    assert not result.warnings and not result.missing_history_files, result
-                    assert _chat_messages(agent.message_history) == expected
-                    assert llm.chat_turn() == 1
-                    if i == reads - 1:
-                        text = "Continuation after clean close"
-                        assert await agent.send(text) == text
-                        assert _chat_messages(agent.message_history) == [
-                            *expected,
-                            ("user", text),
-                            ("assistant", text),
-                        ]
-                    await session.close_cleanly()
-                    if i == reads - 1:
-                        _managed_cold(session, agent, turns + 1)
-    for version, trial in trials.items():
-        _report(f"{workspace.name}-resume-v{version}", pairs=reads, total=_stats(trial.resumes))
+        with closing(_manager(workspace)) as manager:
+            async with _managed_agent(manager) as (agent, llm):
+                gc.collect()
+                start = perf_counter_ns()
+                session = manager.load_session(source.session_id)
+                assert session is not None
+                result = await SessionHydrator().hydrate_session(
+                    session=session, agents={agent.name: agent}, fallback_agent_name=agent.name
+                )
+                elapsed = _ms(start)
+                if i >= 0:
+                    resumes.append(elapsed)
+                assert not result.warnings and not result.missing_history_files, result
+                assert _chat_messages(agent.message_history) == expected
+                assert llm.chat_turn() == 1
+                if i == reads - 1:
+                    text = "Continuation after clean close"
+                    assert await agent.send(text) == text
+                    assert _chat_messages(agent.message_history) == [
+                        *expected,
+                        ("user", text),
+                        ("assistant", text),
+                    ]
+                await session.close_cleanly()
+                if i == reads - 1:
+                    _managed_cold(session, agent, turns + 1)
+    _report(f"{workspace.name}-resume-v9", samples=reads, total=_stats(resumes))
 
 
 def _io_counters() -> dict[str, int]:
@@ -523,7 +468,7 @@ async def _run_io(root: Path, turns: int, *, tools: bool, memory: bool = False) 
         if tools:
             replies.extend([f'await store("n",{i})\nlen(await load("stable"))', 'print("x"*4096)'])
         replies.append(None)
-    with closing(_manager(workspace, 9)) as manager:
+    with closing(_manager(workspace)) as manager:
         async with scripted_agent(*replies, enabled=tools) as (agent, llm):
             context = agent.context
             assert context is not None and context.config is not None
@@ -534,7 +479,6 @@ async def _run_io(root: Path, turns: int, *, tools: bool, memory: bool = False) 
             _apply_session_history_hook(agent)
             session = manager.create_session()
             journal = session.journal
-            assert journal is not None
             if memory:
                 assert agent.ptc_store is not None
                 store_key = agent.ptc_store.functions()["store"]
@@ -609,16 +553,20 @@ def main() -> None:
         "--managed", action="store_true", help="benchmark only real offline agent chat"
     )
     parser.add_argument("--turns", type=int, default=200, help="turns per history (200)")
-    parser.add_argument("--reads", type=int, default=24, help="pairs per post-close read mode (24)")
-    parser.add_argument("--creates", type=int, default=32, help="creation pairs (32)")
-    parser.add_argument("--live", type=int, default=20, help="mixed live read pairs (20; 0 skips)")
+    parser.add_argument(
+        "--reads", type=int, default=24, help="samples per post-close read mode (24)"
+    )
+    parser.add_argument("--creates", type=int, default=32, help="creation samples (32)")
+    parser.add_argument(
+        "--live", type=int, default=20, help="mixed live read samples (20; 0 skips)"
+    )
     args = parser.parse_args()
     if args.live_memory and not Path("/proc/self/smaps_rollup").is_file():
         parser.error("--live-memory needs Linux /proc/self/smaps_rollup")
     if (args.io or args.live_memory) and not Path("/proc/self/io").is_file():
         parser.error("--io needs Linux process I/O accounting")
-    if os.name != "posix" or not __debug__:
-        parser.error("use a POSIX system with Python assertions enabled")
+    if not __debug__:
+        parser.error("Python assertions must be enabled")
     if min(args.turns, args.reads, args.creates) < 1 or args.live < 0:
         parser.error("turns, reads and creates must be positive; live must be nonnegative")
 

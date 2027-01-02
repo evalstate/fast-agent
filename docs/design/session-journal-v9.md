@@ -1228,10 +1228,9 @@ opens for a new reader; it is not retention, GC or a general space saving.
 
 ### J5: release decision and budgets
 
-Use v9 for new and resumed sessions on local POSIX storage. Use v8 elsewhere
-or when explicitly selected. `FAST_AGENT_SESSION_FORMAT=8` selects the old
-store; it does not downgrade a journal. Managers, pinned addresses, ACP
-and explicitly selected formats never fall back to another store. The
+The original J5 rollout (now superseded by W6 below) used v9 on POSIX
+and a v8 writer elsewhere. Managers, pinned addresses and ACP never
+fall back to another store. The
 ordinary CLI alone handles an unpinned `--resume` miss by copying one
 closed local v8 checkpoint, under lease, to the same public name in v9.
 It reports the copy, pins the new instance and never opens a v8 writer.
@@ -1587,3 +1586,83 @@ Two separate storage probes, not agent sends:
   growth fell from 296 to 3.2 MiB. The lookup costs CPU: median commit
   time went from 12.3–12.5 to 13.0–13.8 ms. The retained journal size
   stayed identical. These results depend on repetition, not just length.
+
+### W1: standalone Windows storage preview · 2027-01-02
+
+**Development only, in a disposable, trusted local home.** W1 allowed
+`windows_preview=True` on `Journal.create`, `Journal.open` and `read_session`
+for isolated generated-ID tests. This still works independently of the
+host preview below. Do not point different runtimes at the same live store.
+
+This tests the existing v9 wire format, FIFO, verification and retry
+protocol, not a new format. On fixed local NTFS and ReFS the adapter:
+
+- Checks the owner and a narrow set of private DACLs from Python's
+  `mkdir(0o700)`. Rejects reparse points below the trusted home, checks
+  component spelling and holds directory handles without delete sharing.
+  Uses persistent `LockFileEx` byte-range locks, not PID-based takeover.
+- Syncs staged files, hard-links immutable dependencies without overwrite
+  and requires `FlushFileBuffers` on their directories before switching
+  `session.json`. Readers share delete. The writer uses `FileRenameInfoEx`
+  with replace and POSIX semantics, never delete-then-rename. An incompatible
+  external reader can block the switch even after bounded sharing retries.
+- Acknowledges only after a successful final directory flush. On uncertain
+  publication retry the **original** batch: verify and republish an already
+  visible tip, or retry from the unchanged old prefix.
+
+The native tests kill the writer after object linking, after segment
+linking and after manifest replacement, before each respective directory
+flush. These are **process termination** tests, not power-loss tests.
+A successful Windows directory flush does not establish equivalent
+persistence to POSIX directory fsync. Nor are component checks on paths
+a defense against a malicious same-user process mutating the namespace
+in place.
+
+Run with native Windows Python in a scratch environment, setting `TEMP`
+and `TMP` to the test volume. Tested with CPython 3.15.2 as a standard user:
+
+```powershell
+uv run --no-sync python -m pytest -q tests/unit/fast_agent/session/journal/test_windows_storage.py
+```
+
+### W2–W5: opt-in native Windows host · 2027-01-02
+
+This historical stage used two preview switches, retired in W6. No wire
+change or fallback on a storage failure.
+
+- The manager, dedicated host, children and maintenance use one lock
+  namespace. Case aliases contend even before a session exists; only the
+  exact stored spelling is accepted. Byte-range locks persist as files,
+  not as ownership. A reader pins the retention lock through its last
+  immutable read. Exclusive deletion keeps this lock outside the target.
+  V8 keeps its existing lock protocol, but preserves the Windows namespace
+  marker so passive probes can see active v8 owners.
+- Replays still validate the authoritative graph. Journal checkpoint keys
+  are private, separate from PTC, under `XDG_STATE_HOME` or `LOCALAPPDATA`.
+  Unsafe or missing caches do not prevent full replay. Migration pins v8
+  inputs and checks the v8 lock byte. Preview creates nothing; apply may
+  provision coordination files in `.locks`, not rewrite v8 checkpoints.
+- Terminal hints do not grant a lease. The exclusive ACP endpoint reserves
+  a separate output descriptor for the protocol. Local PTC remains POSIX
+  only. Windows journal chat does not implicitly request it.
+- Process interruption, ACL rejection, alias and junction rejection,
+  migration, maintenance, key handling, terminal recovery, real ACP pipes,
+  offline chat and resume tested on NTFS and ReFS. With shared-delete
+  readers the old manifest can lose the inherited-ACE flag when retired;
+  the reader still verifies the same three principals and grants. Directories
+  must propagate private permissions to children.
+
+### W6: one session runtime · 2027-01-02
+
+Use the same journal on POSIX and [native Windows](../docs/guides/sessions.md#native-windows).
+The Windows support boundary is **process interruption**, not a certified
+power-loss guarantee. Check ownership and filesystem capabilities before
+writing. A failure is an error, not a reason to select another writer.
+
+Old formats are copy-only inputs. Ordinary unpinned CLI resume can upgrade
+one eligible checkpoint on a miss; it reports the copy and pins the instance.
+Migration builds a complete private journal before publishing the public ID.
+An interrupted pending publication is rechecked against the original before
+retry. An already published receipt prevents resurrection after deletion.
+Managers, ACP and terminal pointers only open journals. No format flag or
+environment variable can re-enable the legacy writer.
