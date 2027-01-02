@@ -219,6 +219,68 @@ async def test_manual_stream_accumulates_interleaved_reasoning_content_and_tools
     assert completion.choices[0].message.tool_calls[0].function.arguments == '{"x":1}'
 
 
+def _tool_call_chunks(finish_reason: str) -> list[StubChunk]:
+    return [
+        StubChunk(
+            [
+                StubChoice(
+                    StubDelta(
+                        tool_calls=[
+                            StubToolCallDelta(
+                                index=0,
+                                id="call-1",
+                                function=StubFunction(name="get_weather", arguments='{"city":'),
+                            )
+                        ]
+                    )
+                )
+            ]
+        ),
+        StubChunk(
+            [
+                StubChoice(
+                    StubDelta(
+                        tool_calls=[
+                            StubToolCallDelta(index=0, function=StubFunction(arguments='"Paris"}'))
+                        ]
+                    )
+                )
+            ]
+        ),
+        StubChunk([StubChoice(StubDelta(), finish_reason=finish_reason)]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_manual_stream_completes_tool_calls_finished_with_stop() -> None:
+    # Gemini's OpenAI-compatible endpoint ends streamed tool calls with finish_reason="stop".
+    llm = OpenAILLM(context=Context(), model="gpt-test")
+    recorder = ToolStreamRecorder()
+    llm.add_tool_stream_listener(recorder)
+
+    completion, _ = await llm._process_stream_manual(
+        _stream_chunks(_tool_call_chunks("stop")),
+        "gpt-test",
+    )
+
+    tool_call = completion.choices[0].message.tool_calls[0]
+    assert tool_call.id == "call-1"
+    assert tool_call.function.name == "get_weather"
+    assert tool_call.function.arguments == '{"city":"Paris"}'
+    assert [event for event, _ in recorder.events if event == "stop"] == ["stop"]
+
+
+@pytest.mark.asyncio
+async def test_manual_stream_still_rejects_tool_calls_cut_off_by_length() -> None:
+    llm = OpenAILLM(context=Context(), model="gpt-test")
+
+    with pytest.raises(RuntimeError, match="never finished"):
+        await llm._process_stream_manual(
+            _stream_chunks(_tool_call_chunks("length")),
+            "gpt-test",
+        )
+
+
 @pytest.mark.asyncio
 async def test_manual_stream_normalizes_reasoning_for_generic_history() -> None:
     llm = OpenAILLM(context=Context(), model="glm-5.2")
