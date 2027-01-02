@@ -1,6 +1,6 @@
 <!-- GENERATED FILE — DO NOT EDIT. Source: ModelParameters.ptc_enabled -->
 
-PTC defaults to **on** in supported local POSIX environments, including for models not in the catalog. These model IDs and their aliases default to **direct tools**:
+PTC is **on by default** on local POSIX and Windows, including for models not in the catalog. These model IDs and their aliases default to **direct tools**:
 
 - `gpt-6-sol`
 - `passthrough`

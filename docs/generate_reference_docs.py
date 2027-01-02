@@ -787,7 +787,7 @@ def generate_ptc_model_defaults_snippet() -> str:
     lines = [
         "<!-- GENERATED FILE — DO NOT EDIT. Source: ModelParameters.ptc_enabled -->\n\n",
         (
-            "PTC defaults to **on** in supported local POSIX environments, including for models "
+            "PTC is **on by default** on local POSIX and Windows, including for models "
             "not in the catalog. These model IDs and their aliases default to **direct tools**:\n\n"
         ),
     ]

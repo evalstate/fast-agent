@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -123,7 +124,11 @@ class SandboxImage:
         if runtime is None and self.store is not None and self.store.keys():
             raise SandboxPolicyError(
                 "PTC disabled in the current runtime; this session contains saved PTC values. "
-                "Resume in a local POSIX environment with PTC enabled."
+                + (
+                    "Resume with --ptc on local Windows."
+                    if os.name == "nt"
+                    else "Resume in a local POSIX environment with PTC enabled."
+                )
             )
         if runtime is not None and self.bindings is not None:
             runtime.check_literal_reservations(self.bindings.functions)

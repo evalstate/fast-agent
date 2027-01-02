@@ -681,7 +681,12 @@ class SessionHydrator:
             agent_snapshot=agent_snapshot,
             warnings=warnings,
         )
-        if restored_ptc and isinstance(agent, PtcSessionAgent) and not agent.ptc_enabled:
+        if (
+            restored_ptc
+            and isinstance(agent, PtcSessionAgent)
+            and not agent.ptc_enabled
+            and not (agent.context and agent.context.ptc_enabled is False)
+        ):
             warnings.append(
                 SessionHydrationWarning(
                     code="ptc-restore-fallback",

@@ -32,6 +32,26 @@ The sandbox restricts Python, but the tools it calls can still have real
 effects. For example, enabling `--shell` gives the agent access to your
 local shell. You don't need shell access for the example below.
 
+## Native Windows (experimental)
+
+Native Windows follows the same [model defaults](../ref/config_file.md#ptc-model-defaults)
+as local POSIX. When PTC is active, the CLI shows a startup warning.
+Use `fast-agent go --no-ptc` to switch to direct tools, including on resume.
+
+PTC does not enable a shell. To let the agent run real commands in a
+trusted project, start `fast-agent go --shell` from PowerShell.
+
+Monty sees `/workspace` as its working directory. This is **not a mount**.
+Python's `open()`, `pathlib` and `os.listdir()` cannot read or change host
+files. Use the available file tools or shell instead. Those tools run with
+their usual permissions and use the real working directory. For example,
+a PowerShell tool can run `Get-ChildItem` and `Get-Content`. The virtual
+path does **not** confine those commands to your project.
+
+`store()` and `load()` work across calls and journal resumes. Keep PTC
+enabled when resuming a session with saved values. Saved `@persist`
+functions aren't supported on Windows.
+
 ## Try it with Hugging Face
 
 On a local macOS or Linux terminal, start fast-agent with tool search enabled:
@@ -366,7 +386,7 @@ helpers.
 
 ## When to use Code Mode
 
-Code Mode is on by default on supported local POSIX systems, with a few
+Code Mode is on by default on supported local POSIX and Windows systems, with a few
 [model exceptions](../ref/config_file.md#ptc-model-defaults). It works well
 for batches of lookups or large results you can filter in code.
 Use `--ptc-search` to defer eligible definitions even for a small catalog,

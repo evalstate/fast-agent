@@ -31,9 +31,9 @@ home path short if Windows long paths are disabled. If a storage check
 fails, fix the location or permissions; fast-agent won't fall back to v8.
 
 Native tests cover process termination, not sudden power loss. Use full
-IDs for journal maintenance. Local PTC execution
-and helper activation remain unavailable on Windows. Sessions with persisted
-helpers may need to be migrated on their original host.
+IDs for journal maintenance. [Experimental Windows PTC](ptc.md#native-windows-experimental)
+supports stored values; use `--ptc --resume FULL_ID` to load them. Saved
+`@persist` helpers still require their original supported host.
 
 ## Resume or import an older session
 

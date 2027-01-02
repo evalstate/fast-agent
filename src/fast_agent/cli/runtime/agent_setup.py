@@ -862,6 +862,18 @@ async def _run_cli_flow(
     if harness_session is None:
         await _resume_session_if_requested(agent_app, request)
 
+    # Warn once, after resume has resolved the actual agent and PTC policy.
+    if os.name == "nt" and not request.quiet:
+        targets = fan_out_agent_names or [request.target_agent_name]
+        if any(getattr(agent_app.resolve_agent(name), "ptc_enabled", False) for name in targets):
+            warning = "PTC is experimental on Windows. Use --no-ptc to disable it."
+            if request.is_repl and not cli_runtime_quiet(request):
+                from fast_agent.ui.startup_notices import queue_startup_warning
+
+                queue_startup_warning(warning)
+            else:
+                typer.echo(f"Warning: {warning}", err=True)
+
     default_name = "parallel" if fan_out_agent_names is not None else request.agent_name or "agent"
     transient_messages_by_agent = None
     one_shot_response = None

@@ -409,7 +409,8 @@ class ProgrammaticToolCallingSettings(BaseModel):
 
     enabled: bool | None = None
     """Expose tools through the Python code tool; null uses the model default.
-    Override with `--ptc` / `--no-ptc` or the `ptc` model query. Local POSIX only."""
+    Override with `--ptc` / `--no-ptc` or the `ptc` model query.
+    Local Windows support is experimental and uses tools for file access."""
 
     search: bool = True
     """With canonical names, defer extra stubs behind `search_tools()` when their combined

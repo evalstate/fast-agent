@@ -216,7 +216,9 @@ class McpPtcCoordinator:
     ) -> PtcSelection:
         """Resolve the PTC policy and whether a user setting, not a model default, chose it."""
         assert self._context is not None and self._context.config is not None
-        if self._restored_ptc is not None and not for_new_session:
+        # The Windows banner promises that --no-ptc works even on resume.
+        cli_override = os.name == "nt" and self._context.ptc_enabled is not None
+        if self._restored_ptc is not None and not for_new_session and not cli_override:
             # Not explicit: an environment that cannot serve it falls back to direct tools.
             return PtcSelection(self._restored_ptc, explicit=False)
         if self._context.ptc_enabled is not None:
@@ -286,7 +288,9 @@ class McpPtcCoordinator:
             # A model default must not break environments PTC cannot serve yet.
             return replace(decision, enabled=False)
         raise AgentConfigError(
-            "PTC currently supports local POSIX execution only",
+            "PTC requires local POSIX or native Windows execution"
+            if os.name == "nt"
+            else "PTC currently supports local POSIX execution only",
             "Use --no-ptc, ptc=off or ptc.enabled: false for ACP-owned, remote, Docker or "
             "custom environments until filesystem adapters are available. "
             "Host-local file access was not enabled.",
@@ -463,7 +467,7 @@ class McpPtcCoordinator:
 
     def sandbox_file_reads(self, *, shell_runtime_enabled: bool) -> SandboxFileReads | None:
         """Sandbox ``open()`` access when it replaces ``read_text_file``."""
-        if not shell_runtime_enabled or not self.canonical:
+        if os.name != "posix" or not shell_runtime_enabled or not self.canonical:
             return None
         if self._allow_direct_file_io is not None and not self._allow_direct_file_io():
             return None

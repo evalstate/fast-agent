@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -51,9 +50,7 @@ def _settings(workspace: Path, home: Path | None) -> tuple[Settings, Path]:
     # even when this agent forces type checking and canonical names.
     policy = settings.ptc
     settings.ptc = ProgrammaticToolCallingSettings(
-        # The local sandbox has no Windows filesystem adapter. Do not
-        # implicitly request it; an explicit request still fails closed.
-        enabled=policy.enabled if policy.enabled is not None else os.name == "posix",
+        enabled=policy.enabled is not False,
         function_persistence=policy.function_persistence
         if policy.allows_session_helpers
         else "off",

@@ -79,7 +79,11 @@ Enablement precedence (highest first):
 1. CLI `--ptc`, `--ptc-search` or `--ptc-all` to enable, or `--no-ptc` to disable.
 2. Model query `ptc=on|true|off|false`, for example `glm53flash?ptc=off`.
 3. YAML `ptc.enabled: true` or `false`.
-4. On in supported local POSIX environments, with [model exceptions](#ptc-model-defaults).
+4. On in supported local POSIX and Windows environments, with [model exceptions](#ptc-model-defaults).
+
+On [native Windows](../guides/ptc.md#native-windows-experimental), PTC is
+experimental. Use `--no-ptc` to disable it, including on resume. Direct Python file access
+and `@persist` are unavailable.
 
 Omit `ptc.enabled` or set it to `null` to use model defaults. Limits and tool
 exposure settings are independent of enablement:
@@ -274,13 +278,12 @@ ACP local-shell users with persisted allows for old names will be prompted
 once for `shell`; hooks still see the outer code tool. MCP tools merely named
 `bash`/`Shell` no longer receive local-shell dict-result guidance.
 
-!!! warning "Local POSIX only"
-    PTC does not yet support Docker, remote, ACP-owned terminal/filesystem, custom
-    execution environments or non-POSIX hosts (including native Windows, even
-    when using `pwsh`). A model default falls back to direct tools there; an
+!!! warning "Local execution only"
+    PTC does not yet support Docker, remote, ACP-owned terminal/filesystem or
+    custom execution environments. A model default falls back to direct tools there; an
     explicit `--ptc`, `--ptc-search`, `--ptc-all`, `ptc=on` or
-    `ptc.enabled: true` is rejected. When local shell/filesystem access is
-    enabled, sandbox file operations access the host working directory directly;
+    `ptc.enabled: true` is rejected. On POSIX, when local shell/filesystem
+    access is enabled, sandbox file operations access the host working directory directly;
     this is not a filesystem sandbox. ACP sessions with tool permissions enabled
     disable these direct file operations; pure code and permission-checked tool
     calls remain available.
@@ -288,7 +291,8 @@ once for `shell`; hooks still see the outer code tool. MCP tools merely named
 PTC is decided when a session starts and stays fixed for it: when the model is
 attached (including `/model`, which starts a new session) and, for ACP, when the
 client's terminal or filesystem is bound. A resumed session keeps the setting it was
-saved with, falling back to direct tools (with a warning) where it cannot be served.
+saved with unless overridden by `--ptc` or `--no-ptc` on Windows. Where PTC cannot be
+served, it falls back to direct tools with a warning.
 
 See the [PTC example](https://github.com/evalstate/fast-agent/tree/main/examples/ptc)
 for a runnable demonstration.

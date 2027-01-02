@@ -1329,7 +1329,7 @@ class McpAgent(ABC, ToolAgent):
 
     def _ptc_environment_supported(self) -> bool:
         """Do not route another environment's paths into the local PTC pass-through."""
-        return self._shell.supports_local_posix_ptc(external_runtime=self._external_runtime)
+        return self._shell.supports_local_ptc(external_runtime=self._external_runtime)
 
     @property
     def ptc_bindings(self) -> PtcBindings:

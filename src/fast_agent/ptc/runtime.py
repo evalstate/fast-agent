@@ -13,6 +13,7 @@ import ast
 import asyncio
 import fnmatch
 import json
+import os
 import re
 import secrets
 import time
@@ -398,7 +399,9 @@ class ProgrammaticToolRuntime:
 
     def _direct_file_io_allowed(self) -> bool:
         # The session can bind a consent handler after building the runtime or its catalog.
-        return self._allow_direct_file_io is None or self._allow_direct_file_io()
+        return os.name == "posix" and (
+            self._allow_direct_file_io is None or self._allow_direct_file_io()
+        )
 
     @property
     def _file_read(self) -> bool:
@@ -411,6 +414,9 @@ class ProgrammaticToolRuntime:
     @property
     def helper_preview(self) -> bool:
         """Whether the session feature is configured, even if temporarily dormant."""
+        if os.name == "nt":
+            # Windows has no local key for authenticating saved Python helpers.
+            return False
         return self._settings.allows_session_helpers
 
     @property
@@ -897,6 +903,11 @@ class ProgrammaticToolRuntime:
                 return hint + f"Use the `{self._direct_shell_tool}` tool outside the sandbox."
             return hint + "Monty cannot launch processes itself. " + self._io_guidance(catalog)
         if not self._direct_file_io_allowed() and "PermissionError: Local filesystem" in detail:
+            if os.name == "nt":
+                return (
+                    "\nHint: /workspace is virtual. On Windows use enabled file or shell tools "
+                    "with real paths instead of Python file APIs. "
+                ) + self._io_guidance(catalog)
             return (
                 "\nHint: Direct filesystem access is disabled while tool approval is required. "
                 "Use the permission-checked file tools instead."
@@ -1033,7 +1044,8 @@ class ProgrammaticToolRuntime:
         ``catalog`` is the catalogue the run uses, by default the latest; a caller that routes
         nested calls by a catalogue's ``routes`` passes the one it captured. ``cwd`` is the
         tools' working directory, against which sandbox code resolves relative file paths; it
-        must be an absolute POSIX path. ``on_search`` observes ``search_tools`` calls, which
+        must be an absolute POSIX path. Windows uses a virtual cwd instead; only routed
+        tools see the host workspace. ``on_search`` observes ``search_tools`` calls, which
         the runtime answers itself rather than dispatching. Nested offsets use the caller's
         ``time.perf_counter()`` start, or the script start when not supplied.
         """
@@ -1051,7 +1063,7 @@ class ProgrammaticToolRuntime:
             catalog=catalog,
             parent_call_id=parent_call_id,
             parent_call_started_at=parent_call_started_at,
-            cwd=cwd,
+            cwd="/workspace" if os.name == "nt" else cwd,
             on_search=observe,
             model_name=model_name,
         )

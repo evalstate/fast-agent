@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import random
 import re
 from pathlib import Path
@@ -741,7 +742,7 @@ async def test_io_guidance_follows_file_access(tmp_path: Path, read: bool, write
         ]:
             result = await runtime.execute({"code": code}, RecordingDispatcher(), cwd=str(tmp_path))
             assert advertised == (not result.is_error), (code, _text(result))
-        assert ("read(n)" in prose) is read
+        assert ("read(n)" in prose) is (read and os.name == "posix")
     finally:
         await runtime.close()
 
@@ -771,6 +772,9 @@ def test_instructions_state_that_sandbox_reads_load_whole_files() -> None:
     )
 
     code_tool, *_ = runtime.model_tools([TOOLS[0], shell], file_read=True, file_write=True)
+    if os.name == "nt":
+        assert "no direct access to files" in (code_tool.description or "")
+        return
     line = next(
         line
         for line in (code_tool.description or "").splitlines()
@@ -1829,10 +1833,15 @@ async def test_ptc_budgets_printed_text_without_losing_staged_pngs(
     assert retained_bytes < second.stat().st_size
     assert f"of {retained_bytes} bytes" in tail
 
+    read = (
+        f"(await read_text_file(path={locator[1]!r}))"
+        if os.name == "nt"
+        else f"open({locator[1]!r}).read()"
+    )
     runner._stage_tool_response(
         await run_code(
             "recover",
-            f"lines = open({locator[1]!r}).read().splitlines()\n"
+            f"lines = {read}.splitlines()\n"
             "print([line for line in lines if line.startswith('OUTPUT_MIDDLE_')])",
         )
     )
@@ -1895,8 +1904,13 @@ async def test_shell_from_code_returns_streams_and_exit_code_instead_of_raising(
         # PTC is not optional: shell and process are reachable only through code.
         assert model_tools == {PTC_TOOL_NAME}
         assert {"shell", "process"} <= {f.tool_name for f in runtime.functions.values()}
+        command = (
+            "[Console]::Write('1.5'); [Console]::Error.Write(\"oops`n\"); exit 4"
+            if os.name == "nt"
+            else "printf '1.5'; echo oops >&2; exit 4"
+        )
         code = (
-            f"r = await {shell}(command=\"printf '1.5'; echo oops >&2; exit 4\")\n"
+            f"r = await {shell}(command={command!r})\n"
             "try:\n"
             f"    await {shell}(command='exit 1', check=True)\n"
             "    checked = 'not raised'\n"
@@ -1938,7 +1952,11 @@ async def test_ptc_shell_fanout_folds_fast_successes_but_keeps_inverse_exit(
         runtime = agent._ptc.runtime()
         assert runtime is not None and runtime.catalog.shell_function is not None
         shell = runtime.catalog.shell_function.python_name
-        commands = ["printf a"] * 24 + ["printf b; exit 2"]
+        commands = (
+            ["[Console]::Write('a')"] * 24 + ["[Console]::Write('b'); exit 2"]
+            if os.name == "nt"
+            else ["printf a"] * 24 + ["printf b; exit 2"]
+        )
         calls = ", ".join(f"{shell}(command={command!r})" for command in commands)
         code = (
             f"import asyncio\nresults = await asyncio.gather({calls})\n"
@@ -1965,7 +1983,9 @@ async def test_ptc_shell_fanout_folds_fast_successes_but_keeps_inverse_exit(
     ("call", "expected"),
     [
         (
-            "await SHELL(command='echo bad >&2; exit 3', check=True)",
+            "await SHELL(command=\"[Console]::Error.Write('bad'); exit 3\", check=True)"
+            if os.name == "nt"
+            else "await SHELL(command='echo bad >&2; exit 3', check=True)",
             "SHELL: command failed with exit code 3\nstderr (tail):\nbad",
         ),
         ("await SHELL(command='sleep 5', timeout=1, check=True)", "SHELL: command timed out"),
@@ -2645,7 +2665,7 @@ async def test_sandbox_error_hints_match_available_tools(
             guidance = await hint_for(code)
             assert ("await shell(command=...)" in guidance) == with_shell
             assert "open()" not in guidance
-        assert "pathlib.Path" in await hint_for("import shutil")
+        assert ("pathlib.Path" in await hint_for("import shutil")) is (os.name == "posix")
         assert not dispatcher.calls
 
         for code, hint in [
@@ -2686,7 +2706,7 @@ async def test_hint_respects_write_only_access_and_direct_shell(type_check: bool
     try:
         rt.model_tools([], file_write=True)
         result = await rt.execute({"code": "import glob"}, RecordingDispatcher())
-        assert result.is_error and "write-only" in _text(result)
+        assert result.is_error and ("write-only" in _text(result)) is (os.name == "posix")
         assert "Path.glob" not in _text(result)
 
         rt.model_tools([shell])

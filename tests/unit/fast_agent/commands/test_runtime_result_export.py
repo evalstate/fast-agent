@@ -932,6 +932,33 @@ def test_find_last_assistant_text(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("live", [True, False])
+async def test_windows_ptc_banner_follows_selected_agent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], enabled: bool, live: bool
+) -> None:
+    from fast_agent.cli.runtime import agent_setup
+
+    app = _DummyAgentApp(["default", "selected"])
+    monkeypatch.setattr(app.resolve_agent(), "ptc_enabled", not enabled, raising=False)
+    monkeypatch.setattr(app.resolve_agent("selected"), "ptc_enabled", enabled, raising=False)
+    monkeypatch.setattr(agent_setup, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(agent_setup, "cli_runtime_quiet", lambda request: not live)
+    warnings: list[str] = []
+    monkeypatch.setattr("fast_agent.ui.startup_notices.queue_startup_warning", warnings.append)
+    request = _make_request(result_file=None, target_agent_name="selected", message=None)
+    with pytest.raises(PromptExitError):
+        await _run_cli_flow(app, request)
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert len(warnings) == int(enabled and live)
+    assert bool(captured.err) == (enabled and not live)
+    if enabled:
+        text = warnings[0] if live else captured.err
+        assert "experimental on Windows" in text and text.count("--no-ptc") == 1
+
+
+@pytest.mark.asyncio
 async def test_run_cli_flow_exports_transient_turn_when_history_disabled(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
