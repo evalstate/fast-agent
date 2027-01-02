@@ -201,9 +201,10 @@ def _sampling_response(
     stop_reason = llm_response.stop_reason
     if stop_reason not in _SAMPLING_STOP_REASONS:
         stop_reason = LlmStopReason.END_TURN
+    text = "".join(block.text for block in llm_response.content if isinstance(block, TextContent))
     return CreateMessageResult(
         role=llm_response.role,
-        content=TextContent(type="text", text=llm_response.first_text()),
+        content=TextContent(type="text", text=text),
         model=model,
         stop_reason=stop_reason.value,
     )
