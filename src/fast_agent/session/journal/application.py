@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 
-    from .records import Record
+    from .records import Record, Ref
     from .storage import Journal
 
 
@@ -129,6 +129,40 @@ def inspect_profile(path: Path, *, workspace: Path | None = None) -> StoredSessi
             value = profile(current)
             manifest = current.manifest
         return StoredSession(path, value, instance=manifest.instance)
+
+
+def has_assistant_preview(path: Path, names: list[str]) -> bool:
+    """Discovery only. A subsequent owned open must still verify the entire graph."""
+    from fast_agent.session.preview import find_last_assistant_preview_text
+
+    from . import checkpoint
+    from .messages import decode_messages
+
+    with retention.reading(path), local.directory(path) as folder:
+        manifest = local.read_manifest(folder, path.name)
+        windows = checkpoint.read_active(folder, manifest)
+        if windows is None or any(name not in windows for name in names):
+            snapshot = local.recover(path)
+            return any(
+                find_last_assistant_preview_text(Pinned(snapshot, name).messages())
+                for name in names
+            )
+
+        # Only the index can miss. A bad authoritative object must still fail.
+        with (
+            local._verify("cannot verify preview"),
+            local.directory("objects", parent=folder) as objects,
+        ):
+
+            def read(ref: Ref) -> bytes:
+                return local.read_object(objects, ref)
+
+            for name in names:
+                window = windows[name]
+                messages = decode_messages(window.messages, read, expected_pending=window.pending)
+                if find_last_assistant_preview_text(messages):
+                    return True
+        return False
 
 
 def read_messages(path: Path, name: str) -> list[PromptMessageExtended]:

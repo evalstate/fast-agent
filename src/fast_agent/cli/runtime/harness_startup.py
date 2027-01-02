@@ -137,16 +137,9 @@ def _session_has_assistant_preview(session: "Session | StoredSession") -> bool:
         if not journal_agents:
             return False
 
-        from fast_agent.session.journal import retention
-        from fast_agent.session.journal.application import read_snapshot
-        from fast_agent.session.journal.catalog import Pinned
+        from fast_agent.session.journal.application import has_assistant_preview
 
-        with retention.reading(session.directory):
-            snapshot = read_snapshot(session.directory)
-            return any(
-                find_last_assistant_preview_text(Pinned(snapshot, name).messages())
-                for name in journal_agents
-            )
+        return has_assistant_preview(session.directory, journal_agents)
 
     history_files = list(session.snapshot.history_files)
     if not history_files:

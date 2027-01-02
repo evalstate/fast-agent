@@ -11,7 +11,7 @@ import pytest
 
 from fast_agent.cli.runtime import harness_startup as hs
 from fast_agent.mcp.prompt import Prompt
-from fast_agent.session.journal import application, local
+from fast_agent.session.journal import application, checkpoint, local
 from fast_agent.session.journal.projection import Conflict
 from fast_agent.session.session_manager import SessionManager
 from fast_agent.session.snapshot import SessionChildLinkSnapshot
@@ -115,7 +115,7 @@ async def test_exact_v9_id_avoids_scan_and_preserves_aliases_and_protections(
 
 
 @pytest.mark.asyncio
-async def test_multi_agent_v9_preview_uses_single_snapshot(
+async def test_multi_agent_v9_preview_uses_only_selected_chunks(
     env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ws, home = env
@@ -129,11 +129,74 @@ async def test_multi_agent_v9_preview_uses_single_snapshot(
 
         recover = Mock(wraps=local.recover)
         monkeypatch.setattr(local, "recover", recover)
-        for sid, expected, calls in ((multi, True, 1), (none_id, False, 1), (empty_id, False, 0)):
+        for sid, expected in ((multi, True), (none_id, False), (empty_id, False)):
             stored = mgr.read_session(sid)
             assert stored is not None
             recover.reset_mock()
             assert hs._session_has_assistant_preview(stored) is expected
-            assert recover.call_count == calls
+            recover.assert_not_called()
         selected = hs.latest_resumable_session(mgr)
         assert selected is not None and selected.session_id == multi
+        recover.assert_not_called()
+        session = mgr.load_session(multi)
+        assert session is not None
+        recover.assert_called_once()
+        await session.close_cleanly()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("miss", ["missing", "wrong-key", "stale", "damaged", "oversized"])
+async def test_preview_index_misses_recover_once(
+    env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, miss: str
+) -> None:
+    ws, home = env
+    with closing(_mgr(ws, home)) as mgr:
+        sid = await _save(mgr, None, {"a": [Prompt.user("a")], "b": [Prompt.user("b")]})
+        index = mgr.base_dir / sid / checkpoint.ACTIVE
+        data = index.read_bytes()
+        expected = False
+        if miss == "missing":
+            index.unlink()
+        elif miss == "wrong-key":
+            monkeypatch.setenv("XDG_STATE_HOME", str(ws / "other-state"))
+        elif miss == "damaged":
+            index.write_bytes(bytes(32) + data[32:])
+        elif miss == "oversized":
+            monkeypatch.setattr(checkpoint, "MAX_ACTIVE_BYTES", 1)
+        else:
+            session = mgr.load_session(sid)
+            assert session is not None
+            async with scripted_agent(name="b", enabled=False) as (agent, _):
+                agent.load_message_history(
+                    [
+                        Prompt.user("b"),
+                        Prompt.assistant("reply", stop_reason=LlmStopReason.END_TURN),
+                    ]
+                )
+                assert await session.save_history(agent, checkpoint=True)
+            await session.close_cleanly()
+            index.write_bytes(data)
+            expected = True
+
+        stored = mgr.read_session(sid)
+        assert stored is not None
+        recover = Mock(wraps=local.recover)
+        monkeypatch.setattr(local, "recover", recover)
+        assert hs._session_has_assistant_preview(stored) is expected
+        recover.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_active_index_cannot_excuse_corrupt_history(env: tuple[Path, Path]) -> None:
+    ws, home = env
+    with closing(_mgr(ws, home)) as mgr:
+        sid = await _save(mgr, None, {"a": [Prompt.user("a")]})
+        stored = mgr.read_session(sid)
+        assert stored is not None
+        saved = application.read_snapshot(stored.directory)
+        chunk = saved.view.root("a").messages[0]
+        (stored.directory / "objects" / chunk.digest).write_bytes(b"bad")
+        with pytest.raises(local.CorruptJournal):
+            hs._session_has_assistant_preview(stored)
+        with pytest.raises(local.CorruptJournal):
+            mgr.load_session(sid)

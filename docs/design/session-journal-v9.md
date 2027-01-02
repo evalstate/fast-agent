@@ -1490,3 +1490,66 @@ all filesystem metadata. Real subprocesses and remote filesystems need
 separate measurement. Latency varied: tool-turn p95 did not consistently
 improve, and the 200-turn unmetered passthrough control showed no clear
 end-to-end speedup (median send 39.7–44.2 ms before, 39.4–46.1 ms after).
+
+### J6.3: large-session recovery · 2027-01-02
+
+**Discovery is not recovery.** On eligible release, a host journal with
+agents now writes a disposable `active.index` beside the checkpoint. It
+contains the selected message references and pending call IDs per agent,
+not message bodies or a second history. Bound construction to 8,192 slots
+(agents, refs and pending IDs) and the file to 1 MiB. Authenticate under a
+separate MAC domain before parsing, then require the current projector and
+**exact** manifest. `--resume latest` can check assistant previews using
+only selected chunks, including their digests, canonical encodings and
+pending-call checks. A missing, foreign, stale or damaged index falls back
+to one recovery for all agents; damaged selected objects are errors. An
+owned open never consults this index and still verifies *all* retained
+segments and objects. Corruption outside the preview may therefore be
+detected at open rather than selection. No migration or wire change.
+
+**Recovery CPU.** Consecutive revisions often repeat long, identical
+lists of stored values. Reuse frozen values for exact runs within one
+agent and object table. Order, key, reference index and automatic status
+all participate. Each root is still validated. This also applies to the
+shared baseline decoder. No inter-session cache.
+
+**Long-running owners.** After 64 commits since the preceding checkpoint
+or live attempt, one timer looks for two seconds without further commits.
+It prepares an unsigned image from an immutable snapshot, with no disk or
+key access. New submissions interrupt packing between revisions. Only the
+owner's FIFO may sign and publish a still-current image, after checking
+pending work, abort, close, sequence and the manifest. Admission never
+waits for the timer interval. This is best effort, not a latency guarantee:
+serialization can compete for CPU and the final file replacement still
+runs on the worker. Release retains the previous checkpoint threshold
+and covers a remaining short tail if already due. Idle is no longer
+necessarily write-free when a checkpoint is due; there is no periodic
+rewrite of unchanged state.
+
+**Private-copy probe.** CPython 3.15.1 on WSL2, warm filesystem, same
+731-commit journal (156 MiB retained, 4,546 objects, 464 revisions,
+222,773 value entries but only 45 distinct lists), current checkpoint.
+Medians of five reads in separate processes per version. The preview and
+owned open were timed together without catalog scan, agent construction,
+tool execution or UI hydration. Peak RSS covers that five-pair loop.
+
+| Operation | `52cc69c14` | J6.3 |
+|---|---:|---:|
+| Verified `local.recover` | 831 ms | 353 ms |
+| Assistant preview check | 838 ms | 10 ms |
+| Preview + acquire owner + read profile | 1,631 ms | 392 ms |
+| Peak RSS | 301 MiB | 194 MiB |
+
+The active index was 1,977 bytes. With the original checkpoint only
+covering 595 commits, verified recovery still took 813 ms: the suffix
+requires canonical decoding. Current, partial and uncached recovery
+agreed. These measurements describe one tool-heavy history, not cold
+storage or end-to-end CLI startup.
+
+In a separate collision probe, a title commit submitted at the start of
+live checkpoint encoding took 271 ms with encoding on the FIFO versus
+6.5 ms with interruptible preparation (ordinary commits around 6 ms).
+These were individual probes, not tail-latency estimates. A 2 ms
+event-loop pulse during three background encodes saw a longest interval
+of 10.2 ms on the copy and 13.8 ms with the revision table expanded
+synthetically to a 15 MB uncompressed image.

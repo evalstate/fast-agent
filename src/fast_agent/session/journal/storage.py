@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from itertools import batched
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event, Lock
+from threading import Event, Lock, Timer
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
@@ -32,9 +32,13 @@ from .projection import Conflict, Projection
 from .records import Batch, Ref, Revised
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import TracebackType
 
     from fast_agent.session.locking import SessionOwnerLease
+
+
+_IDLE_SECONDS = 2.0
 
 
 class Stopped(RuntimeError):
@@ -141,6 +145,10 @@ class Journal:
         self._borrowed = borrowed
         self._disk_warning = DiskWarning()
         self._first = snapshot.view.sequence
+        self._idle_timer: Timer | None = None
+        self._interrupt_cache = Event()
+        self._idle_attempt = max(snapshot.cached_sequence, snapshot.manifest.offset)
+        self._idle_saved = 0
         self._locks = locks
         self._lease = lease
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-journal")
@@ -257,6 +265,10 @@ class Journal:
             if abort:
                 self._abort.set()
             if self._closing is None:
+                if self._idle_timer is not None:
+                    self._interrupt_cache.set()
+                    self._idle_timer.cancel()
+                    self._idle_timer = None
                 self._closing = self._worker.submit(self._release, checkpoint_on_abort)
                 self._worker.shutdown(wait=False)
             return self._closing
@@ -285,23 +297,94 @@ class Journal:
             if not self._borrowed:
                 self._lease.release()
 
-    def _cache_if_due(self, *, on_abort: bool = False) -> None:
-        # Ordered after admission closes, still under the owner lease. Idle
-        # manager release may index an acknowledged prefix, never retry work.
-        if self._pending or self._uncertain is not None or self._stopped is not None:
+    def _schedule_cache(self) -> None:
+        """On the FIFO, arm at most one wakeup per lease. Never sleep on the worker."""
+        sequence = self.view.sequence
+        if sequence - self._idle_attempt < checkpoint.MIN_COMMITS:
             return
-        if (self._abort.is_set() and not on_abort) or self._unobserved.is_set():
+        with self._admission:
+            if self._closing is not None or self._idle_timer is not None:
+                return
+            self._interrupt_cache.clear()
+            timer = Timer(_IDLE_SECONDS, self._prepare_idle, args=(sequence,))
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:  # Thread exhaustion or interpreter shutdown.
+                self._idle_attempt = sequence
+                return
+            self._idle_timer = timer
+
+    def _prepare_idle(self, sequence: int) -> None:
+        # Compute on the timer thread, never on the commit queue. This may
+        # race a commit or release: use one immutable snapshot and no I/O.
+        snapshot = self._snapshot
+        body = None
+        if snapshot.view.sequence == sequence and not self._interrupt_cache.is_set():
+            try:
+                body = checkpoint.encode_body(snapshot, self._interrupt_cache)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        with self._admission:
+            if self._closing is None:
+                try:
+                    self._worker.submit(self._refresh_idle, sequence, body)
+                except RuntimeError:
+                    pass  # Interpreter shutdown.
+
+    def _refresh_idle(self, sequence: int, body: bytes | None) -> None:
+        # Only the FIFO can seal a prepared image. Release is either already
+        # scheduled (drop the result), or must queue behind this refresh.
+        with self._admission:
+            self._idle_timer = None
+            if self._closing is not None:
+                return
+        if not self._can_cache(on_abort=False):
+            return  # A successful retry can re-arm the refresh.
+        if sequence != self.view.sequence or self._interrupt_cache.is_set():
+            self._schedule_cache()  # Even a no-op can interrupt preparation.
+            return
+        self._idle_attempt = sequence
+        if body is not None and self._publish_cache(
+            checkpoint.NAME, lambda _: checkpoint.seal(body), False
+        ):
+            self._idle_saved = sequence
+
+    def _can_cache(self, *, on_abort: bool) -> bool:
+        return not (
+            self._pending
+            or self._uncertain is not None
+            or self._stopped is not None
+            or (self._abort.is_set() and not on_abort)
+            or self._unobserved.is_set()
+        )
+
+    def _cache_if_due(self, *, on_abort: bool = False) -> None:
+        if not self._can_cache(on_abort=on_abort):
             return
         snapshot = self._snapshot
+        # Discovery only considers unowned sessions. Don't publish this extra
+        # index during a live refresh, or for journals without a host profile.
+        if snapshot.view.profile is not None and snapshot.view.agents:
+            self._publish_cache(checkpoint.ACTIVE, checkpoint.encode_active, on_abort)
+
+        # Preserve the close threshold across leases. If we were already due
+        # at release, seal any short tail after the last idle refresh as well.
         last = max(snapshot.cached_sequence, snapshot.manifest.offset)
         if snapshot.view.sequence - last < checkpoint.MIN_COMMITS:
             return
-        # This is not a commit:
-        # failure (including ENOSPC) cannot change acknowledgement or close.
+        if snapshot.view.sequence != self._idle_saved:
+            self._publish_cache(checkpoint.NAME, checkpoint.encode, on_abort)
+
+    def _publish_cache(
+        self, name: str, encode: Callable[[Snapshot], bytes | None], on_abort: bool
+    ) -> bool:
+        # This is not a commit: failure cannot change acknowledgement or close.
+        snapshot = self._snapshot
         try:
-            data = checkpoint.encode(snapshot)
+            data = encode(snapshot)
             if data is None:
-                return
+                return False
             with _staging(snapshot.path) as tmp:
                 staged = _stage(Path(tmp), data)
                 with (
@@ -311,9 +394,11 @@ class Journal:
                     if local.read_manifest(folder, self.session_id) == snapshot.manifest and (
                         on_abort or not self._abort.is_set()
                     ):
-                        os.replace(staged, checkpoint.NAME, dst_dir_fd=folder)
+                        os.replace(staged, name, dst_dir_fd=folder)
+                        return True
         except (OSError, ValueError, RuntimeError):
-            return
+            pass
+        return False
 
     def check_dispatch(self) -> None:
         """Don't start new external effects after a known failed prerequisite."""
@@ -392,6 +477,9 @@ class Journal:
                 raise SessionClosedError(self.session_id)
             if self._pending and request and request.batch != self._pending[0].batch:
                 self._raise_if_blocked()
+            if self._idle_timer is not None:
+                # Supersede CPU work promptly, even before this commit runs.
+                self._interrupt_cache.set()
             return self._worker.submit(self._execute, request)
 
     async def _submit(self, request: _Request | None) -> int:
@@ -453,6 +541,7 @@ class Journal:
                     self._pending.append(request)
             raise
         self._dequeue()
+        self._schedule_cache()
         return sequence
 
     def _dequeue(self) -> None:

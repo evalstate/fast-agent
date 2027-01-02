@@ -5,13 +5,14 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 from errno import EBADF
+from threading import Event
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
-from fast_agent.session.journal import checkpoint, local, wire
+from fast_agent.session.journal import checkpoint, local, storage, wire
 from fast_agent.session.journal.projection import Conflict
 from fast_agent.session.journal.records import (
     AttemptObserved,
@@ -439,3 +440,154 @@ async def test_checkpoint_never_excuses_a_damaged_journal(tmp_path: Path, proble
             local.recover(path, use_checkpoint=use)
     with pytest.raises(CorruptJournal):
         Journal.open(tmp_path, path.name)
+
+
+async def test_value_runs_preserve_order_flags_and_empty_transitions(tmp_path: Path) -> None:
+    a = Value(key="a", data=Ref.of(b"a"))
+    b = Value(key="b", data=Ref.of(b"b"))
+    initial = Root(values=(a, b))
+    async with Journal.create(tmp_path) as writer:
+        await writer.commit(
+            Batch(
+                instance=writer.view.instance,
+                events=(Initialized(agent="main", revision="base", root=initial),),
+            ),
+            (b"a", b"b"),
+        )
+        for values in (
+            (a, b),
+            (b, a),
+            (b, a.model_copy(update={"automatic": True})),
+            (b, Value(key="a", data=b.data, automatic=True)),
+            (),
+            (a,),
+        ):
+            edit = Revised(
+                cursor=writer.view.cursor("main"),
+                revision=uuid4().hex,
+                cause="edit",
+                turn=None,
+                root=Root(values=values),
+            )
+            await writer.commit(Batch(instance=writer.view.instance, events=(edit,)))
+    saved = read_session(tmp_path, writer.session_id)
+    assert saved.cached_sequence == saved.view.sequence
+    assert saved == local.recover(saved.path, use_checkpoint=False) == writer.snapshot
+    revisions = list(saved.view.agents["main"].revisions.values())
+    assert revisions[0].root.values[0] is revisions[1].root.values[0]
+
+
+async def test_idle_checkpoint_published_before_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(storage, "_IDLE_SECONDS", 0)
+    published = Event()
+    replace = os.replace
+
+    def observe(src, dst, **kwargs):
+        replace(src, dst, **kwargs)
+        if dst == checkpoint.NAME:
+            published.set()
+
+    monkeypatch.setattr(os, "replace", observe)
+    async with Journal.create(tmp_path) as writer:
+        assert await writer.commit(title(writer, "first")) == 1
+        assert published.wait(5)
+        first = read_session(tmp_path, writer.session_id)
+        assert first.cached_sequence == 1 and first == writer.snapshot
+        monkeypatch.setattr(storage, "_IDLE_SECONDS", 60)
+        await writer.commit(title(writer, "second"))
+        live = read_session(tmp_path, writer.session_id)
+        assert live.cached_sequence == 1
+        assert live == writer.snapshot == local.recover(live.path, use_checkpoint=False)
+    assert read_session(tmp_path, writer.session_id).cached_sequence == 2
+
+
+@pytest.mark.parametrize("race", ["commit", "abort", "failure"])
+async def test_idle_preparation_does_not_block_commit_or_outlive_lease_authority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    monkeypatch.setattr(storage, "_IDLE_SECONDS", 0)
+    started, resume = Event(), Event()
+    encode = checkpoint.encode_body
+
+    def paused(snapshot: local.Snapshot, interrupt: Event) -> bytes | None:
+        started.set()
+        assert resume.wait(5)
+        if race == "failure":
+            raise OSError("full")
+        assert interrupt.is_set()
+        # Return bytes even when interrupted: publication must independently fence them.
+        return encode(snapshot)
+
+    monkeypatch.setattr(checkpoint, "encode_body", paused)
+    writer = Journal.create(tmp_path)
+    try:
+        assert await writer.commit(title(writer, "first")) == 1
+        assert started.wait(5)
+        timer = writer._idle_timer
+        assert timer is not None
+        monkeypatch.setattr(storage, "_IDLE_SECONDS", 60)
+        if race == "commit":
+            assert await writer.commit(title(writer, "second")) == 2
+        if race == "abort":
+            await writer.aclose(abort=True)
+        resume.set()
+        timer.join(5)
+        assert not timer.is_alive()
+        if race != "abort":
+            # FIFO barrier after any attempted publication.
+            await writer.commit(title(writer, "last"))
+        live = read_session(tmp_path, writer.session_id)
+        assert live.cached_sequence == 0 and live == writer.snapshot
+    finally:
+        resume.set()
+        await writer.aclose(abort=True)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_idle_checkpoint_still_due_after_interrupted_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    monkeypatch.setattr(checkpoint, "MIN_COMMITS", 2)
+    monkeypatch.setattr(storage, "_IDLE_SECONDS", 0)
+    started, resume, sealed = Event(), Event(), Event()
+    encode, seal = checkpoint.encode_body, checkpoint.seal
+
+    def paused(snapshot: local.Snapshot, interrupt: Event | None = None) -> bytes | None:
+        started.set()
+        assert resume.wait(5)
+        return encode(snapshot, interrupt)
+
+    def observe(body: bytes) -> bytes:
+        sealed.set()
+        return seal(body)
+
+    monkeypatch.setattr(checkpoint, "encode_body", paused)
+    monkeypatch.setattr(checkpoint, "seal", observe)
+    async with Journal.create(tmp_path) as writer:
+        try:
+            await writer.commit(title(writer, "one"))
+            second = title(writer, "two")
+            await writer.commit(second)
+            assert started.wait(5)
+            timer = writer._idle_timer
+            assert timer is not None
+            if retry:
+                with (
+                    patch.object(storage, "_stage", side_effect=OSError("full")),
+                    pytest.raises(OSError),
+                ):
+                    await writer.commit(title(writer, "three"))
+            else:
+                assert await writer.commit(second) == 2
+        finally:
+            resume.set()
+        timer.join(5)
+        assert not timer.is_alive()
+        if retry:
+            assert await writer.retry() == 3
+        assert sealed.wait(5)
+        # Drain the publication before checking the live prefix.
+        await writer.commit(title(writer, "last"))
+        assert read_session(tmp_path, writer.session_id).cached_sequence == (3 if retry else 2)

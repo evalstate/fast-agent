@@ -72,15 +72,17 @@ def _write_config(path: Path, *, session_history: bool | None = None) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _clear_environment_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def _use_file_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These tests inspect v8 history files directly, not the v9 journal.
     monkeypatch.delenv("ENVIRONMENT_DIR", raising=False)
+    monkeypatch.setenv("FAST_AGENT_SESSION_FORMAT", "8")
 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_session_history_autosave_default_on(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _clear_environment_override(monkeypatch)
+    _use_file_sessions(monkeypatch)
     _reset_session_manager()
     config_path = tmp_path / "fastagent.config.yaml"
     _write_config(config_path)
@@ -132,7 +134,7 @@ async def test_session_history_autosave_default_on(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_resume_latest_session(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _clear_environment_override(monkeypatch)
+    _use_file_sessions(monkeypatch)
     _reset_session_manager()
     config_path = tmp_path / "fastagent.config.yaml"
     _write_config(config_path)
@@ -171,7 +173,7 @@ async def test_resume_latest_session(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_resume_warns_on_missing_agents(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _clear_environment_override(monkeypatch)
+    monkeypatch.delenv("ENVIRONMENT_DIR", raising=False)
     _reset_session_manager()
     config_path = tmp_path / "fastagent.config.yaml"
     _write_config(config_path)
@@ -210,7 +212,7 @@ async def test_resume_warns_on_missing_agents(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_session_history_disabled(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _clear_environment_override(monkeypatch)
+    _use_file_sessions(monkeypatch)
     _reset_session_manager()
     config_path = tmp_path / "fastagent.config.yaml"
     _write_config(config_path, session_history=False)
@@ -232,7 +234,7 @@ async def test_session_history_disabled(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_session_title_override(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _clear_environment_override(monkeypatch)
+    _use_file_sessions(monkeypatch)
     _reset_session_manager()
     config_path = tmp_path / "fastagent.config.yaml"
     _write_config(config_path)
@@ -261,7 +263,7 @@ async def test_session_title_override(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_session_fork_copies_latest_histories(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    _clear_environment_override(monkeypatch)
+    _use_file_sessions(monkeypatch)
     _reset_session_manager()
     config_path = tmp_path / "fastagent.config.yaml"
     _write_config(config_path)

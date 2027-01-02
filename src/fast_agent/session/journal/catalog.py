@@ -89,15 +89,11 @@ class Pinned:
         return self.snapshot.view.cursor(self.name)
 
     def messages(self, branch: str | None = None) -> list[PromptMessageExtended]:
-        from .messages import decode_messages, pending_calls
+        from .messages import decode_messages
 
         target = self.history.head(branch)
-        refs = target.root.messages
         with self.snapshot.reader() as load:
-            messages = decode_messages(refs, load)
-        if pending_calls(messages) != target.pending:
-            raise ValueError("pending tool batch does not match the request")
-        return messages
+            return decode_messages(target.root.messages, load, expected_pending=target.pending)
 
     def _prompt_messages(self, turns: tuple[str, ...]) -> Iterator[PromptMessageExtended]:
         revisions = self.history.revisions

@@ -330,7 +330,10 @@ def _encode(
 
 
 def decode_messages(
-    refs: Sequence[Ref], read: Callable[[Ref], bytes]
+    refs: Sequence[Ref],
+    read: Callable[[Ref], bytes],
+    *,
+    expected_pending: tuple[str, ...] | None = None,
 ) -> list[PromptMessageExtended]:
     """Read verified objects in root order; never skip or reinterpret a bad message."""
     messages: list[PromptMessageExtended] = []
@@ -346,4 +349,6 @@ def decode_messages(
         if _dump(chunk) != data:
             raise ValueError("noncanonical journal message chunk")
         messages.extend(chunk)
+    if expected_pending is not None and pending_calls(messages) != expected_pending:
+        raise ValueError("pending tool batch does not match the request")
     return messages
