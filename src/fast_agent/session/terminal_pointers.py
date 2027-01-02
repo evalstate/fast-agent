@@ -40,6 +40,33 @@ logger = get_logger(__name__)
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
+class LegacyHcTerminalBinding(AgentConfigError):
+    """The terminal points into the legacy store, not to an attachable journal."""
+
+    def __init__(self, session_id: str, *, top_level: bool) -> None:
+        self.session_id = session_id
+        message = (
+            "The hc terminal is bound to a legacy session, which cannot be resumed or used "
+            "as a worker parent. Start a v9 parent before launching workers."
+        )
+        if top_level and len(session_id) <= 255 and session_id.lower() != "latest":
+            # Decoding already restricts IDs to shell-safe path segments. Keep
+            # option-looking IDs positional, without changing the argv order otherwise.
+            args = (
+                f"--start -- {session_id}"
+                if session_id.startswith("-")
+                else f"{session_id} --start"
+            )
+            message += (
+                "\nAfter closing any old fast-agent process, eligible sessions can be copied with "
+                "`fast-agent session migrate --apply` and resumed explicitly. Bulk migration "
+                "skips parents with children. To try a separate v9 copy of this checkpoint (not "
+                "its hc children), run from the same workspace with the same fast-agent home:\n"
+                f"  fast-agent session journal import {args}"
+            )
+        super().__init__(message)
+
+
 @dataclass(frozen=True, slots=True)
 class HcTerminalPointer:
     """Published location of the active session bound to an ``hc`` terminal."""
@@ -273,7 +300,7 @@ def write_terminal_pointer(pointer: HcTerminalPointer) -> Path | None:
 def read_terminal_pointer(
     core_id: str, terminal_id: str, *, legacy_home: Path | None = None
 ) -> HcTerminalPointer | None:
-    """Read a v9 pointer. Diagnose a legacy binding only in the requested home."""
+    """Read a v9 pointer; raise LegacyHcTerminalBinding only in the requested home."""
     try:
         with _pointer_file(core_id, terminal_id) as (target, folder):
             return _decode_pointer(
@@ -314,20 +341,11 @@ def _decode_pointer(
 
     home = Path(raw_home)
     directory = Path(raw_session_dir)
-    if (
-        type(version) is int
-        and version == 8
-        and legacy_home is not None
-        and home == legacy_home
-        and _is_session_path(directory.relative_to(legacy_home / "sessions").parts, raw_session_id)
-    ):
+    if type(version) is int and version == 8 and legacy_home is not None and home == legacy_home:
         # The legacy path is used only lexically. Do not open it or probe its lease.
-        raise AgentConfigError(
-            "This hc terminal is bound to a legacy session, which cannot be resumed or "
-            "used as a worker parent. Close any old fast-agent process, run "
-            "`fast-agent session migrate --apply`, and resume the migrated session explicitly "
-            "with `--resume` before launching workers."
-        )
+        parts = directory.relative_to(legacy_home / "sessions").parts
+        if _is_session_path(parts, raw_session_id):
+            raise LegacyHcTerminalBinding(raw_session_id, top_level=len(parts) == 1)
     if (
         type(version) is not int
         or version != 9

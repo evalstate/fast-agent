@@ -154,10 +154,15 @@ def _session_home_override(
     return None
 
 
-_JOURNAL_ID = re.compile(r"[0-9a-f]{32}")
+_JOURNAL_ID = re.compile(wire.GENERATED_SESSION_PATTERN)
 _JOURNAL_SELECTOR = re.compile(
     r"(?:j[0-9a-f]{6}(?:[0-9a-f]{2})?|[0-9a-f]{8,31})", re.IGNORECASE | re.ASCII
 )
+
+
+def journal_id_matches(name: str, prefix: str) -> bool:
+    """Match the random part of both dated IDs and older UUIDs."""
+    return bool(_JOURNAL_ID.fullmatch(name)) and name.rpartition("j")[2].startswith(prefix)
 
 
 def journal_selector_prefix(selector: str) -> str | None:
@@ -170,7 +175,7 @@ def journal_selector_prefix(selector: str) -> str | None:
 def display_session_name(name: str, *, session_format: Literal[8, 9] = 9) -> str:
     """Show generated IDs compactly, keeping numeric journal prefixes distinct from ordinals."""
     if session_format == 9 and _JOURNAL_ID.fullmatch(name):
-        return f"j{name[:6]}"
+        return f"j{name.rpartition('j')[2][:6]}"
     if SESSION_ID_PATTERN.match(name) and "-" in name:
         label = name.split("-", 1)[1]
         # A migrated numeric suffix could select an unrelated ordinal.
@@ -1625,7 +1630,7 @@ class SessionManager:
         if session_id is not None and explicit_id is None:
             raise ValueError(f"Invalid child session id: {session_id!r}")
         while True:
-            child_id = explicit_id if explicit_id is not None else self._generate_session_id()
+            child_id = explicit_id if explicit_id is not None else self.generate_child_session_id()
             application.SESSION_ID.validate_python(child_id, strict=True)
             if sys.platform == "win32":
                 from fast_agent.session.journal import _windows
@@ -2569,9 +2574,7 @@ class SessionManager:
             # neither redirect exact IDs nor make shared prefixes look unique.
             try:
                 names = os.listdir(self.base_dir)
-                candidates = [
-                    sid for sid in names if sid.startswith(prefix) and _JOURNAL_ID.fullmatch(sid)
-                ]
+                candidates = [sid for sid in names if journal_id_matches(sid, prefix)]
                 if session_name in names or len(candidates) != 1:
                     # None would resume latest rather than fail the requested lookup.
                     return session_name, None
@@ -2612,6 +2615,11 @@ class SessionManager:
         """Public wrapper to resolve a session identifier or ordinal index."""
         return self.resolve_session_selection(name)[0]
 
+    @staticmethod
+    def generate_child_session_id() -> str:
+        """Child receipts require a FileId, not a dated top-level session ID."""
+        return uuid4().hex
+
     def generate_session_id(self) -> str:
         """Generate a unique session identifier without creating a session."""
         session_id = self._generate_session_id()
@@ -2622,8 +2630,8 @@ class SessionManager:
         return session_id
 
     def _generate_session_id(self) -> str:
-        """Generate a secure session identifier."""
-        return uuid4().hex
+        """Sort new folders by UTC creation time without using it for resume order."""
+        return f"{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-j{secrets.token_hex(8)}"
 
     def _has_owned_descendant(self, session_dir: pathlib.Path) -> bool:
         children_dir = session_dir / "children"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 from pathlib import Path
 
 import typer
@@ -67,6 +68,60 @@ def migrate(
         asyncio.run(run(host.home, host.workspace))
 
 
+def _manager(ctx: typer.Context) -> SessionManager:
+    home_value = ensure_context_object(ctx).get("home")
+    home = home_value if isinstance(home_value, Path) else None
+    return SessionManager(
+        home_override=resolve_home_option(ctx, home),
+        surface="maintenance",
+    )
+
+
+@app.command("list")
+def list_sessions(ctx: typer.Context) -> None:
+    """Show this workspace's sessions by last activity, with full directory names."""
+    from fast_agent.session.formatting import session_display_names
+    from fast_agent.utils.text import sanitize_display_text
+
+    with closing(_manager(ctx)) as manager:
+        sessions = manager.list_sessions(include_empty=False)
+    if not sessions:
+        typer.echo("No sessions in this workspace.")
+        return
+    labels = session_display_names(sessions)
+    typer.echo(f"{'Last active':16}  {'Label':7}  {'Directory':33}  Title or first message")
+    for session in sessions:
+        snapshot = session.snapshot
+        timestamp = snapshot.last_activity.astimezone().strftime("%Y-%m-%d %H:%M")
+        title = sanitize_display_text(snapshot.display_title or "", preserve_newlines=False)
+        label = labels[session.session_id]
+        if label == session.session_id:
+            label = "-"
+        typer.echo(f"{timestamp}  {label:7}  {session.session_id:33}  {title[:80]}".rstrip())
+
+
+@app.command("path")
+def session_path(
+    ctx: typer.Context,
+    session_id: str = typer.Argument(help="Session ID, short label or resume list number."),
+) -> None:
+    """Print a session's absolute directory without resuming it."""
+    with closing(_manager(ctx)) as manager:
+        sid, stored = manager.resolve_session_selection(session_id)
+        if sid and stored is None:
+            try:
+                stored = manager.read_session(sid)
+            except (OSError, ValueError):
+                pass
+        if stored is None or stored.snapshot.execution.child_link is not None:
+            typer.echo(
+                "Session not found or ambiguous. Check fast-agent session list for the full ID.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        typer.echo(str(stored.directory))
+
+
 @app.command()
 def prune(
     ctx: typer.Context,
@@ -81,12 +136,7 @@ def prune(
         typer.echo("Specify what to prune with --empty.", err=True)
         raise typer.Exit(2)
 
-    home_value = ensure_context_object(ctx).get("home")
-    home = home_value if isinstance(home_value, Path) else None
-    manager = SessionManager(
-        home_override=resolve_home_option(ctx, home),
-        surface="maintenance",
-    )
+    manager = _manager(ctx)
     try:
         result = manager.prune_empty_sessions_result()
     finally:
@@ -105,12 +155,7 @@ def fork_session(
     title: str | None = typer.Option(None, "--title", help="Title for the forked session."),
 ) -> None:
     """Fork the latest committed checkpoint of a persisted session."""
-    home_value = ensure_context_object(ctx).get("home")
-    home = home_value if isinstance(home_value, Path) else None
-    manager = SessionManager(
-        home_override=resolve_home_option(ctx, home),
-        surface="maintenance",
-    )
+    manager = _manager(ctx)
     try:
         forked = manager.fork_session(session_id, title=title)
         if forked is None:

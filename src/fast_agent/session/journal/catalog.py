@@ -175,7 +175,7 @@ def pin(snapshot: local.Snapshot) -> Pinned:
 def list_sessions(home: Path, *, workspace: Path | None = None) -> local.SessionIndex:
     index = local.list_sessions(home)
     # Never adopt an application's session in the dedicated single-agent
-    # host, even if its public ID happens to be a 32-character hex string.
+    # host, even if its public ID matches a generated journal ID.
     scope = wire.workspace_id(workspace) if workspace is not None else None
     return local.SessionIndex(
         tuple(
@@ -190,7 +190,7 @@ def list_sessions(home: Path, *, workspace: Path | None = None) -> local.Session
 def resolve(home: Path, session_id: str, *, workspace: Path | None = None) -> str:
     """Only 'latest' is a selector. No list numbers, prefixes, paths or fall-through."""
     if session_id != "latest":
-        return wire.FILE_ID.validate_python(session_id, strict=True)
+        return wire.GENERATED_SESSION_ID.validate_python(session_id, strict=True)
     index = list_sessions(home, workspace=workspace)
     if index.unreadable:
         # With a damaged manifest neither its workspace nor its ordering is

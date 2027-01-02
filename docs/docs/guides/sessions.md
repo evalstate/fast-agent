@@ -42,7 +42,10 @@ The CLI looks in v9 first. If the ID or unique short label is missing, it
 can copy **one** eligible checkpoint from `.fast-agent/sessions/` and
 continue under the same ID. It reports the copy on stderr. Bare `--resume`
 prefers a resumable journal and only looks for the latest older session
-when there is none. If the choice is ambiguous, use the full ID.
+when there is none. If that checkpoint has no recorded workspace, bare
+`--resume` stops rather than assigning it to the current directory or
+skipping to an older conversation. Run `fast-agent --resume FULL_ID`
+from the intended workspace.
 
 To review all older sessions, or to use them with ACP or a pinned terminal,
 preview the plan and then apply it:
@@ -55,6 +58,10 @@ fast-agent export --list
 
 If interrupted, rerun the command with the original files still in place.
 Reconnect clients using the new journal identity rather than a stale pointer.
+If a Herdr terminal still points to an old session, choose `n` to start
+fresh without recovering or clearing its workers. To copy just a parent's
+conversation, close the old process and run
+`fast-agent session journal import FULL_ID --start`. This does not copy children.
 
 Migration copies eligible checkpoints into v9 **under the same IDs**.
 It does not rewrite the originals or overwrite an existing journal.
@@ -69,11 +76,25 @@ Keep the old files as backups until you have checked the new sessions.
 Deleting a v9 session does not remove the old files. Do not keep using an
 older fast-agent to write to the originals: **the two copies do not sync**.
 
-Use `fast-agent export --list` to see current labels. A label such as
-`j19b04d` is `j` plus the first six characters of a v9 UUID. For example,
-`fast-agent --resume j19b04d` reopens that session. Older eight-digit
-labels such as `j19b04d80` still work. Use the full ID if a label is
-ambiguous. Journal maintenance always needs exact IDs.
+### Find a session folder
+
+```bash
+fast-agent session list          # last activity, label, directory and title or preview
+fast-agent session path j19b04d  # print the absolute path without resuming
+fast-agent --resume j19b04d
+```
+
+Sort `.fast-agent/sessions-v9/` by **Name** for creation order among new
+chat folders. For example, `20270102-143200-j19b04d80ab123456` was created
+at 14:32:00 UTC on January 2, 2027. Its label is `j19b04d`. The list
+instead shows this workspace's most recently active sessions first, in
+local time.
+
+Existing folders are not renamed. For a 32-character hexadecimal folder
+name, the label is `j` plus its first six characters. Older eight-digit
+labels such as `j19b04d80` still work. Migrated sessions keep their
+original IDs. If a label is ambiguous, use the full directory name.
+Journal maintenance always needs exact IDs.
 
 ### Make a separate copy
 

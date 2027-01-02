@@ -124,6 +124,23 @@ def test_exact_names_win_and_ordinary_selectors_do_not_change_exact_apis(
     assert any(journal.session_id in line for line in listing)
 
 
+def test_dated_ids_share_the_selector_namespace_with_older_journals(
+    manager: SessionManager,
+) -> None:
+    dated = manager.create_session_with_id("20270102-143200-j112233ddeeff0011")
+    assert display_session_name(dated.session_id) == "j112233"
+    for selector in ("j112233", "J112233DD", "112233dd"):
+        assert manager.resolve_session_name(selector) == dated.session_id
+    assert catalog.resolve(manager.home_dir, dated.session_id) == dated.session_id
+    older = manager.create_session_with_id("112233ab000000000000000000000000")
+    assert manager.resolve_session_name("j112233") == "j112233"
+    assert manager.resolve_session_name("j112233ab") == older.session_id
+    assert manager.resolve_session_name("j112233dd") == dated.session_id
+    listing = format_session_entries(manager.list_sessions(), None, mode="verbose")
+    for session in (older, dated):
+        assert any(session.session_id in line for line in listing)
+
+
 def test_unreadable_names_cannot_redirect_an_alias(manager: SessionManager) -> None:
     valid = manager.create_session_with_id("1234abcd" + "f" * 24)
     shadow = manager.create_session_with_id("j1234abcd")

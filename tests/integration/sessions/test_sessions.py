@@ -65,8 +65,8 @@ async def test_session_history_autosave_default_on(tmp_path: Path):
     assert not list(session_dir.glob("history_*.json"))
 
     session_id = session_dir.name
-    assert re.fullmatch(r"[0-9a-f]{32}", session_id)
-    assert display_session_name(session_id) == f"j{session_id[:6]}"
+    assert re.fullmatch(r"[0-9]{8}-[0-9]{6}-j[0-9a-f]{16}", session_id)
+    assert display_session_name(session_id) == session_id.split("-")[-1][:7]
 
     snapshot = application.read_profile(session_dir)
     assert snapshot.schema_version == 9

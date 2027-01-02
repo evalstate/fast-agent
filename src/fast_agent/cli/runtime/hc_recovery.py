@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
     from fast_agent.cli.runtime.run_request import AgentRunRequest
     from fast_agent.session.snapshot import StoredSession
-    from fast_agent.session.terminal_pointers import HcParentSessionTarget
+    from fast_agent.session.terminal_pointers import HcParentSessionTarget, LegacyHcTerminalBinding
 
 type HcRecoveryAction = Literal["resume", "fresh_clear", "fresh", "noop"]
 
@@ -45,6 +45,7 @@ class HcRecoveryPlan:
     children: HcTerminalChildren | None
     interrupted_updated_at: datetime | None = None
     explicit_resume_target: str | None = None
+    legacy_binding: LegacyHcTerminalBinding | None = None
 
     @property
     def stopped_by_restart(self) -> tuple[str, ...]:
@@ -54,7 +55,11 @@ class HcRecoveryPlan:
 
     @property
     def needs_prompt(self) -> bool:
-        return self.interrupted_session is not None or bool(self.stopped_by_restart)
+        return (
+            self.legacy_binding is not None
+            or self.interrupted_session is not None
+            or bool(self.stopped_by_restart)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,10 +99,6 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
         return None
     core_id = read_hc_core_id()
     children = read_hc_terminal_children(env.terminal_id)
-    interrupted: StoredSession | None = None
-    interrupted_updated_at: datetime | None = None
-    explicit_resume_target: str | None = None
-
     if request.resume is not None:
         if children is None or not children.stopped_by_restart:
             return HcRecoveryPlan(
@@ -140,6 +141,28 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
             explicit_resume_target=explicit_resume_target,
         )
 
+    if core_id:
+        from fast_agent.paths import resolve_home_dir
+        from fast_agent.session.terminal_pointers import (
+            LegacyHcTerminalBinding,
+            read_terminal_pointer,
+        )
+
+        home = resolve_home_dir(cwd=request.workspace, override=request.home)
+        try:
+            read_terminal_pointer(core_id, env.terminal_id, legacy_home=home)
+        except LegacyHcTerminalBinding as binding:
+            # Do not recover an unrelated v9 binding or clear this binding's children.
+            return HcRecoveryPlan(
+                terminal_id=env.terminal_id,
+                core_id=core_id,
+                interrupted_session=None,
+                children=children,
+                legacy_binding=binding,
+            )
+
+    interrupted: StoredSession | None = None
+    interrupted_updated_at: datetime | None = None
     if not request.force_model_picker and request.model_base_url is None:
         from fast_agent.session.session_manager import SessionManager
 
@@ -149,13 +172,6 @@ def inspect_hc_recovery(request: AgentRunRequest) -> HcRecoveryPlan | None:
             attachment = interrupted.snapshot.execution.terminal_attachment
             if attachment is not None:
                 interrupted_updated_at = attachment.updated_at
-    if core_id:
-        from fast_agent.paths import resolve_home_dir
-        from fast_agent.session.terminal_pointers import read_terminal_pointer
-
-        home = resolve_home_dir(cwd=request.workspace, override=request.home)
-        # Diagnose an old binding before offering any actions on its workers.
-        read_terminal_pointer(core_id, env.terminal_id, legacy_home=home)
     return HcRecoveryPlan(
         terminal_id=env.terminal_id,
         core_id=core_id,
@@ -189,7 +205,10 @@ def _format_child_summary(plan: HcRecoveryPlan) -> str:
     return shown
 
 
-def _available_choices(plan: HcRecoveryPlan) -> tuple[dict[str, HcRecoveryAction], str]:
+def _available_choices(plan: HcRecoveryPlan) -> tuple[dict[str, HcRecoveryAction], str | None]:
+    if plan.legacy_binding is not None:
+        return {"n": "fresh"}, None
+
     choices: dict[str, HcRecoveryAction] = {}
     if plan.interrupted_session is not None:
         choices["r"] = "resume"
@@ -205,6 +224,10 @@ def _render_recovery_summary(plan: HcRecoveryPlan) -> None:
 
     from fast_agent.session.session_manager import display_session_name
     from fast_agent.ui.console import console
+
+    if plan.legacy_binding is not None:
+        console.print(str(plan.legacy_binding), markup=False, highlight=False)
+        return
 
     parts: list[str] = []
     if plan.interrupted_session is not None:
@@ -257,7 +280,10 @@ def _prompt_recovery_choice(plan: HcRecoveryPlan) -> HcRecoveryAction:
             rf"  [bold]\[r][/bold] Resume [cyan]{escape(short_id)}[/cyan] "
             f"(deliver pending hc notices there){suffix}"
         )
-    if plan.explicit_resume_target is not None:
+    if plan.legacy_binding is not None:
+        console.print(r"  [bold]\[n][/bold] Start fresh (do not recover or clear hc children)")
+        console.print("  [dim]Press Ctrl-C to cancel.[/dim]")
+    elif plan.explicit_resume_target is not None:
         target_label = escape(plan.explicit_resume_target)
         if plan.stopped_by_restart:
             suffix = " [dim](default)[/dim]" if default_key == "c" else ""
@@ -285,7 +311,7 @@ def _prompt_recovery_choice(plan: HcRecoveryPlan) -> HcRecoveryAction:
         if raw == "":
             raise PromptExitError("Cancelled startup recovery")
         selected = raw.strip().lower() or default_key
-        if selected in choices:
+        if selected is not None and selected in choices:
             return choices[selected]
         console.print(f"[dim]Please enter one of: {', '.join(choices)}[/dim]")
 
@@ -305,6 +331,11 @@ async def resolve_hc_startup_recovery(
 
     chooser = prompt_choice or _prompt_recovery_choice
     action = chooser(plan)
+
+    if plan.legacy_binding is not None:
+        if action != "fresh":
+            raise PromptExitError("Cancelled startup recovery")
+        return HcRecoveryOutcome(action="fresh")
 
     if action == "resume" and plan.interrupted_session is not None:
         request.resume = plan.interrupted_session.session_id

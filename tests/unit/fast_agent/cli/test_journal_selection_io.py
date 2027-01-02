@@ -63,7 +63,7 @@ async def test_exact_v9_id_avoids_scan_and_preserves_aliases_and_protections(
     reply = [Prompt.user("hi"), Prompt.assistant("ok", stop_reason=LlmStopReason.END_TURN)]
 
     with closing(_mgr(ws, home)) as mgr:
-        uuids = [await _save(mgr, None, {"main": reply}) for _ in range(4)]
+        generated = [await _save(mgr, None, {"main": reply}) for _ in range(4)]
         named = await _save(mgr, "2601021200-abc123", {"main": reply})
         suffix_exact = await _save(mgr, "abc123", {"main": reply})
         acp_exact = await _save(mgr, "acp-exact", {"main": reply})
@@ -75,7 +75,7 @@ async def test_exact_v9_id_avoids_scan_and_preserves_aliases_and_protections(
             await s.close_cleanly()
         child = mgr.create_session_with_id("child-top", metadata_id_key=None)
         link = SessionChildLinkSnapshot(
-            parent_session_id=uuids[0], parent_agent_name="main", tool_name="hc"
+            parent_session_id=generated[0], parent_agent_name="main", tool_name="hc"
         )
         child.patch_snapshot(lambda sn: setattr(sn.execution, "child_link", link))
         await child.close_cleanly()
@@ -84,7 +84,7 @@ async def test_exact_v9_id_avoids_scan_and_preserves_aliases_and_protections(
         other_id = await _save(other_mgr, None, {"main": reply})
 
     base = home / "sessions-v9"
-    (base / "sym-alias").symlink_to(base / uuids[0])
+    (base / "sym-alias").symlink_to(base / generated[0])
     (base / "bad-dir").mkdir(mode=0o700)
     (base / "bad-dir" / "session.json").write_text("{corrupt", encoding="utf-8")
 
@@ -92,7 +92,7 @@ async def test_exact_v9_id_avoids_scan_and_preserves_aliases_and_protections(
         inspect_profile = Mock(wraps=application.inspect_profile)
         monkeypatch.setattr(application, "inspect_profile", inspect_profile)
         exact = [
-            uuids[2],
+            generated[2],
             named,
             suffix_exact,
             acp_exact,
@@ -104,12 +104,12 @@ async def test_exact_v9_id_avoids_scan_and_preserves_aliases_and_protections(
         assert [reader.resolve_session_name(t) for t in exact] == exact
         inspect_profile.assert_not_called()
         assert reader.read_session("sym-alias") is None
-        assert reader.read_session(f"../sessions-v9/{uuids[0]}") is None
+        assert reader.read_session(f"../sessions-v9/{generated[0]}") is None
         with pytest.raises(Conflict):
             reader.read_session(other_id)
         assert reader.resolve_session_name("a" * 300) == "a" * 300
         assert reader.resolve_session_name("1") == acp_exact
-        assert reader.resolve_session_name(f"j{uuids[0][:8]}") == uuids[0]
+        assert reader.resolve_session_name(generated[0].rsplit("-", 1)[1][:9]) == generated[0]
         assert reader.resolve_session_name("xyz789") == "2601021200-xyz789"
         assert reader.resolve_session_name("acp-42") == "2601021200-xyz789"
 

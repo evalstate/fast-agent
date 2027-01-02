@@ -26,6 +26,7 @@ from fast_agent.llm.usage_tracking import (
     UsageAccumulator,
     UsageSchema,
 )
+from fast_agent.session.journal.records import ChildAttempt
 from fast_agent.session.session_manager import Session, SessionManager
 from fast_agent.session.snapshot import (
     SessionChildLinkSnapshot,
@@ -37,6 +38,7 @@ from fast_agent.session.subagent_runs import (
 )
 from fast_agent.session.terminal_pointers import (
     HcTerminalPointer,
+    LegacyHcTerminalBinding,
     read_terminal_pointer,
     remove_terminal_pointer,
     terminal_pointer_path,
@@ -358,12 +360,28 @@ def test_resolve_hc_parent_session_validation(
     assert resolve_hc_parent_session(request) is None
 
 
-@pytest.mark.parametrize("version", [None, 8])
+@pytest.mark.parametrize(
+    ("version", "session_id", "nested", "import_args"),
+    [
+        (None, "same", False, "same --start"),
+        (8, "--start", False, "--start -- --start"),
+        (8, "same", True, None),
+    ],
+)
 def test_hc_worker_rejects_legacy_parent_pointer_without_touching_session(
-    worker_request: AgentRunRequest, tmp_path: Path, version: int | None
+    worker_request: AgentRunRequest,
+    tmp_path: Path,
+    version: int | None,
+    session_id: str,
+    nested: bool,
+    import_args: str | None,
 ) -> None:
     home = tmp_path / ".fast-agent"
-    legacy = write_legacy_session(home, tmp_path, "same")
+    legacy = write_legacy_session(home, tmp_path, session_id)
+    if nested:
+        destination = home / "sessions" / "other" / "children" / session_id
+        destination.parent.mkdir(parents=True)
+        legacy = legacy.rename(destination)
     manifest = legacy / "session.json"
     original = manifest.read_bytes()
     path = terminal_pointer_path("core-xyz", "t1")
@@ -372,7 +390,7 @@ def test_hc_worker_rejects_legacy_parent_pointer_without_touching_session(
         "core_id": "core-xyz",
         "terminal_id": "t1",
         "home_dir": str(home),
-        "session_id": "same",
+        "session_id": session_id,
         "session_dir": str(legacy),
         "agent_name": "lead",
     }
@@ -382,12 +400,41 @@ def test_hc_worker_rejects_legacy_parent_pointer_without_touching_session(
 
     atomic_write_json(path, payload, indent=2, mode=0o600)
     before = path.read_bytes()
-    with pytest.raises(AgentConfigError, match="session migrate --apply"):
+    with pytest.raises(LegacyHcTerminalBinding, match="Start a v9 parent") as rejection:
         resolve_hc_parent_session(worker_request)
+    message = str(rejection.value)
+    if import_args is None:
+        # A nested legacy ID is not a selector for a top-level import.
+        assert "session journal import" not in message
+    else:
+        assert f"fast-agent session journal import {import_args}" in message
     assert read_terminal_pointer("core-xyz", "t1") is None
     assert path.read_bytes() == before
     assert manifest.read_bytes() == original
     assert not (home / "sessions-v9").exists()
+
+
+@pytest.mark.parametrize("session_id", ["../victim", "parent;unexpected", "parent\x1b[31m"])
+def test_hc_worker_ignores_unsafe_legacy_pointer(
+    worker_request: AgentRunRequest, tmp_path: Path, session_id: str
+) -> None:
+    from fast_agent.session.atomic_io import atomic_write_json
+
+    home = tmp_path / ".fast-agent"
+    path = terminal_pointer_path("core-xyz", "t1")
+    assert path is not None
+    atomic_write_json(
+        path,
+        {
+            "core_id": "core-xyz",
+            "terminal_id": "t1",
+            "home_dir": str(home),
+            "session_id": session_id,
+            "session_dir": str(home / "sessions" / session_id),
+        },
+        mode=0o600,
+    )
+    assert resolve_hc_parent_session(worker_request) is None
 
 
 @pytest.mark.asyncio
@@ -411,7 +458,9 @@ async def test_hc_worker_uses_v9_parent_and_nested_child_not_legacy_decoy(
         )
         assert isinstance(child, Session)
         try:
-            assert child.directory == parent.directory / "children" / child_id
+            # A preallocated harness ID must also be usable in a journal receipt.
+            receipt = ChildAttempt(session_id=child.session_id, attempt="worker-call")
+            assert child.directory == parent.directory / "children" / receipt.session_id
             assert child.journal.view.instance
             assert not (legacy / "children").exists()
             assert (legacy / "session.json").read_bytes() == before

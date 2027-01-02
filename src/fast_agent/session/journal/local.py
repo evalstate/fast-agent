@@ -60,7 +60,9 @@ def _verify(description: str) -> Generator[None]:
 def location(home: Path, session_id: str, *, create: bool = False) -> Path:
     if os.name not in ("posix", "nt"):
         raise NotImplementedError("session journal requires local POSIX or Windows storage")
-    sid = (wire.SESSION_ID if create else wire.FILE_ID).validate_python(session_id, strict=True)
+    sid = (wire.SESSION_ID if create else wire.GENERATED_SESSION_ID).validate_python(
+        session_id, strict=True
+    )
     base = home.resolve(strict=True) / "sessions-v9"
     if sys.platform == "win32":
         from . import _windows
@@ -293,7 +295,7 @@ def list_sessions(home: Path) -> SessionIndex:
     with directory(base) as parent:
         for name in _files.listdir(parent):
             try:
-                wire.FILE_ID.validate_python(name, strict=True)
+                wire.GENERATED_SESSION_ID.validate_python(name, strict=True)
             except ValueError:
                 continue  # locks and staging directories do not have session IDs
             try:

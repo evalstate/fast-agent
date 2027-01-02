@@ -38,6 +38,9 @@ MAX_OBJECT = 128 * 1024 * 1024
 
 FILE_ID = TypeAdapter(FileId)
 SESSION_ID = TypeAdapter(SessionId)
+# Generated public IDs, not instance IDs, commit filenames or arbitrary custom names.
+GENERATED_SESSION_PATTERN = r"^(?:[0-9a-f]{32}|[0-9]{8}-[0-9]{6}-j[0-9a-f]{16})$"
+GENERATED_SESSION_ID = TypeAdapter(Annotated[str, Field(pattern=GENERATED_SESSION_PATTERN)])
 _RECORD = TypeAdapter(Record)
 
 

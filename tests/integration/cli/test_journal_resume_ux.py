@@ -105,6 +105,32 @@ def _assert_turns(saved: catalog.Pinned, *turns: str) -> None:
     assert saved.prompts() == list(turns)
 
 
+def test_find_session_directory_without_resuming(cli: _Cli, legacy: Path) -> None:
+    assert _run(cli, "--model", "passthrough", "-m", "find this chat") == "find this chat\n"
+    root = cli.cwd / ".fast-agent/sessions-v9"
+    [manifest] = root.glob("*/session.json")
+    folder = manifest.parent
+    label = folder.name.split("-")[-1][:7]
+    assert re.fullmatch("j[0-9a-f]{6}", label)
+    before = _contents(folder)
+    listing = _run(cli, "session", "list")
+    assert f"{label}  {folder.name}  find this chat" in listing
+    assert _run(cli, "session", "path", label) == f"{folder.resolve()}\n"
+    missing = _invoke(cli, "session", "path", legacy.name)
+    assert missing.returncode != 0 and not missing.stdout
+    assert not (root / legacy.name).exists()
+    assert _contents(folder) == before
+    assert _run(cli, "--resume", label, "-m", "again") == "again\n"
+    assert _only_journal(cli).session_id == folder.name
+
+    # A separate copy still uses the older UUID label convention.
+    copied = _run(cli, "session", "journal", "import", legacy.name).strip()
+    old_label = f"j{copied[:6]}"
+    assert _run(cli, "session", "path", old_label) == f"{root.resolve() / copied}\n"
+    listing = _run(cli, "session", "list")
+    assert listing.index(f"{old_label}  {copied}") < listing.index(folder.name)
+
+
 @pytest.mark.parametrize("selector", ["full", "suffix", "latest"])
 def test_resume_copies_once_without_changing_legacy(cli: _Cli, legacy: Path, selector: str) -> None:
     before = _contents(legacy)

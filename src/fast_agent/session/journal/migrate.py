@@ -598,6 +598,7 @@ async def import_checkpoint(
     packed: bool = False,
     visible_only: bool = False,
     migration: Literal["preview", "apply"] | None = None,
+    require_recorded_workspace: bool = False,
 ) -> wire.Manifest:
     """Copy a verified checkpoint. Preview only returns the proposed identity.
 
@@ -667,6 +668,11 @@ async def import_checkpoint(
                 raise ValueError("legacy session ID does not match its directory")
             if migration:
                 _eligible(directory, source.snapshot, workspace)
+                if require_recorded_workspace and not source.snapshot.continuation.cwd:
+                    raise MigrationSkipped(
+                        "latest legacy session has no recorded workspace; "
+                        "run --resume with its full ID in the intended workspace"
+                    )
             agents = source.snapshot.continuation.agents
             if name is None and len(agents) != 1:
                 raise ValueError("select a single legacy agent by name")

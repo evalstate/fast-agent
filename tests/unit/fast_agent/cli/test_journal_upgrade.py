@@ -221,6 +221,30 @@ async def test_fresh_picker_and_v9_hit_do_not_scan_legacy(
 
 
 @pytest.mark.asyncio
+async def test_latest_cannot_claim_an_unscoped_checkpoint_from_a_shared_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = tmp_path / "original"
+    original.mkdir()
+    write_legacy_session(tmp_path, tmp_path, SESSION)
+    newest = write_legacy_session(tmp_path, original, OTHER)
+    _newer(newest)
+    continuation = json.loads((newest / "session.json").read_text(encoding="utf-8"))["continuation"]
+    del continuation["cwd"]
+    _patch_snapshot(newest, continuation=continuation)
+    before = _payloads(newest)
+
+    with pytest.raises(AgentConfigError, match="no recorded workspace.*full ID"):
+        await resume_bootstrap_model(_request(tmp_path, "latest"))
+    assert not _destinations(tmp_path)
+    assert _payloads(newest) == before
+
+    monkeypatch.chdir(original)
+    assert await resume_bootstrap_model(_request(tmp_path, OTHER)) == "passthrough"
+    assert _destinations(tmp_path) == {OTHER}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["empty", "child", "non-resumable", "foreign", "deleted"])
 async def test_latest_ignores_known_non_candidates(tmp_path: Path, kind: str) -> None:
     older = write_legacy_session(tmp_path, tmp_path, SESSION, text="wanted")

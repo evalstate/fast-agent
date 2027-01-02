@@ -198,10 +198,9 @@ async def _initial_harness_session_id(
     from fast_agent.ui.console import error_console
 
     try:
-        # A fresh hc child must not initialize a different store to allocate its ID.
         if hc_parent is not None:
-            with closing(SessionManager(home_override=hc_parent.home_dir)) as manager:
-                return manager.generate_session_id()
+            # The parent manager creates children/<id> exclusively on attachment.
+            return SessionManager.generate_child_session_id()
         with closing(_resume_manager(request)) as manager:
             stored = await _select_harness_resume_session(request, manager)
             return stored.session_id if stored is not None else manager.generate_session_id()

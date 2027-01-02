@@ -402,10 +402,14 @@ async def test_resolve_hc_startup_recovery_resume_and_fresh_clear(
 
 
 @pytest.mark.asyncio
-async def test_hc_startup_will_not_recover_or_clear_a_legacy_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("start_fresh", [True, False])
+async def test_hc_startup_requires_explicit_fresh_choice_for_legacy_parent_with_children(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    start_fresh: bool,
 ) -> None:
-    from fast_agent.core.exceptions import AgentConfigError
+    from fast_agent.core.exceptions import PromptExitError
     from fast_agent.integrations.hc_children import HcEnvironment
     from fast_agent.session.atomic_io import atomic_write_json
     from fast_agent.session.terminal_pointers import terminal_pointer_path
@@ -416,7 +420,10 @@ async def test_hc_startup_will_not_recover_or_clear_a_legacy_binding(
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     home = tmp_path / ".fast-agent"
     legacy = write_legacy_session(home, tmp_path, "same")
-    legacy_manifest = (legacy / "session.json").read_bytes()
+    child = legacy / "children" / "worker"
+    child.mkdir(parents=True)
+    (child / "session.json").write_text('{"session_id": "worker", "schema_version": 8}')
+    legacy_files = {p: p.read_bytes() for p in legacy.rglob("*") if p.is_file()}
     manager = SessionManager(cwd=tmp_path, home_override=home)
     try:
         previous = manager.create_session_with_id("same")
@@ -450,17 +457,44 @@ async def test_hc_startup_will_not_recover_or_clear_a_legacy_binding(
         lambda _: HcTerminalChildren(stopped_by_restart=(HcChild("t121"),)),
     )
 
-    def unexpected_prompt(plan: HcRecoveryPlan) -> Literal["fresh_clear"]:
-        pytest.fail(f"Unexpected recovery prompt for {plan.terminal_id}")
-
-    request = replace(_make_request(home=home), workspace=tmp_path)
-    with pytest.raises(AgentConfigError, match="session migrate --apply"):
-        await resolve_hc_startup_recovery(request, prompt_choice=unexpected_prompt)
+    monkeypatch.setattr(
+        "fast_agent.cli.runtime.hc_recovery.remove_hc_terminals",
+        lambda _: pytest.fail("Recovery tried to remove children"),
+    )
+    inputs = iter(["r\n", "c\n", "\n", "n\n" if start_fresh else ""])
+    monkeypatch.setattr(sys.stdin, "readline", lambda: next(inputs, ""))
+    request = _make_request(home=home)
+    if start_fresh:
+        assert await resolve_hc_startup_recovery(request) == HcRecoveryOutcome(action="fresh")
+    else:
+        with pytest.raises(PromptExitError, match="Cancelled startup recovery"):
+            await resolve_hc_startup_recovery(request)
     assert request.resume is None
+    assert request.resume_instance is None
+    output = capsys.readouterr().out
+    assert "Start fresh (do not recover or clear hc children)" in output
+    assert "separate v9 copy" in output
+    assert "fast-agent session journal import same --start" in output
+    assert output.count("Please enter one of: n") == 3
+    assert "Earlier v9 session" not in output
+
+    # An explicit v9 resume ignores the legacy pointer and follows ordinary
+    # resume semantics, even with stopped children and a matching public ID.
+    resume = _make_request(home=home, resume=previous.session_id)
+    assert (
+        await resolve_hc_startup_recovery(
+            resume,
+            prompt_choice=lambda _p: pytest.fail("Unexpected legacy prompt on explicit resume"),
+        )
+        == HcRecoveryOutcome()
+    )
+    assert resume.resume == previous.session_id
+
     assert path.read_bytes() == before
-    assert (legacy / "session.json").read_bytes() == legacy_manifest
+    assert {p: p.read_bytes() for p in legacy.rglob("*") if p.is_file()} == legacy_files
     previous_binding = manager.find_interrupted_terminal_session("t120", core_id="core-1")
     assert previous_binding is not None and previous_binding.instance == instance
+    assert [stored.session_id for stored in manager.list_sessions()] == [previous.session_id]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="simulated hc is a POSIX script")

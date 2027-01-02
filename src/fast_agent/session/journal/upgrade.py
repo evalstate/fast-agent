@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import stat
 from typing import TYPE_CHECKING
 
 from fast_agent.session.format import session_root
 from fast_agent.session.locking import SessionBusyError, SessionCheckpointBusyError
-from fast_agent.session.session_manager import display_session_name, journal_selector_prefix
+from fast_agent.session.session_manager import (
+    display_session_name,
+    journal_id_matches,
+    journal_selector_prefix,
+)
 
 from .bulk import _scan
 from .legacy import _checkpoint
@@ -107,7 +110,7 @@ def _reject_journal_collision(home: Path, selector: str) -> None:
             name == selector
             or (os.name == "nt" and name.casefold() == selector.casefold())
             or display_session_name(name) == selector
-            or (prefix and name.startswith(prefix) and re.fullmatch(r"[0-9a-f]{32}", name))
+            or (prefix and journal_id_matches(name, prefix))
         ):
             raise LegacyUpgradeError(
                 "selector conflicts with the v9 store; check the journal or specify its full ID"
@@ -154,7 +157,13 @@ async def upgrade_legacy_session(
                 return None
             if session_id.casefold() == "latest" or not accepts_id(session_id):
                 raise LegacyUpgradeError("unsafe or unsupported legacy session ID")
-            return await import_checkpoint(home, session_id, workspace=workspace, migration="apply")
+            return await import_checkpoint(
+                home,
+                session_id,
+                workspace=workspace,
+                migration="apply",
+                require_recorded_workspace=selector is None,
+            )
     except LegacyUpgradeError:
         raise
     except MigrationSkipped as exc:
